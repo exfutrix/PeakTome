@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "videokb"
+version = "0.1.0"
+description = "多平台 AI 视频知识库：采集多平台优质视频，AI 提取知识生成 Obsidian 笔记"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "VideoKB Contributors" }]
+dependencies = ["openai>=1.0", "json-repair>=0.9"]
+
+[project.optional-dependencies]
+asr = ["videocaptioner>=1.4", "httpx"]
+download = ["yt-dlp"]
+test = ["pytest>=7"]
+
+[project.scripts]
+videokb = "videokb.ui.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

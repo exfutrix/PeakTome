@@ -1,0 +1,458 @@
+"""编排器：采集 → 转写 → AI 笔记 → 写入 Obsidian，平台无关增量流水线 + 管理操作。"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import tempfile
+from pathlib import Path
+
+from videokb.adapters import get_adapter
+from videokb.ai.moc import collect_topic_notes, synthesize_moc
+from videokb.ai.notes import generate_note
+from videokb.config import Config
+from videokb.knowledge import sanitize_filename, write_note_safely
+from videokb.utils import redact_secrets
+from videokb.models import Platform, SourceType, VideoRecord
+from videokb.providers import get_provider
+from videokb.storage import init_db, upsert_item
+from videokb.transcription.strategy import obtain_transcript
+from videokb.transcription.videocaptioner import VideoCaptionerTranscriber
+
+
+def _now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _record_to_item(r: VideoRecord) -> dict:
+    return {
+        "platform": r.platform.value,
+        "platform_id": r.platform_id,
+        "title": r.title,
+        "author": r.author,
+        "channel": r.channel,
+        "description": r.description,
+        "url": r.url,
+        "publish_time": r.publish_time,
+        "duration": r.duration,
+        "language": r.language,
+        "source_type": r.source_type.value,
+        "collection_name": r.collection_name,
+        "video_path": r.video_path,
+        "subtitle_path": r.subtitle_path,
+        "transcript_path": r.transcript_path,
+        "note_path": r.note_path,
+        "tags_json": json.dumps(r.tags, ensure_ascii=False),
+        "needs_visual": int(r.needs_visual),
+    }
+
+
+def _row_to_record(row) -> VideoRecord:
+    try:
+        st = SourceType(row["source_type"])
+    except (ValueError, KeyError):
+        st = SourceType.FAVORITE
+    try:
+        tags = json.loads(row["tags_json"] or "[]")
+    except Exception:
+        tags = []
+    return VideoRecord(
+        platform=Platform(row["platform"]),
+        platform_id=row["platform_id"],
+        title=row["title"] or "",
+        author=row["author"] or "",
+        channel=row["channel"] or "",
+        description=row["description"] or "",
+        url=row["url"] or "",
+        publish_time=row["publish_time"] or "",
+        duration=row["duration"] or 0,
+        language=row["language"] or "auto",
+        source_type=st,
+        collection_name=row["collection_name"] or "",
+        video_path=row["video_path"] or "",
+        subtitle_path=row["subtitle_path"] or "",
+        transcript_path=row["transcript_path"] or "",
+        note_path=row["note_path"] or "",
+        category=row["category"] or "",
+        tags=tags,
+        needs_visual=bool(row["needs_visual"]),
+    )
+
+
+def _check_transcript_density(text: str) -> bool:
+    cleaned = re.sub(r"\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}", "", text)
+    cleaned = re.sub(r"^\d+\s*$", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\s+", "", cleaned)
+    return len(cleaned) < 80
+
+
+def _make_provider(cfg: Config, provider=None):
+    return provider or get_provider(
+        cfg.ai_provider, base_url=cfg.llm_base_url, api_key=cfg.llm_api_key,
+        model=cfg.llm_model, moc_model=cfg.moc_llm_model,
+    )
+
+
+def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update: bool, provider, priority_ids: list[str] | None = None) -> int:
+    """对 asr_status='done' 且 note_status='pending' 的条目生成笔记。返回生成数。
+
+    逐条提交；单条失败只标记该条 note_status='failed'（错误经脱敏）并继续，
+    认证/额度类错误（401/402/403）则中止本轮剩余循环；429 限流仅标记该条继续。
+    priority_ids 指定的条目优先处理。
+    """
+    from openai import APIStatusError, RateLimitError  # 延迟导入，避免强依赖
+
+    count = 0
+    abort = False
+    q = "SELECT * FROM items WHERE platform=? AND asr_status='done' AND note_status='pending'"
+    params: list = [platform]
+    if priority_ids:
+        ph = ",".join("?" for _ in priority_ids)
+        q += f" ORDER BY CASE WHEN platform_id IN ({ph}) THEN 0 ELSE 1 END, rowid"
+        params += list(priority_ids)
+    q += " LIMIT ?"
+    params.append(limit)
+    for row in conn.execute(q, params):
+        item = _row_to_record(row)
+        try:
+            transcript_text = ""
+            if item.transcript_path and Path(item.transcript_path).exists():
+                transcript_text = Path(item.transcript_path).read_text(encoding="utf-8", errors="ignore")
+            data = generate_note(item, transcript_text, provider, category_dirs=cfg.category_dirs)
+            safe_title = sanitize_filename(item.title)
+            note_path = cfg.vault_dir / data["folder"] / f"{safe_title}_{item.platform_id[-6:]}.md"
+            write_note_safely(
+                note_path,
+                frontmatter={
+                    "platform": item.platform.value,
+                    "platform_id": item.platform_id,
+                    "title": item.title,
+                    "author": item.author,
+                    "source_type": item.source_type.value,
+                    "collection": item.collection_name,
+                    "source_url": item.url,
+                    "publish_time": item.publish_time,
+                    "category": data["category"],
+                    "needs_visual": item.needs_visual,
+                    "tags": data["tags"],
+                },
+                ai_block_markdown=data["ai_block"],
+                allow_update_ai_zone=allow_update,
+            )
+            conn.execute(
+                "UPDATE items SET note_path=?, note_status='done', category=?, tags_json=?, updated_at=? WHERE platform=? AND platform_id=?",
+                (str(note_path), data["category"], json.dumps(data["tags"], ensure_ascii=False), _now(), platform, item.platform_id),
+            )
+            count += 1
+        except RateLimitError as e:
+            # 429 限流：SDK 已退避重试，仍失败则只标记该条，不丢整批
+            conn.execute(
+                "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                (redact_secrets(f"限流: {e}")[:200], _now(), platform, item.platform_id),
+            )
+        except Exception as e:
+            # 认证/额度（401/402/403）中止本轮；其他异常只标记该条并继续
+            conn.execute(
+                "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                (redact_secrets(str(e))[:200], _now(), platform, item.platform_id),
+            )
+            if isinstance(e, APIStatusError) and e.status_code in (401, 402, 403):
+                abort = True
+        conn.commit()
+        if abort:
+            break
+    return count
+
+
+def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None = None,
+                    limit: int = 15, allow_update: bool = False,
+                    provider=None, transcriber=None, adapter=None,
+                    priority_ids: list[str] | None = None) -> dict:
+    adapter = adapter or get_adapter(platform)
+    transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
+    provider = _make_provider(cfg, provider)
+
+    conn = init_db(cfg.db_path)
+    transcript_dir = cfg.archive_dir / "transcripts"
+    media_dir = cfg.archive_dir / "media"
+    stats = {"collected": 0, "transcribed": 0, "notes": 0}
+
+    try:
+        # 1) 采集 + 入库（幂等去重）；无 source 时跳过采集，直接处理已有 pending 队列
+        if source:
+            for r in adapter.collect(source):
+                if upsert_item(conn, _record_to_item(r)):
+                    stats["collected"] += 1
+
+        # 2) 下载 + 转写待处理项（逐条提交；priority_ids 优先）
+        q = "SELECT * FROM items WHERE platform=? AND asr_status='pending'"
+        params: list = [platform]
+        if priority_ids:
+            ph = ",".join("?" for _ in priority_ids)
+            q += f" ORDER BY CASE WHEN platform_id IN ({ph}) THEN 0 ELSE 1 END, rowid"
+            params += list(priority_ids)
+        q += " LIMIT ?"
+        params.append(limit)
+        for row in conn.execute(q, params):
+            item = _row_to_record(row)
+            try:
+                if not item.video_path or not Path(item.video_path).exists():
+                    item = adapter.download(item, media_dir)
+                    conn.execute(
+                        "UPDATE items SET video_path=? WHERE platform=? AND platform_id=?",
+                        (item.video_path, platform, item.platform_id),
+                    )
+                tp = obtain_transcript(item, adapter=adapter, transcriber=transcriber, out_dir=transcript_dir)
+                nv = int(_check_transcript_density(tp.read_text(encoding="utf-8", errors="ignore")))
+                conn.execute(
+                    "UPDATE items SET transcript_path=?, asr_status='done', needs_visual=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (str(tp), nv, _now(), platform, item.platform_id),
+                )
+                stats["transcribed"] += 1
+            except Exception as e:
+                conn.execute(
+                    "UPDATE items SET asr_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (redact_secrets(str(e))[:200], _now(), platform, item.platform_id),
+                )
+            conn.commit()
+
+        # 3) AI 笔记
+        stats["notes"] = _analyze_pending(conn, cfg, platform, limit, allow_update, provider, priority_ids=priority_ids)
+        conn.commit()
+    finally:
+        conn.close()
+    return stats
+
+
+def run_import(cfg: Config, platform: str, url: str) -> int:
+    """手动导入视频/列表链接（YouTube/Bilibili 用）。返回新增条数。"""
+    adapter = get_adapter(platform)
+    conn = init_db(cfg.db_path)
+    added = 0
+    try:
+        for r in adapter.collect(url):
+            if upsert_item(conn, _record_to_item(r)):
+                added += 1
+    finally:
+        conn.close()
+    return added
+
+
+def detect_platform(url: str) -> str:
+    """按链接域名自动识别平台。"""
+    u = url.lower()
+    if "youtube.com" in u or "youtu.be" in u:
+        return "youtube"
+    if "bilibili.com" in u or "b23.tv" in u:
+        return "bilibili"
+    if "douyin.com" in u:
+        return "douyin"
+    raise ValueError(f"无法识别链接的平台: {url}")
+
+
+def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
+            provider=None, transcriber=None) -> dict:
+    """一键导入：按域名自动识别平台，导入后立即处理（优先刚导入的 id）。"""
+    platform = detect_platform(url)
+    adapter = get_adapter(platform)
+    imported: list[str] = []
+    conn = init_db(cfg.db_path)
+    try:
+        for r in adapter.collect(url):
+            upsert_item(conn, _record_to_item(r))
+            imported.append(r.platform_id)
+        conn.commit()
+    finally:
+        conn.close()
+    if queue_only or not imported:
+        return {"platform": platform, "imported": len(imported), "collected": 0, "transcribed": 0, "notes": 0}
+    stats = run_incremental(cfg, platform=platform, source=None, limit=limit,
+                            priority_ids=imported, provider=provider, transcriber=transcriber, adapter=adapter)
+    return {"platform": platform, "imported": len(imported), **stats}
+
+
+def run_topics(cfg: Config, min_notes: int = 3) -> list[tuple[str, int]]:
+    """统计 SQLite 中各标签命中笔记数，返回按降序排列的可汇总专题。"""
+    conn = init_db(cfg.db_path)
+    counts: dict[str, int] = {}
+    try:
+        for row in conn.execute("SELECT tags_json FROM items WHERE tags_json != '' AND tags_json != '[]'"):
+            try:
+                tags = json.loads(row["tags_json"] or "[]")
+            except Exception:
+                continue
+            for t in tags:
+                t = str(t).lstrip("#").strip()
+                if t in ("视频知识库", "MOC", "专题汇总"):
+                    continue
+                counts[t] = counts.get(t, 0) + 1
+        result = [(t, c) for t, c in counts.items() if c >= min_notes]
+        result.sort(key=lambda x: (-x[1], x[0]))
+        return result
+    finally:
+        conn.close()
+
+
+def run_search(cfg: Config, keyword: str | None = None, *, platform: str | None = None,
+               category: str | None = None, tag: str | None = None, author: str | None = None) -> list[dict]:
+    """按关键词/平台/分类/标签/作者检索知识库条目。"""
+    conn = init_db(cfg.db_path)
+    try:
+        q = "SELECT platform, platform_id, title, author, category, tags_json, asr_status, note_status, url FROM items WHERE 1=1"
+        params: list = []
+        if platform:
+            q += " AND platform=?"
+            params.append(platform)
+        if category:
+            q += " AND category=?"
+            params.append(category)
+        if author:
+            q += " AND author LIKE ?"
+            params.append(f"%{author}%")
+        if keyword:
+            q += " AND (title LIKE ? OR author LIKE ?)"
+            params += [f"%{keyword}%", f"%{keyword}%"]
+        if tag:
+            q += " AND tags_json LIKE ?"
+            params.append(f'%"{tag}"%')
+        q += " ORDER BY platform, platform_id"
+        return [dict(r) for r in conn.execute(q, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
+    """查看单条记录的元数据 + 笔记 AI 摘要预览。"""
+    conn = init_db(cfg.db_path)
+    try:
+        row = conn.execute("SELECT * FROM items WHERE platform=? AND platform_id=?", (platform, platform_id)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    d = dict(row)
+    note_path = d.get("note_path") or ""
+    if note_path and Path(note_path).exists():
+        text = Path(note_path).read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"<!-- AI-SYNC-START -->(.*?)<!-- AI-SYNC-END -->", text, re.DOTALL)
+        d["note_preview"] = (m.group(1).strip() if m else text)[:1600]
+    else:
+        d["note_preview"] = ""
+    return d
+
+
+def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, provider=None, limit: int = 10) -> int:
+    """重置 note_status 并重新生成 AI 摘要（可指定单条或整平台）。"""
+    provider = _make_provider(cfg, provider)
+    conn = init_db(cfg.db_path)
+    try:
+        if platform_id:
+            conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND platform_id=?", (platform, platform_id))
+        else:
+            conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND asr_status='done'", (platform,))
+        conn.commit()
+        return _analyze_pending(conn, cfg, platform, limit=limit, allow_update=True, provider=provider)
+    finally:
+        conn.close()
+
+
+def run_retry(cfg: Config, platform: str | None = None, stage: str = "all", limit: int = 10) -> int:
+    """将失败条目重置为待处理（asr / note / all），清空旧 error。返回重置条数。"""
+    conn = init_db(cfg.db_path)
+    total = 0
+    try:
+        def _reset(col: str) -> None:
+            nonlocal total
+            q = (f"UPDATE items SET {col}='pending', error='', updated_at=? WHERE rowid IN "
+                 f"(SELECT rowid FROM items WHERE {col}='failed'")
+            params: list = [_now()]
+            if platform:
+                q += " AND platform=?"
+                params.append(platform)
+            q += " LIMIT ?)"
+            params.append(limit)
+            cur = conn.execute(q, params)
+            total += cur.rowcount
+            conn.commit()
+        if stage in ("asr", "all"):
+            _reset("asr_status")
+        if stage in ("note", "all"):
+            _reset("note_status")
+        return total
+    finally:
+        conn.close()
+
+
+def run_failures(cfg: Config) -> list[dict]:
+    """列出失败记录（asr 失败 / 笔记失败 / 有错误信息）。"""
+    conn = init_db(cfg.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT platform, platform_id, title, asr_status, note_status, error FROM items "
+            "WHERE asr_status='failed' OR note_status='failed' OR error != '' ORDER BY platform, platform_id"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def run_moc(cfg: Config, topic: str, *, min_notes: int = 3, provider=None) -> Path | None:
+    provider = _make_provider(cfg, provider)
+    notes = collect_topic_notes(cfg.vault_dir, topic, min_notes=min_notes)
+    if not notes:
+        return None
+    body = synthesize_moc(topic, notes, provider)
+    moc_path = cfg.vault_dir / "99-专题汇总-MOC" / f"MOC-{sanitize_filename(topic)}系统化学习指南.md"
+    write_note_safely(
+        moc_path,
+        frontmatter={
+            "platform": "moc",
+            "platform_id": f"moc_{topic.lower()}",
+            "title": f"{topic} 系统化学习指南（基于 {len(notes)} 条视频笔记汇总）",
+            "author": "AI 专题整合",
+            "source_type": "moc_synthesis",
+            "collection": topic,
+            "source_url": "",
+            "publish_time": dt.date.today().isoformat(),
+            "category": "专题汇总",
+            "needs_visual": False,
+            "tags": ["MOC", "专题汇总", topic],
+        },
+        ai_block_markdown=body,
+        allow_update_ai_zone=True,
+    )
+    return moc_path
+
+
+def run_list(cfg: Config, platform: str | None = None) -> list[dict]:
+    conn = init_db(cfg.db_path)
+    try:
+        if platform:
+            rows = conn.execute(
+                "SELECT platform, platform_id, title, asr_status, note_status, category FROM items WHERE platform=? ORDER BY platform_id", (platform,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT platform, platform_id, title, asr_status, note_status, category FROM items ORDER BY platform, platform_id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def run_selftest() -> str:
+    with tempfile.TemporaryDirectory(prefix="videokb_test_") as tmp:
+        t = Path(tmp)
+        conn = init_db(t / "t.db")
+        assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is True
+        assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is False
+        note = t / "n.md"
+        fm = {"platform": "youtube", "platform_id": "vid1", "title": "RAG", "tags": ["RAG"]}
+        assert write_note_safely(note, fm, "初始 AI 摘要") == "created"
+        note.write_text(note.read_text(encoding="utf-8") + "\n我的手工批注\n", encoding="utf-8")
+        assert write_note_safely(note, fm, "更新后 AI 摘要", allow_update_ai_zone=True) == "updated_ai_zone"
+        assert "我的手工批注" in note.read_text(encoding="utf-8")
+        note.write_text(note.read_text(encoding="utf-8").replace("manual_lock: false", "manual_lock: true"), encoding="utf-8")
+        assert write_note_safely(note, fm, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
+        conn.close()
+    return "SELF-TEST PASSED: SQLite 去重、AI-SYNC 区块隔离与 manual_lock 防覆盖全部通过"

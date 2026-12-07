@@ -1,0 +1,46 @@
+"""YouTube 适配器：基于 yt-dlp。"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from videokb.adapters._ytdlp import YtDlpAdapterBase, _coerce_source_type
+from videokb.adapters.base import register_adapter
+from videokb.media import ytdlp
+from videokb.models import Platform, SourceType, VideoRecord
+
+
+@register_adapter
+class YouTubeAdapter(YtDlpAdapterBase):
+    platform = Platform.YOUTUBE
+    display_name = "YouTube"
+
+    _ID_RE = re.compile(r"(?:youtu\.be/|v=|/shorts/|/embed/|/live/)([0-9A-Za-z_-]{11})")
+
+    def extract_id(self, url: str) -> str:
+        m = self._ID_RE.search(url)
+        if m:
+            return m.group(1)
+        if re.fullmatch(r"[0-9A-Za-z_-]{11}", url.strip()):
+            return url.strip()
+        raise ValueError(f"无法从链接提取 YouTube 视频 ID: {url}")
+
+    def _video_url(self, platform_id: str) -> str:
+        return f"https://www.youtube.com/watch?v={platform_id}"
+
+    def fetch_metadata(self, platform_id: str) -> VideoRecord:
+        return self._info_to_record(ytdlp.extract_info(self._video_url(platform_id)))
+
+    def collect(self, source: str, source_type: str = "manual") -> list[VideoRecord]:
+        if not source:
+            return []
+        st = _coerce_source_type(source_type, SourceType.CHANNEL)
+        info = ytdlp.extract_info(source, flat=True)
+        entries = info.get("entries")
+        if entries:
+            return [self._info_to_record(e, st) for e in entries if e]
+        # 单条视频链接
+        return [self._info_to_record(info, SourceType.MANUAL)]
+
+    def download(self, item: VideoRecord, dest_dir: Path) -> VideoRecord:
+        return super().download(item, dest_dir)

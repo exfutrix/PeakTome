@@ -1,0 +1,52 @@
+# 敏感配置
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# 个人数据与知识库（绝不提交）
+ObsidianVault/
+archive/
+data/
+*.db
+*.sqlite3
+
+# 媒体与逐字稿
+*.mp4
+*.mov
+*.mkv
+*.mp3
+*.m4a
+*.webm
+*.srt
+*.vtt
+
+# 元数据（含账号昵称/收藏夹名）
+metadata.csv
+
+# 第三方工具（含 GPL 源码与二进制，不随仓库分发）
+tools/
+
+# 日志 / IDE
+*.log
+.idea/
+.vscode/
+.DS_Store
+
+# 个人工作文档（含本地绝对路径，不提交）
+使用备忘.md
+docs/01-*
+
+# 个人脚本（旧版胶水脚本 + 含本地路径的批处理，不提交）
+scripts/pipeline.py
+scripts/weekly_sync.bat
+scripts/monthly_moc.bat
+run.bat

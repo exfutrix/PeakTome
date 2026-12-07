@@ -1,0 +1,54 @@
+# 贡献指南
+
+感谢你的贡献！以下是参与本项目的方式。
+
+## 开发环境
+
+```bash
+git clone <repo-url>
+cd videokb
+python -m venv .venv
+# Windows
+.venv\Scripts\activate
+# macOS / Linux
+source .venv/bin/activate
+pip install -e ".[test,download,asr]"
+```
+
+## 开发流程
+
+1. Fork 本仓库并 clone。
+2. 从 `main` 创建功能分支：`git checkout -b feature/xxx`。
+3. 编写代码与测试。
+4. 提交前运行：`pytest -q`。
+5. 推送分支并发起 Pull Request（需 CI 全绿）。
+
+## 代码风格
+
+- Python 3.11+，尽量标注类型。
+- 函数与模块保持单一职责。
+- 注释与文档用中文，代码标识符用英文。
+
+## 测试
+
+```bash
+pytest -q
+python -m videokb selftest
+```
+
+## 添加新平台适配器
+
+1. 在 `src/videokb/models/enums.py` 的 `Platform` 枚举增加成员。
+2. 实现 `PlatformAdapter`（参考 `adapters/example.py`），用 `@register_adapter` 注册。
+3. 实现 `extract_id / collect / download / fetch_subtitles` 等方法。
+4. 补充测试与文档。
+
+## 添加新 AI Provider
+
+1. 实现 `AIProvider`（参考 `providers/example.py`），用 `@register_provider` 注册。
+2. 实现 `chat` 与 `structured_json`。
+
+## 安全红线
+
+- 绝不提交 API Key / Cookie / Token / 个人数据。
+- 提交前运行 `python scripts/secret_scan.py`。

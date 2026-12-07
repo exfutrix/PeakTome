@@ -1,0 +1,41 @@
+name: Bug 报告
+description: 提交问题报告
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "请填写以下信息，帮助我们快速定位问题。"
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      options:
+        - 抖音
+        - YouTube
+        - Bilibili
+        - 通用/其他
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志 / 报错
+      render: shell
