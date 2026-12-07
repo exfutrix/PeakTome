@@ -26,6 +26,7 @@ from videokb.storage import (
     assert_no_incomplete_restore,
     backup_database,
     init_db,
+    recover_incomplete_restore,
     restore_database,
     upsert_item,
     verify_backup,
@@ -581,6 +582,11 @@ def run_restore(cfg: Config, backup_path: Path, *, confirm: bool = False) -> Res
         safety_backup_dir=cfg.archive_dir / "backups",
         confirm=confirm,
     )
+
+
+def run_recover_restore(cfg: Config) -> dict | None:
+    """仅处理未完成的 Restore Journal（回滚至原状态或完成已验证收尾，绝不应用任何新备份）。"""
+    return recover_incomplete_restore(cfg.db_path)
 
 
 def run_selftest() -> str:

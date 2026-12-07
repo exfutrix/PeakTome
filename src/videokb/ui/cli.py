@@ -16,6 +16,7 @@ from videokb.pipeline import (
     run_list,
     run_moc,
     run_reanalyze,
+    run_recover_restore,
     run_restore,
     run_retry,
     run_search,
@@ -94,6 +95,8 @@ def main(argv=None) -> int:
     p_res.add_argument("backup_path", help="待恢复的 .db 备份文件路径")
     p_res.add_argument("--yes", action="store_true", help="显式确认执行正式恢复（请先停止其他 VideoKB 进程）")
 
+    sub.add_parser("recover-restore", help="仅回滚或收尾未完成的数据库恢复事务（不应用任何新备份）")
+
     args = parser.parse_args(argv)
     cfg = load_config()
 
@@ -144,6 +147,28 @@ def main(argv=None) -> int:
             f"恢复成功：{res.target_db_path}\n"
             f"已验证记录数：{res.verified_item_count} | 恢复前安全备份：{res.safety_backup_path or '无（原库不存在）'}\n"
             f"提示：ObsidianVault 现有笔记未被改动；后续增量同步将通过身份映射保护已有笔记。"
+        )
+        return 0
+    if args.cmd == "recover-restore":
+        try:
+            rec = run_recover_restore(cfg)
+        except RestoreError as e:
+            print(f"回滚中止：{e}", file=sys.stderr)
+            return 1
+        if rec is None:
+            print(f"未检测到未完成的恢复事务（无需回滚）：{cfg.db_path}")
+            return 0
+        action = rec.get("action")
+        prev_stage = rec.get("previous_stage", "unknown")
+        if action == "finalized_cleanup":
+            print(
+                f"已完成已验证恢复事务的收尾清理：{cfg.db_path}\n"
+                f"原中断阶段：{prev_stage} | Restore Journal 已清理。"
+            )
+            return 0
+        print(
+            f"恢复事务已安全回滚至原数据库：{cfg.db_path}\n"
+            f"原中断阶段：{prev_stage} | 原库完整性与 Schema 校验已通过，Restore Journal 已清理。"
         )
         return 0
     try:

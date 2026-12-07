@@ -14,6 +14,7 @@ from .backup import (
     assert_no_incomplete_restore,
     backup_database,
     backup_meta_path,
+    cleanup_stale_backup_temps,
     corrupt_evidence_meta_path,
     db_lock_path,
     recover_incomplete_restore,
@@ -33,6 +34,6 @@ __all__ = [
     "BackupVerification", "BackupResult", "RestoreResult",
     "DatabaseMaintenanceLock", "backup_meta_path", "corrupt_evidence_meta_path",
     "restore_journal_path", "db_lock_path", "assert_no_incomplete_restore",
-    "verify_backup", "backup_database",
+    "cleanup_stale_backup_temps", "verify_backup", "backup_database",
     "recover_incomplete_restore", "restore_database",
 ]

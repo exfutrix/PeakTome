@@ -36,6 +36,7 @@ from videokb.storage import (
     RestoreLockError,
     backup_database,
     backup_meta_path,
+    cleanup_stale_backup_temps,
     corrupt_evidence_meta_path,
     init_db,
     migrate_old_videos,
@@ -930,7 +931,8 @@ def test_h13_corrupt_evidence_copy_manifest_and_non_restorable(tmp_path, monkeyp
     with pytest.raises(BackupIntegrityError, match="现场证据"):
         restore_database(ev_path, db_path, confirm=True)
 
-    # WAL 复制失败绝不静默吞掉：必须记录到 .evidence.json 并中止恢复
+    # WAL 复制失败绝不静默吞掉：必须记录到当次操作生成的 .evidence.json 并中止恢复
+    before_ev_files = set((tmp_path / "backups").glob("*.evidence.json"))
     db_path.write_bytes(b"CORRUPT_DB_2")
     Path(f"{db_path}-wal").write_bytes(b"LOCKED_WAL")
     real_copy = bak_mod._copy_file_with_fsync
@@ -941,12 +943,17 @@ def test_h13_corrupt_evidence_copy_manifest_and_non_restorable(tmp_path, monkeyp
         return real_copy(src, dst)
 
     monkeypatch.setattr(bak_mod, "_copy_file_with_fsync", _fail_wal_copy)
-    with pytest.raises(RestoreError, match="WAL"):
+    with pytest.raises(RestoreError, match="WAL") as exc_info:
         restore_database(good_bak.backup_path, db_path, confirm=True)
     monkeypatch.undo()
 
-    ev_files = sorted((tmp_path / "backups").glob("*.evidence.json"))
-    latest_ev = json.loads(ev_files[-1].read_text(encoding="utf-8"))
+    new_ev_files = set((tmp_path / "backups").glob("*.evidence.json")) - before_ev_files
+    assert len(new_ev_files) == 1
+    returned_ev_meta = getattr(exc_info.value, "evidence_meta_path", None)
+    assert isinstance(returned_ev_meta, Path) and returned_ev_meta.is_file()
+    assert returned_ev_meta in new_ev_files
+
+    latest_ev = json.loads(returned_ev_meta.read_text(encoding="utf-8"))
     assert latest_ev["consistent_backup"] is False
     assert latest_ev["files"]["wal"]["copied"] is False
     assert "simulated WAL copy error" in latest_ev["files"]["wal"]["error"]
@@ -976,3 +983,453 @@ def test_h14_verify_backup_manual_wal_copy_replays_wal_without_mutating_dir(tmp_
     # 绝不污染原备份目录（不生成 -shm，不改 mtime）
     assert not Path(f"{manual_db}-shm").exists()
     assert manual_db.stat().st_mtime_ns == mtime_before
+
+
+# =============================================================================
+# 19. Batch 4.1.1 N2: videokb recover-restore 只回滚 CLI 入口完整测试
+# =============================================================================
+def test_h15_cli_recover_restore_rollback_only_lifecycle(tmp_path, monkeypatch, capsys):
+    import videokb.ui.cli as cli_mod
+
+    cfg = Config(
+        data_dir=tmp_path,
+        archive_dir=tmp_path / "archive",
+        vault_dir=tmp_path / "vault",
+        db_path=tmp_path / "archive" / "sync_state.db",
+    )
+    _seed_items(cfg.db_path, ["v1"])
+    bak = backup_database(cfg.db_path)
+    _seed_items(cfg.db_path, ["v2"])
+    monkeypatch.setattr(cli_mod, "load_config", lambda: cfg)
+
+    # (a) 无未完成 Journal 时安全返回 0 并提示无需回滚，原数据库不变
+    assert cli_main(["recover-restore"]) == 0
+    assert "无需回滚" in capsys.readouterr().out
+    assert _read_ids(cfg.db_path) == ["v1", "v2"]
+
+    # (b) 真实子进程恢复到 swapped_new 时被强杀 -> recover-restore 只回滚到原库 (v1, v2)，绝不继续应用新备份 (v1)
+    crash_code = """
+import sys, time
+from pathlib import Path
+from videokb.storage import restore_database
+
+def _hook(pt: str):
+    if pt == "swapped_new":
+        print("READY:swapped_new", flush=True)
+        time.sleep(60)
+
+restore_database(Path(sys.argv[1]), Path(sys.argv[2]), confirm=True, _sync_hook=_hook)
+"""
+    proc = _spawn_python(crash_code, str(bak.backup_path), str(cfg.db_path))
+    _wait_ready_and_kill(proc, "READY:swapped_new")
+    jpath = restore_journal_path(cfg.db_path)
+    assert jpath.exists()
+
+    # (c) 外部进程持有共享维护锁时，recover-restore 必须遵守独占锁并拒绝执行，保留 Journal
+    holder_code = """
+import sys, time
+from pathlib import Path
+from videokb.storage import DatabaseMaintenanceLock
+
+with DatabaseMaintenanceLock(Path(sys.argv[1]), operation="list", mode="shared"):
+    print("LOCK_HELD", flush=True)
+    time.sleep(60)
+"""
+    holder = _spawn_python(holder_code, str(cfg.db_path))
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "LOCK_HELD"
+    try:
+        assert cli_main(["recover-restore"]) == 1
+        assert "回滚中止" in capsys.readouterr().err
+        assert jpath.exists()
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)
+
+    # (d) 锁释放后执行 recover-restore：成功回滚到原状态 ["v1", "v2"] 并清理 Journal
+    assert cli_main(["recover-restore"]) == 0
+    out_ok = capsys.readouterr().out
+    assert "安全回滚" in out_ok
+    assert not jpath.exists()
+    assert _read_ids(cfg.db_path) == ["v1", "v2"]
+
+    # (e) 重复执行 recover-restore：幂等返回 0，不改动已恢复的数据库
+    assert cli_main(["recover-restore"]) == 0
+    assert "无需回滚" in capsys.readouterr().out
+    assert _read_ids(cfg.db_path) == ["v1", "v2"]
+
+    # (f) Journal 损坏或状态矛盾时，recover-restore 返回 1 并保留 Journal 证据
+    jpath.write_text("{corrupt_journal_json", encoding="utf-8")
+    assert cli_main(["recover-restore"]) == 1
+    assert "回滚中止" in capsys.readouterr().err
+    assert jpath.exists()
+    jpath.unlink()
+
+    # (g) Journal 处于 verified 阶段中断时，recover-restore 完成收尾清理
+    prev_leftover = cfg.db_path.parent / ".videokb_prev_done12.db"
+    prev_leftover.write_bytes(b"old")
+    jpath.write_text(
+        json.dumps(
+            {
+                "version": "v1",
+                "stage": "verified",
+                "target_db": str(cfg.db_path.resolve()),
+                "had_existing_db": True,
+                "prev_db": str(prev_leftover.resolve()),
+                "prev_wal": "",
+                "prev_shm": "",
+                "staged_db": "",
+                "expected_item_count": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(["recover-restore"]) == 0
+    assert "收尾清理" in capsys.readouterr().out
+    assert not jpath.exists()
+    assert not prev_leftover.exists()
+    assert _read_ids(cfg.db_path) == ["v1", "v2"]
+
+
+# =============================================================================
+# 20. Batch 4.1.1 N3: _fsync_dir() 错误传播与故障注入恢复测试
+# =============================================================================
+def test_h16_fsync_dir_raises_on_posix_and_prevents_unsafe_journal_advance(tmp_path, monkeypatch):
+    import errno
+    import videokb.storage.backup as bak_mod
+
+    # (a) 验证 POSIX 分支下目录 open / fsync 失败绝不静默吞错，且确保关闭 fd
+    closed_fds: list[int] = []
+    monkeypatch.setattr(bak_mod.os, "name", "posix", raising=False)
+    monkeypatch.setattr(bak_mod.os, "open", lambda p, flags: 777)
+    monkeypatch.setattr(bak_mod.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(errno.EIO, "posix dir fsync EIO")))
+    monkeypatch.setattr(bak_mod.os, "close", lambda fd: closed_fds.append(fd))
+
+    with pytest.raises(OSError, match="posix dir fsync EIO"):
+        bak_mod._fsync_dir(tmp_path)
+    assert closed_fds == [777]
+    monkeypatch.undo()
+
+    # (b) 在替换新库后、推进 swapped_new Journal 前注入 _fsync_dir 失败（且持续失败使进程内回滚也受阻）
+    db_path = tmp_path / "live.db"
+    _seed_items(db_path, ["orig1", "orig2"])
+    old_bak = backup_database(db_path)
+
+    new_src = tmp_path / "new_src.db"
+    _seed_items(new_src, ["new_only"])
+    new_bak = backup_database(new_src)
+    assert old_bak.backup_path.exists()
+
+    jpath = restore_journal_path(db_path)
+    fail_active = {"on": False}
+    real_fsync_dir = bak_mod._fsync_dir
+
+    def _faulty_fsync_dir(d: Path):
+        if fail_active["on"]:
+            raise OSError(errno.EIO, "injected directory fsync failure")
+        return real_fsync_dir(d)
+
+    def _arm_on_moved_old(pt: str):
+        if pt == "moved_old":
+            # moved_old Journal 已落盘；接下来 os.replace(staged_db, target_db_path) 后的 _fsync_dir 将失败
+            fail_active["on"] = True
+
+    monkeypatch.setattr(bak_mod, "_fsync_dir", _faulty_fsync_dir)
+    with pytest.raises(RestoreError) as exc:
+        restore_database(new_bak.backup_path, db_path, confirm=True, _sync_hook=_arm_on_moved_old)
+    assert "injected directory fsync failure" in str(exc.value)
+
+    # Journal 绝不能越权推进到 swapped_new，仍保持 moved_old 并完整保留在磁盘上
+    assert jpath.exists()
+    jdata = json.loads(jpath.read_text(encoding="utf-8"))
+    assert jdata["stage"] == "moved_old"
+
+    # 故障解除后，通过 recover_incomplete_restore 能够完整回滚至原库 ["orig1", "orig2"]
+    fail_active["on"] = False
+    monkeypatch.undo()
+    rec = recover_incomplete_restore(db_path)
+    assert rec is not None and rec["action"] == "rolled_back"
+    assert not jpath.exists()
+    assert _read_ids(db_path) == ["orig1", "orig2"]
+
+    # (c) Online Backup 提交后 _fsync_dir 失败必须抛出 BackupError，不得静默成功
+    def _always_fail_fsync(d: Path):
+        raise OSError(errno.EIO, "backup dir fsync failed")
+
+    monkeypatch.setattr(bak_mod, "_fsync_dir", _always_fail_fsync)
+    with pytest.raises(BackupError, match="fsync"):
+        backup_database(db_path, dest_path=tmp_path / "fsync_fail_bak.db")
+    monkeypatch.undo()
+
+
+# =============================================================================
+# 21. Batch 4.1.1 P2-1: _assert_db_exclusive_usable() 五类错误严格分类测试
+# =============================================================================
+def test_h17_exclusive_probe_five_error_categories_fail_closed(tmp_path, monkeypatch):
+    import errno
+    import videokb.storage.backup as bak_mod
+
+    db_path = tmp_path / "live.db"
+    _seed_items(db_path, ["keep1", "keep2"])
+    bak = backup_database(db_path)
+    _seed_items(db_path, ["keep3"])
+
+    def _make_sqlite_err(cls, msg: str, code: int | None = None):
+        err = cls(msg)
+        if code is not None:
+            err.sqlite_errorcode = code
+        return err
+
+    orig_connect = sqlite3.connect
+
+    def _patch_target_connect(exc_to_raise: Exception):
+        def _target_only_connect(path_str, *a, **k):
+            if Path(str(path_str)) == db_path and k.get("timeout") == 0.0:
+                raise exc_to_raise
+            return orig_connect(path_str, *a, **k)
+
+        return _target_only_connect
+
+    # 1. 锁冲突 -> RestoreLockError (保留原始异常上下文)
+    lock_exc = _make_sqlite_err(sqlite3.OperationalError, "database is locked", sqlite3.SQLITE_BUSY)
+    monkeypatch.setattr(bak_mod.sqlite3, "connect", _patch_target_connect(lock_exc))
+    with pytest.raises(RestoreLockError) as e_lock:
+        restore_database(bak.backup_path, db_path, confirm=True)
+    assert e_lock.value.__cause__ is lock_exc
+    monkeypatch.undo()
+    assert _read_ids(db_path) == ["keep1", "keep2", "keep3"]
+
+    # 3. 普通文件系统 I/O 错误 -> RestoreError (fail closed，绝不当作损坏库覆盖)
+    for io_exc in (
+        _make_sqlite_err(sqlite3.OperationalError, "disk I/O error", sqlite3.SQLITE_IOERR),
+        _make_sqlite_err(sqlite3.OperationalError, "database or disk is full", sqlite3.SQLITE_FULL),
+    ):
+        monkeypatch.setattr(bak_mod.sqlite3, "connect", _patch_target_connect(io_exc))
+        with pytest.raises(RestoreError, match="I/O|权限") as e_io:
+            restore_database(bak.backup_path, db_path, confirm=True)
+        assert not isinstance(e_io.value, RestoreLockError)
+        assert e_io.value.__cause__ is io_exc
+        monkeypatch.undo()
+
+    # 文件头读取阶段遭遇磁盘 EIO 同样必须 fail closed
+    real_open = Path.open
+
+    def _eio_open(self, *a, **k):
+        if self == db_path:
+            raise OSError(errno.EIO, "low-level read EIO")
+        return real_open(self, *a, **k)
+
+    monkeypatch.setattr(Path, "open", _eio_open)
+    with pytest.raises(RestoreError, match="I/O") as e_hdr_io:
+        restore_database(bak.backup_path, db_path, confirm=True)
+    assert e_hdr_io.value.__cause__ is not None
+    monkeypatch.undo()
+    assert _read_ids(db_path) == ["keep1", "keep2", "keep3"]
+
+    # 4. 数据库无法打开 (SQLITE_CANTOPEN) -> RestoreError (fail closed)
+    cantopen = _make_sqlite_err(sqlite3.OperationalError, "unable to open database file", sqlite3.SQLITE_CANTOPEN)
+    monkeypatch.setattr(bak_mod.sqlite3, "connect", _patch_target_connect(cantopen))
+    with pytest.raises(RestoreError, match="无法打开") as e_open:
+        restore_database(bak.backup_path, db_path, confirm=True)
+    assert e_open.value.__cause__ is cantopen
+    monkeypatch.undo()
+    assert _read_ids(db_path) == ["keep1", "keep2", "keep3"]
+
+    # 5. 未知错误 -> RestoreError (fail closed，绝不默认当作数据库损坏)
+    for unk_exc in (
+        sqlite3.OperationalError("unrecognized custom vfs failure"),
+        RuntimeError("unexpected probe runtime error"),
+    ):
+        monkeypatch.setattr(bak_mod.sqlite3, "connect", _patch_target_connect(unk_exc))
+        with pytest.raises(RestoreError, match="未知错误") as e_unk:
+            restore_database(bak.backup_path, db_path, confirm=True)
+        assert e_unk.value.__cause__ is unk_exc
+        monkeypatch.undo()
+    assert _read_ids(db_path) == ["keep1", "keep2", "keep3"]
+    assert list((tmp_path / "backups").glob("*.corrupt_evidence")) == []
+
+    # 2. 确证数据库损坏 (SQLITE_CORRUPT / malformed) -> 允许保留现场证据并完成恢复
+    corrupt_exc = _make_sqlite_err(sqlite3.DatabaseError, "database disk image is malformed", sqlite3.SQLITE_CORRUPT)
+    monkeypatch.setattr(bak_mod.sqlite3, "connect", _patch_target_connect(corrupt_exc))
+    res = restore_database(bak.backup_path, db_path, confirm=True)
+    monkeypatch.undo()
+    assert res.applied is True
+    assert res.safety_backup_path is not None and res.safety_backup_path.name.endswith(".corrupt_evidence")
+    assert _read_ids(db_path) == ["keep1", "keep2"]
+
+
+# =============================================================================
+# 22. Batch 4.1.1 P2-5: 残留临时文件安全清理 & overwrite 中断元数据一致性测试
+# =============================================================================
+def test_h18_safe_temp_cleanup_and_overwrite_metadata_consistency(tmp_path, monkeypatch):
+    import videokb.storage.backup as bak_mod
+
+    db_path = tmp_path / "archive" / "sync_state.db"
+    bdir = tmp_path / "archive" / "backups"
+    _seed_items(db_path, ["t1"])
+    formal_bak = backup_database(db_path, backups_dir=bdir)
+
+    old_ts = time.time() - 900.0
+
+    # 1) 可证明属于 VideoKB 且已陈旧空闲的残留临时文件（应被清理）
+    stale_bak_db = bdir / ".videokb_bak_0123456789ab.tmp.db"
+    stale_bak_wal = bdir / ".videokb_bak_0123456789ab.tmp.db-wal"
+    stale_bak_shm = bdir / ".videokb_bak_0123456789ab.tmp.db-shm"
+    stale_json_bdir = bdir / ".videokb_json_AbCd1234.tmp"
+    stale_json_dbdir = db_path.parent / ".videokb_json_EfGh5678.tmp"
+    for p in (stale_bak_db, stale_bak_wal, stale_bak_shm, stale_json_bdir, stale_json_dbdir):
+        p.write_bytes(b"stale temp")
+        os.utime(p, (old_ts, old_ts))
+
+    # 2) 新近创建的 VideoKB 临时文件（未达阈值，绝不能删）
+    fresh_bak_db = bdir / ".videokb_bak_fedcba987654.tmp.db"
+    fresh_json = bdir / ".videokb_json_Fresh999.tmp"
+    fresh_bak_db.write_bytes(b"fresh temp")
+    fresh_json.write_bytes(b"fresh json")
+
+    # 3) 虽陈旧但仍被活跃 SQLite 写事务锁定的临时库（绝不能删）
+    locked_bak_db = bdir / ".videokb_bak_aaaaaaaaaaaa.tmp.db"
+    locked_conn = sqlite3.connect(str(locked_bak_db), isolation_level=None)
+    locked_conn.execute("CREATE TABLE t (x INT);")
+    locked_conn.execute("BEGIN IMMEDIATE;")
+    os.utime(locked_bak_db, (old_ts, old_ts))
+
+    # 4) 非 VideoKB 命名文件、恢复现场文件与正式备份/证据文件（即使陈旧也绝不能删）
+    user_tmp = bdir / "my_notes.tmp"
+    wrong_hex_tmp = bdir / ".videokb_bak_nothex123456.tmp.db"
+    restore_prev = db_path.parent / ".videokb_prev_112233445566.db"
+    restore_staged = db_path.parent / ".videokb_restore_112233445566.tmp.db"
+    evidence_file = bdir / "pre_restore_raw_sync_20261208_000000_aabbcc.corrupt_evidence"
+    for p in (user_tmp, wrong_hex_tmp, restore_prev, restore_staged, evidence_file):
+        p.write_bytes(b"must keep")
+        os.utime(p, (old_ts, old_ts))
+
+    try:
+        # 存在活跃维护锁时必须拒绝清理
+        with DatabaseMaintenanceLock(db_path, operation="backup", mode="shared"):
+            with pytest.raises(RestoreLockError):
+                cleanup_stale_backup_temps(db_path, backups_dir=bdir, min_age_seconds=300.0)
+
+        # 存在未完成 Restore Journal 时必须拒绝清理
+        jpath = restore_journal_path(db_path)
+        jpath.write_text(
+            json.dumps(
+                {
+                    "version": "v1",
+                    "stage": "prepared",
+                    "target_db": str(db_path.resolve()),
+                    "had_existing_db": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(IncompleteRestoreError):
+            cleanup_stale_backup_temps(db_path, backups_dir=bdir, min_age_seconds=300.0)
+        jpath.unlink()
+
+        cleaned = cleanup_stale_backup_temps(db_path, backups_dir=bdir, min_age_seconds=300.0)
+        assert set(cleaned) == {
+            stale_bak_db,
+            stale_bak_wal,
+            stale_bak_shm,
+            stale_json_bdir,
+            stale_json_dbdir,
+        }
+
+        for p in (stale_bak_db, stale_bak_wal, stale_bak_shm, stale_json_bdir, stale_json_dbdir):
+            assert not p.exists()
+
+        for p in (
+            formal_bak.backup_path,
+            formal_bak.meta_path,
+            fresh_bak_db,
+            fresh_json,
+            locked_bak_db,
+            user_tmp,
+            wrong_hex_tmp,
+            restore_prev,
+            restore_staged,
+            evidence_file,
+        ):
+            assert p.exists(), f"不应被删除的文件被误删: {p}"
+    finally:
+        locked_conn.execute("ROLLBACK;")
+        locked_conn.close()
+
+    # 5) 验证 overwrite=True 在 os.replace(.db) 刚完成、写新 .meta.json 前中断时，不会留下旧 .meta.json 导致 SHA-256 冲突
+    fixed_out = bdir / "fixed_overwrite.db"
+    b1 = backup_database(db_path, dest_path=fixed_out)
+    assert backup_meta_path(fixed_out).exists()
+
+    _seed_items(db_path, ["t2", "t3"])
+    real_replace = bak_mod.os.replace
+
+    def _crash_right_after_db_replace(src, dst):
+        real_replace(src, dst)
+        if Path(str(dst)) == fixed_out:
+            raise RuntimeError("simulated abrupt abort right after db replace before new meta write")
+
+    monkeypatch.setattr(bak_mod.os, "replace", _crash_right_after_db_replace)
+    with pytest.raises(RuntimeError, match="simulated abrupt abort"):
+        backup_database(db_path, dest_path=fixed_out, overwrite=True)
+    monkeypatch.undo()
+
+    # 新 .db 已就位且旧 H1 .meta.json 已提前移除，不会产生新库配旧 SHA-256 的假损坏冲突
+    assert fixed_out.exists()
+    assert not backup_meta_path(fixed_out).exists()
+    ver = verify_backup(fixed_out)
+    assert ver.integrity_ok is True
+    assert ver.item_count == 3
+    assert ver.sha256 != b1.sha256
+
+
+# =============================================================================
+# 23. Batch 4.1.1 P2-4: 回滚中途再次中断（prev_db 已归位、prev_wal 未归位）的安全幂等重入验证
+# =============================================================================
+def test_h19_rollback_reentry_after_mid_rollback_kill_with_wal(tmp_path):
+    from videokb.storage.backup import _atomic_write_json, _sha256_file
+
+    db_path = tmp_path / "live.db"
+    _create_wal_db_with_uncheckpointed_rows(db_path, ["base1"], ["wal_orig2"])
+    orig_db_sha = _sha256_file(db_path)
+    orig_wal_sha = _sha256_file(Path(f"{db_path}-wal"))
+    orig_shm_sha = _sha256_file(Path(f"{db_path}-shm"))
+
+    # 构造 swapped_new 回滚走到一半被强杀的真实磁盘现场：
+    # prev_db 已在上次回滚中归位至 live_db，但 prev_wal 与 prev_shm 尚未归位，且 Journal 仍为 swapped_new
+    prev_db = tmp_path / ".videokb_prev_reentry.db"
+    prev_wal = tmp_path / ".videokb_prev_reentry.db-wal"
+    prev_shm = tmp_path / ".videokb_prev_reentry.db-shm"
+    os.replace(Path(f"{db_path}-wal"), prev_wal)
+    os.replace(Path(f"{db_path}-shm"), prev_shm)
+
+    jpath = restore_journal_path(db_path)
+    _atomic_write_json(
+        jpath,
+        {
+            "version": "v1",
+            "stage": "swapped_new",
+            "pid": 999999,
+            "target_db": str(db_path.resolve()),
+            "had_existing_db": True,
+            "had_existing_wal": True,
+            "had_existing_shm": True,
+            "original_db_was_healthy": True,
+            "original_item_count": 2,
+            "original_db_sha256": orig_db_sha,
+            "original_wal_sha256": orig_wal_sha,
+            "original_shm_sha256": orig_shm_sha,
+            "prev_db": str(prev_db.resolve()),
+            "prev_wal": str(prev_wal.resolve()),
+            "prev_shm": str(prev_shm.resolve()),
+            "staged_db": "",
+        },
+    )
+
+    # 第二次在独立子进程执行 recover_incomplete_restore：通过 original_db_sha256 识别已归位主库，继续归位 WAL/SHM 并验证清理
+    out = _run_recover_in_new_subprocess(db_path)
+    assert out["rec"]["action"] == "rolled_back"
+    assert out["ids"] == ["base1", "wal_orig2"]
+    assert not jpath.exists()
+    assert not prev_wal.exists()
+    assert not prev_shm.exists()

@@ -8,10 +8,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +35,8 @@ BACKUP_FORMAT_VERSION = "v1"
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _VALID_JOURNAL_STAGES = frozenset({"prepared", "moved_old", "swapped_new", "verified"})
 _CORRUPT_EVIDENCE_SUFFIX = ".corrupt_evidence"
+_RE_BAK_TMP = re.compile(r"^\.videokb_bak_[0-9a-f]{12}\.tmp\.db(?:-(?:wal|shm))?$")
+_RE_JSON_TMP = re.compile(r"^\.videokb_json_[A-Za-z0-9_-]{6,20}\.tmp$")
 
 # Windows LockFileEx 常量：锁定远超诊断 JSON 长度的哨兵字节，确保锁定期间其他进程仍可读取诊断信息
 _WIN_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
@@ -173,19 +178,20 @@ def _norm_resolved(path: Path) -> str:
 
 
 def _fsync_dir(dir_path: Path) -> None:
-    """POSIX 上对父目录执行 fsync 以落盘目录项重命名/删除；Windows NTFS 不支持目录 fd fsync。"""
+    """在 POSIX 上对父目录执行 fsync 以持久化目录项变更；失败时直接抛出 OSError。
+
+    平台能力说明：
+    - POSIX：通过 O_RDONLY | O_DIRECTORY 打开目录 fd 并执行 os.fsync(fd)，任何失败均直接抛出 OSError，
+      绝不静默吞错推进 Restore Journal。
+    - Windows：NTFS 不支持通过标准目录 fd 执行 POSIX 语义的目录 fsync，此处显式跳过（平台不支持），
+      不等同于具备 POSIX 同等级断电目录项持久化保证。
+    """
     if os.name == "nt":
         return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        fd = os.open(str(dir_path), flags)
-    except OSError as e:
-        log.warning("目录 fsync 打开失败(%s): %s", dir_path, e)
-        return
+    fd = os.open(str(dir_path), flags)
     try:
         os.fsync(fd)
-    except OSError as e:
-        log.warning("目录 fsync 执行失败(%s): %s", dir_path, e)
     finally:
         os.close(fd)
 
@@ -683,7 +689,7 @@ def assert_no_incomplete_restore(db_path: Path) -> None:
     stage = journal["stage"]
     raise IncompleteRestoreError(
         f"检测到未完成的数据库恢复事务({jpath.name}，当前阶段={stage})，已拒绝访问数据库以避免覆盖恢复现场或使用未经验证的数据库；"
-        f"请先执行安全恢复（recover_incomplete_restore 或 videokb restore <backup_path> --yes）。"
+        f"请先执行 `videokb recover-restore` 安全回滚到原状态（或执行 `videokb restore <backup_path> --yes`）。"
     )
 
 
@@ -760,9 +766,32 @@ def _backup_database_core(
             raise BackupError(f"清理临时备份伴生文件失败: {'; '.join(sidecar_errs)}")
 
         ver = verify_backup(tmp_path)
-        os.replace(tmp_path, target_path)
-        _fsync_dir(target_path.parent)
+        meta_file = backup_meta_path(target_path)
+        old_meta_bytes: bytes | None = None
+        if overwrite and meta_file.exists():
+            # 在覆盖正式 .db 之前先移走旧 .meta.json，避免进程在替换 .db 后、写新 .meta.json 前被强杀导致新库配旧 SHA-256
+            try:
+                old_meta_bytes = meta_file.read_bytes()
+                meta_file.unlink()
+                _fsync_dir(meta_file.parent)
+            except OSError as e:
+                raise BackupError(f"覆盖备份前清理旧元数据文件失败({meta_file}): {e}") from e
+
+        try:
+            os.replace(tmp_path, target_path)
+        except OSError as e:
+            if old_meta_bytes is not None and not meta_file.exists():
+                try:
+                    meta_file.write_bytes(old_meta_bytes)
+                except OSError:
+                    pass
+            raise BackupError(f"提交正式备份文件失败({target_path}): {e}") from e
+
         committed_db = True
+        try:
+            _fsync_dir(target_path.parent)
+        except OSError as e:
+            raise BackupError(f"正式备份文件已替换但目录同步(fsync)失败({target_path}): {e}") from e
     except Exception as orig_err:
         if not committed_db:
             cleanup_errs = _cleanup_uncommitted_backup_temp(tmp_path)
@@ -846,31 +875,278 @@ def backup_database(
         )
 
 
+def _is_sqlite_temp_in_use(tmp_db_path: Path) -> bool:
+    """非阻塞探测残留 .videokb_bak_*.tmp.db 是否仍被某个进程或 SQLite 连接占用；无法确认空闲时保守返回 True。"""
+    if not tmp_db_path.exists():
+        return False
+    try:
+        with tmp_db_path.open("rb") as f:
+            header = f.read(16)
+    except OSError:
+        return True
+    # 尚未写入完整 SQLite 头部的半成品临时文件，不调用 sqlite3.connect 以免副作用删除伴生文件
+    if len(header) < 16 or header != _SQLITE_MAGIC:
+        return False
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(tmp_db_path), timeout=0.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=0;")
+        conn.execute("PRAGMA locking_mode=EXCLUSIVE;")
+        conn.execute("BEGIN EXCLUSIVE;")
+        conn.execute("ROLLBACK;")
+        return False
+    except sqlite3.OperationalError as e:
+        msg = str(e).lower()
+        if "locked" in msg or "busy" in msg:
+            return True
+        raw_code = getattr(e, "sqlite_errorcode", None)
+        base_code = (raw_code & 0xFF) if isinstance(raw_code, int) else None
+        if base_code in (getattr(sqlite3, "SQLITE_CORRUPT", 11), getattr(sqlite3, "SQLITE_NOTADB", 26)):
+            return False
+        return True
+    except sqlite3.DatabaseError as e:
+        msg = str(e).lower()
+        if "not a database" in msg or "malformed" in msg or "corrupt" in msg:
+            return False
+        return True
+    except OSError:
+        return True
+    finally:
+        if conn is not None:
+            try:
+                conn.execute("PRAGMA locking_mode=NORMAL;")
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _cleanup_stale_backup_temps_unlocked(
+    db_path: Path,
+    *,
+    backups_dir: Path | None = None,
+    min_age_seconds: float = 300.0,
+) -> list[Path]:
+    """在已持独占维护锁且无未完成 Journal 的前提下，仅清理可证明属于 VideoKB 的陈旧残留临时文件。"""
+    if min_age_seconds < 0:
+        raise ValueError("min_age_seconds 不能为负数")
+
+    now = time.time()
+    bdir = backups_dir or (db_path.parent / "backups")
+    cleaned: list[Path] = []
+
+    scan_specs: list[tuple[Path, bool]] = [(db_path.parent, False)]
+    if not _same_path(bdir, db_path.parent):
+        scan_specs.append((bdir, True))
+    else:
+        scan_specs = [(db_path.parent, True)]
+
+    for scan_dir, allow_bak_tmp in scan_specs:
+        if not scan_dir.exists() or not scan_dir.is_dir() or scan_dir.is_symlink():
+            continue
+        dir_changed = False
+        bak_groups: dict[str, list[tuple[Path, float]]] = {}
+
+        with os.scandir(scan_dir) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+
+                name = entry.name
+                p = Path(entry.path)
+                if _RE_JSON_TMP.match(name):
+                    if now - st.st_mtime >= min_age_seconds:
+                        try:
+                            p.unlink()
+                            cleaned.append(p)
+                            dir_changed = True
+                        except OSError as e:
+                            log.warning("清理残留 JSON 临时文件失败: %s (%s)", p.name, e)
+                elif allow_bak_tmp and _RE_BAK_TMP.match(name):
+                    base_name = name[:-4] if name.endswith(("-wal", "-shm")) else name
+                    bak_groups.setdefault(base_name, []).append((p, st.st_mtime))
+
+        for base_name, members in bak_groups.items():
+            # 同一临时备份组的全部文件均须达到最小陈旧阈值
+            if any(now - mtime < min_age_seconds for _, mtime in members):
+                continue
+            base_path = scan_dir / base_name
+            if base_path.exists() and _is_sqlite_temp_in_use(base_path):
+                continue
+            # 按 -shm -> -wal -> .tmp.db 顺序清理
+            ordered = sorted(
+                (p for p, _ in members),
+                key=lambda x: 0 if x.name.endswith("-shm") else (1 if x.name.endswith("-wal") else 2),
+            )
+            for p in ordered:
+                if not p.exists():
+                    # SQLite 连接关闭时可能已自动回收空的临时 -wal/-shm
+                    cleaned.append(p)
+                    dir_changed = True
+                    continue
+                try:
+                    p.unlink()
+                    cleaned.append(p)
+                    dir_changed = True
+                except OSError as e:
+                    log.warning("清理残留备份临时文件失败: %s (%s)", p.name, e)
+
+        if dir_changed:
+            try:
+                _fsync_dir(scan_dir)
+            except OSError as e:
+                log.warning("清理残留临时文件后目录同步失败: %s (%s)", scan_dir, e)
+
+    return sorted(cleaned)
+
+
+def cleanup_stale_backup_temps(
+    db_path: Path,
+    *,
+    backups_dir: Path | None = None,
+    min_age_seconds: float = 300.0,
+) -> list[Path]:
+    """安全清理可证明属于 VideoKB 的陈旧备份/JSON 临时文件。
+
+    安全边界：
+    1. 必须获取目标数据库的独占内核维护锁，确保当前没有任何活跃的 VideoKB 备份/读写/恢复进程。
+    2. 必须通过 Restore Journal 前置守卫，绝不触碰未完成恢复现场或 .videokb_prev_* / .videokb_restore_*。
+    3. 不使用宽泛 glob，仅用严格锚定正则精确匹配 `.videokb_bak_<12hex>.tmp.db[-wal|-shm]` 与 `.videokb_json_<id>.tmp`。
+    4. 仅扫描该数据库自身目录与归属 backups 目录，绝不删除正式 `.db`、`.meta.json`、`.corrupt_evidence` 或 `.evidence.json`。
+    5. 结合最小陈旧时间阈值与非阻塞 SQLite 独占锁探测，确保绝不误删活跃临时文件。
+    """
+    with DatabaseMaintenanceLock(db_path, operation="cleanup_temps", mode="exclusive"):
+        assert_no_incomplete_restore(db_path)
+        return _cleanup_stale_backup_temps_unlocked(
+            db_path,
+            backups_dir=backups_dir,
+            min_age_seconds=min_age_seconds,
+        )
+
+
+def _classify_sqlite_probe_exception(e: Exception) -> bool:
+    """精确区分 SQLite 独占性探测异常的 5 类原因。
+
+    仅在能够确证为「数据库文件本身损坏（且非锁冲突/非 I/O 故障/非无法打开）」时返回 False；
+    其余任何锁冲突、文件系统 I/O 错误、无法打开或未知错误一律 fail closed 抛出异常。
+    """
+    raw_code = getattr(e, "sqlite_errorcode", None)
+    base_code = (raw_code & 0xFF) if isinstance(raw_code, int) else None
+    msg = str(e).lower()
+
+    # 1. 锁冲突 -> RestoreLockError
+    if base_code in (
+        getattr(sqlite3, "SQLITE_BUSY", 5),
+        getattr(sqlite3, "SQLITE_LOCKED", 6),
+    ) or any(tok in msg for tok in ("database is locked", "table is locked", "schema is locked", "locked", "busy")):
+        raise RestoreLockError(
+            f"数据库当前正被其他进程或外部 SQLite 连接占用({e})，无法确认安全替换条件；"
+            f"请先停止所有 VideoKB 进程并关闭外部 SQLite 工具后再恢复。"
+        ) from e
+
+    # 3. 普通文件系统 I/O / 权限 / 磁盘满 / 只读错误 -> RestoreError (fail closed)
+    if isinstance(e, OSError) or base_code in (
+        getattr(sqlite3, "SQLITE_IOERR", 10),
+        getattr(sqlite3, "SQLITE_FULL", 13),
+        getattr(sqlite3, "SQLITE_PERM", 3),
+        getattr(sqlite3, "SQLITE_READONLY", 8),
+    ) or any(
+        tok in msg
+        for tok in (
+            "disk i/o error",
+            "i/o error",
+            "ioerr",
+            "database or disk is full",
+            "disk full",
+            "readonly database",
+            "permission denied",
+            "access denied",
+        )
+    ):
+        raise RestoreError(
+            f"探测目标数据库时发生文件系统 I/O 或权限错误({e})，无法证明安全恢复条件，已拒绝恢复。"
+        ) from e
+
+    # 4. 数据库无法打开 / 内存不足 -> RestoreError (fail closed)
+    if base_code in (
+        getattr(sqlite3, "SQLITE_CANTOPEN", 14),
+        getattr(sqlite3, "SQLITE_NOMEM", 7),
+    ) or any(tok in msg for tok in ("unable to open database file", "cannot open", "cantopen", "out of memory")):
+        raise RestoreError(
+            f"目标数据库无法打开({e})，无法证明独占性与安全替换条件，已拒绝恢复。"
+        ) from e
+
+    # 2. 确证数据库损坏 -> 允许降级保存现场证据副本后恢复
+    if isinstance(e, sqlite3.DatabaseError) and (
+        base_code in (
+            getattr(sqlite3, "SQLITE_CORRUPT", 11),
+            getattr(sqlite3, "SQLITE_NOTADB", 26),
+        )
+        or any(
+            tok in msg
+            for tok in (
+                "file is not a database",
+                "database disk image is malformed",
+                "malformed",
+                "corrupt",
+            )
+        )
+    ):
+        return False
+
+    # 5. 未知错误 -> 绝不假定为数据库损坏，严格 fail closed
+    raise RestoreError(
+        f"探测目标数据库独占性时发生未知错误({type(e).__name__}: {e})，无法证明安全恢复条件，已拒绝恢复。"
+    ) from e
+
+
 def _assert_db_exclusive_usable(target_db_path: Path) -> tuple[bool, int | None]:
     """跨平台探测目标 SQLite 是否存在活跃外部读写连接并检查健康状态。
 
-    检测能力与平台边界：
-    - 使用 PRAGMA busy_timeout=0 + PRAGMA locking_mode=EXCLUSIVE + BEGIN EXCLUSIVE，
-      在 WAL 模式下可检测活跃外部写事务、活跃外部只读事务以及已读过数据库的外部 WAL 连接；
-      同时对 WAL 模式执行 PRAGMA wal_checkpoint(TRUNCATE) 验证 busy == 0。
-    - 剩余边界：对于非协作外部工具刚打开但尚未执行任何查询的懒连接，或 POSIX 上 DELETE 模式下的空闲连接，
-      SQLite 尚未持有文件锁且 POSIX 允许 os.replace() 替换已被打开的文件；因此操作契约要求用户在恢复前关闭外部 SQLite 工具。
-
-    返回 (original_db_was_healthy, original_item_count)：
-    - 若目标库不存在：返回 (False, None)。
-    - 若检测到锁冲突或外部连接占用：立即抛 RestoreLockError。
-    - 若目标库损坏或 Schema 不兼容：返回 (False, None)（允许降级保留现场证据副本并恢复）。
-    - 若目标库健康且无外部占用：返回 (True, item_count)。
+    严格区分 5 类异常：
+    1. 锁或共享冲突 -> 抛 RestoreLockError。
+    2. 确证数据库损坏或 Schema 不兼容 -> 返回 (False, None)（允许降级保留现场证据副本并恢复）。
+    3. 文件系统 I/O 或权限错误 -> 抛 RestoreError（fail closed）。
+    4. 数据库无法打开或非普通文件 -> 抛 RestoreError（fail closed）。
+    5. 未知异常 -> 抛 RestoreError（fail closed）。
     """
-    if not target_db_path.exists():
+    try:
+        st = target_db_path.stat()
+    except FileNotFoundError:
         return False, None
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM) or getattr(e, "winerror", None) in (32, 33):
+            raise RestoreLockError(
+                f"目标数据库正被其他进程独占或拒绝访问({e})，无法确认安全替换条件，已拒绝恢复。"
+            ) from e
+        raise RestoreError(
+            f"无法读取目标数据库文件状态（文件系统 I/O 错误: {e}），无法证明安全恢复条件，已拒绝恢复。"
+        ) from e
 
-    # 先只读校验 16 字节 SQLite 文件头，避免对非 SQLite 损坏文件调用 sqlite3.connect 导致伴生 WAL/SHM 现场被修改
+    if not stat.S_ISREG(st.st_mode):
+        raise RestoreError(f"目标数据库路径不是普通文件({target_db_path})，无法安全恢复。")
+
+    # 先只读校验 16 字节 SQLite 文件头，避免对非 SQLite 损坏文件调用 sqlite3.connect 破坏伴生 WAL/SHM 现场
     try:
         with target_db_path.open("rb") as f:
             header = f.read(16)
-    except OSError:
-        return False, None
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM) or getattr(e, "winerror", None) in (32, 33):
+            raise RestoreLockError(
+                f"目标数据库文件正被其他进程锁定或拒绝访问({e})，无法确认安全替换条件，已拒绝恢复。"
+            ) from e
+        raise RestoreError(
+            f"读取目标数据库文件头时发生文件系统 I/O 错误({e})，无法证明安全恢复条件，已拒绝恢复。"
+        ) from e
     if len(header) < 16 or header != _SQLITE_MAGIC:
         return False, None
 
@@ -897,17 +1173,10 @@ def _assert_db_exclusive_usable(target_db_path: Path) -> tuple[bool, int | None]
             return True, item_count
         except (BackupIntegrityError, SchemaCompatibilityError):
             return False, None
-    except RestoreLockError:
+    except RestoreError:
         raise
-    except sqlite3.OperationalError as e:
-        msg = str(e).lower()
-        if "locked" in msg or "busy" in msg:
-            raise RestoreLockError(
-                f"数据库当前正被其他进程或外部 SQLite 连接占用({e})，无法确认安全替换条件；"
-                f"请先停止所有 VideoKB 进程并关闭外部 SQLite 工具后再恢复。"
-            ) from e
-        return False, None
-    except sqlite3.DatabaseError:
+    except Exception as e:
+        _classify_sqlite_probe_exception(e)
         return False, None
     finally:
         if conn is not None:
@@ -975,10 +1244,12 @@ def _create_raw_safety_copy(target_db_path: Path, safety_dir: Path, *, reason: s
     _atomic_write_json(ev_meta_path, evidence_payload)
 
     if copy_errors:
-        raise RestoreError(
+        err = RestoreError(
             f"保存损坏数据库伴生 WAL/SHM 现场证据失败({'; '.join(copy_errors)})；"
             f"已记录证据清单于 {ev_meta_path}，已中止恢复以防丢失原始现场。"
         )
+        err.evidence_meta_path = ev_meta_path  # type: ignore[attr-defined]
+        raise err
     return raw_dst
 
 
@@ -1029,6 +1300,9 @@ def _rollback_journal_files(journal: dict[str, Any], target_db_path: Path) -> No
     prev_shm = Path(journal["prev_shm"]) if journal.get("prev_shm") else None
     staged_db = Path(journal["staged_db"]) if journal.get("staged_db") else None
     staged_sha256 = str(journal.get("staged_sha256") or "")
+    orig_db_sha256 = str(journal.get("original_db_sha256") or "")
+    orig_wal_sha256 = str(journal.get("original_wal_sha256") or "")
+    orig_shm_sha256 = str(journal.get("original_shm_sha256") or "")
 
     live_db = target_db_path
     live_wal = _wal_path(target_db_path)
@@ -1042,6 +1316,15 @@ def _rollback_journal_files(journal: dict[str, Any], target_db_path: Path) -> No
     prev_shm_ex = bool(prev_shm and prev_shm.exists())
     staged_ex = bool(staged_db and staged_db.exists())
 
+    # 0) 幂等重入检测：若上一次回滚在中途（prev_db 已归位到 live_db 后）因 fsync 错误或强杀中断，通过原库 SHA-256 严格证明
+    already_restored_main_db = (
+        had_existing_db
+        and not prev_db_ex
+        and live_db_ex
+        and bool(orig_db_sha256)
+        and _sha256_file(live_db).lower() == orig_db_sha256.lower()
+    )
+
     # 1) 判定新数据库是否已经替换到正式路径
     new_db_swapped_in = False
     if stage == "swapped_new":
@@ -1049,28 +1332,35 @@ def _rollback_journal_files(journal: dict[str, Any], target_db_path: Path) -> No
             raise RestoreError(
                 "Restore Journal 阶段为 swapped_new，但暂存新库文件仍然存在，文件状态矛盾，已保留现场并拒绝自动回滚。"
             )
-        new_db_swapped_in = True
+        new_db_swapped_in = not already_restored_main_db
     elif stage == "moved_old":
         if staged_ex:
-            if live_db_ex:
+            if live_db_ex and not already_restored_main_db:
                 raise RestoreError(
                     "Restore Journal 阶段为 moved_old 且暂存新库未移动，但正式路径存在未知数据库文件，已保留现场并拒绝自动回滚。"
                 )
             new_db_swapped_in = False
         elif live_db_ex:
-            # 中断窗口：os.replace(staged_db, live_db) 已执行，但 Journal 尚未推进到 swapped_new
-            if not staged_sha256:
-                raise RestoreError(
-                    "Restore Journal 阶段为 moved_old 且正式路径存在数据库，但缺少 staged_sha256 无法证明归属，已保留现场并拒绝自动清理。"
-                )
-            actual_live_sha = _sha256_file(live_db)
-            if actual_live_sha.lower() != staged_sha256.lower():
-                raise RestoreError(
-                    "Restore Journal 阶段为 moved_old，正式路径数据库的 SHA-256 与暂存新库不一致，无法确认归属，已保留现场并拒绝覆盖。"
-                )
-            new_db_swapped_in = True
+            if already_restored_main_db:
+                new_db_swapped_in = False
+            else:
+                # 中断窗口：os.replace(staged_db, live_db) 已执行，但 Journal 尚未推进到 swapped_new
+                if not staged_sha256:
+                    raise RestoreError(
+                        "Restore Journal 阶段为 moved_old 且正式路径存在数据库，但缺少 staged_sha256 无法证明归属，已保留现场并拒绝自动清理。"
+                    )
+                actual_live_sha = _sha256_file(live_db)
+                if actual_live_sha.lower() != staged_sha256.lower():
+                    raise RestoreError(
+                        "Restore Journal 阶段为 moved_old，正式路径数据库的 SHA-256 与暂存新库不一致，无法确认归属，已保留现场并拒绝覆盖。"
+                    )
+                new_db_swapped_in = True
         else:
-            if staged_db is not None:
+            if staged_db is not None and not prev_db_ex:
+                raise RestoreError(
+                    "Restore Journal 阶段为 moved_old，但暂存新库与正式数据库均不存在，状态异常，已保留现场。"
+                )
+            if staged_db is not None and prev_db_ex:
                 raise RestoreError(
                     "Restore Journal 阶段为 moved_old，但暂存新库与正式数据库均不存在，状态异常，已保留现场。"
                 )
@@ -1110,9 +1400,9 @@ def _rollback_journal_files(journal: dict[str, Any], target_db_path: Path) -> No
 
     # 3) 逐个校验 WAL 与 SHM 归属证明，绝不误删原始 WAL/SHM
     proven_new_sidecars: list[Path] = []
-    for label, live_side, live_ex, prev_ex, had_orig in (
-        ("WAL", live_wal, live_wal_ex, prev_wal_ex, had_existing_wal),
-        ("SHM", live_shm, live_shm_ex, prev_shm_ex, had_existing_shm),
+    for label, live_side, live_ex, prev_ex, had_orig, orig_side_sha in (
+        ("WAL", live_wal, live_wal_ex, prev_wal_ex, had_existing_wal, orig_wal_sha256),
+        ("SHM", live_shm, live_shm_ex, prev_shm_ex, had_existing_shm, orig_shm_sha256),
     ):
         if not live_ex:
             continue
@@ -1124,6 +1414,20 @@ def _rollback_journal_files(journal: dict[str, Any], target_db_path: Path) -> No
                     f"无法证明正式路径上的 {label} 文件属于新数据库（prev_{label.lower()} 不存在且不能排除原 {label} 残留），"
                     f"已保留现场并拒绝自动清理。"
                 )
+        elif already_restored_main_db:
+            if prev_ex:
+                # 上次回滚已归位主 DB 但尚未归位伴生文件，若正式路径仍有残留新伴生文件且 prev_ex 存在，安全清理后由下方归位 prev_side
+                proven_new_sidecars.append(live_side)
+            elif had_orig is False:
+                # 原库本无伴生文件，当前残留伴生文件必属新库，安全清理
+                proven_new_sidecars.append(live_side)
+            elif had_orig is True and orig_side_sha and _sha256_file(live_side).lower() == orig_side_sha.lower():
+                # 伴生文件也已在上次回滚中归位并通过哈希确认，保留不动
+                pass
+            else:
+                raise RestoreError(
+                    f"回滚重入时无法确认正式路径 {label} 文件归属，已保留现场并拒绝自动清理。"
+                )
         else:
             if prev_ex:
                 raise RestoreError(
@@ -1133,11 +1437,12 @@ def _rollback_journal_files(journal: dict[str, Any], target_db_path: Path) -> No
 
     # 4) 执行原子归位与父目录 fsync
     parent_dir = target_db_path.parent
+    for new_side in proven_new_sidecars:
+        if new_side.exists():
+            new_side.unlink()
+            _fsync_dir(parent_dir)
+
     if new_db_swapped_in:
-        for new_side in proven_new_sidecars:
-            if new_side.exists():
-                new_side.unlink()
-                _fsync_dir(parent_dir)
         if had_existing_db:
             assert prev_db is not None
             os.replace(prev_db, live_db)
@@ -1232,8 +1537,11 @@ def _rollback_and_verify_journal(
                         p.unlink()
                     except OSError as e:
                         log.warning("verified 阶段清理临时文件失败: %s (%s)", p.name, e)
-        jpath.unlink(missing_ok=True)
-        _fsync_dir(parent_dir)
+        try:
+            jpath.unlink(missing_ok=True)
+            _fsync_dir(parent_dir)
+        except OSError as e:
+            raise RestoreError(f"verified 阶段清理 Restore Journal 或目录同步失败({jpath.name}): {e}") from e
         return {"action": "finalized_cleanup", "previous_stage": stage, "target_db": str(target_db_path)}
 
     try:
@@ -1243,8 +1551,11 @@ def _rollback_and_verify_journal(
 
     _verify_post_rollback(journal, target_db_path)
 
-    jpath.unlink(missing_ok=True)
-    _fsync_dir(parent_dir)
+    try:
+        jpath.unlink(missing_ok=True)
+        _fsync_dir(parent_dir)
+    except OSError as e:
+        raise RestoreError(f"回滚已验证通过但清理 Restore Journal 或目录同步失败({jpath.name}): {e}") from e
     return {"action": "rolled_back", "previous_stage": stage, "target_db": str(target_db_path)}
 
 
@@ -1290,8 +1601,8 @@ def _move_live_db_aside(
         for src, dst, hook_name in steps:
             if src.exists():
                 os.replace(src, dst)
-                _fsync_dir(parent_dir)
                 moved.append((src, dst))
+                _fsync_dir(parent_dir)
                 if _sync_hook is not None:
                     _sync_hook(hook_name)
     except OSError as e:
@@ -1405,7 +1716,10 @@ def restore_database(
                     staged_db.unlink(missing_ok=True)
                 except OSError:
                     pass
-                raise RestoreError(f"恢复前保护当前数据库失败，已中止恢复: {e}") from e
+                wrap_err = RestoreError(f"恢复前保护当前数据库失败，已中止恢复: {e}")
+                if hasattr(e, "evidence_meta_path"):
+                    wrap_err.evidence_meta_path = getattr(e, "evidence_meta_path")  # type: ignore[attr-defined]
+                raise wrap_err from e
         else:
             # 原主库不存在但存在孤立 WAL/SHM 时拒绝盲目覆盖
             if _wal_path(target_db_path).exists() or _shm_path(target_db_path).exists():
@@ -1415,9 +1729,16 @@ def restore_database(
                     pass
                 raise RestoreError("目标主数据库不存在但发现孤立的 WAL/SHM 文件，状态不明，已拒绝恢复。")
 
-        # 7) 在移动任何正式数据库文件之前，记录真实存在的 WAL/SHM 并原子写入 Restore Journal (stage="prepared")
+        # 6.5) 备份拷贝期间可能耗时数百毫秒，移动文件前再次执行快速非阻塞独占性复核以收敛外部介入窗口
+        if had_existing_db and original_db_was_healthy:
+            _assert_db_exclusive_usable(target_db_path)
+
+        # 7) 在移动任何正式数据库文件之前，记录真实存在的 WAL/SHM 与原文件 SHA-256 并原子写入 Restore Journal (stage="prepared")
         had_existing_wal = _wal_path(target_db_path).exists()
         had_existing_shm = _shm_path(target_db_path).exists()
+        orig_db_sha = _sha256_file(target_db_path) if had_existing_db else ""
+        orig_wal_sha = _sha256_file(_wal_path(target_db_path)) if had_existing_wal else ""
+        orig_shm_sha = _sha256_file(_shm_path(target_db_path)) if had_existing_shm else ""
         journal_data: dict[str, Any] = {
             "version": BACKUP_FORMAT_VERSION,
             "stage": "prepared",
@@ -1430,6 +1751,9 @@ def restore_database(
             "had_existing_shm": had_existing_shm,
             "original_db_was_healthy": original_db_was_healthy,
             "original_item_count": original_item_count,
+            "original_db_sha256": orig_db_sha,
+            "original_wal_sha256": orig_wal_sha,
+            "original_shm_sha256": orig_shm_sha,
             "prev_db": str(prev_db.resolve(strict=False)),
             "prev_wal": str(prev_wal.resolve(strict=False)),
             "prev_shm": str(prev_shm.resolve(strict=False)),
@@ -1446,15 +1770,20 @@ def restore_database(
                 staged_db.unlink(missing_ok=True)
             except OSError:
                 pass
+            # 尚未移动任何正式库文件；若临时 Journal 已替换但目录 fsync 失败，优先尝试清理以免无故锁库
+            try:
+                jpath.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise RestoreError(f"写入 Restore Journal 失败，已中止恢复: {e}") from e
 
         if _sync_hook is not None:
             _sync_hook("prepared")
 
         def _update_journal(stage: str) -> None:
-            journal_data["stage"] = stage
-            journal_data["updated_at"] = _now_iso()
-            _atomic_write_json(jpath, journal_data)
+            next_data = {**journal_data, "stage": stage, "updated_at": _now_iso()}
+            _atomic_write_json(jpath, next_data)
+            journal_data.update(next_data)
 
         try:
             # 8) 按 SHM -> WAL -> 主 DB 顺序移走旧数据库文件（每步均 fsync 父目录），完成后再推进 Journal
@@ -1491,6 +1820,19 @@ def restore_database(
                 )
             _update_journal("verified")
         except Exception as e:
+            # 若磁盘上 Journal 已经落入 verified（新库已自检通过，仅目录 fsync 报错），保留 verified Journal 交由 recover-restore 收尾
+            disk_stage = ""
+            try:
+                if jpath.exists():
+                    disk_stage = str(json.loads(jpath.read_text(encoding="utf-8")).get("stage") or "")
+            except Exception:
+                disk_stage = ""
+            if disk_stage == "verified":
+                raise RestoreError(
+                    f"恢复新库已通过自检，但持久化 verified Journal 阶段时发生错误({e})；"
+                    f"Restore Journal 已保留于 {jpath}，请执行 `videokb recover-restore` 完成收尾清理。"
+                ) from e
+
             # 进程内异常基于 Restore Journal 安全回滚，并强制通过回滚后验证才允许删除 Journal
             try:
                 _rollback_and_verify_journal(journal_data, target_db_path, jpath)
@@ -1513,7 +1855,16 @@ def restore_database(
             jpath.unlink(missing_ok=True)
             _fsync_dir(target_db_path.parent)
         except OSError as e:
-            log.warning("恢复已成功验证但清理 Restore Journal 失败: %s (%s)", jpath.name, e)
+            raise RestoreError(
+                f"恢复已成功验证但最终清理 Restore Journal 或同步目录失败({jpath.name}: {e})；"
+                f"请执行 `videokb recover-restore` 完成收尾清理。"
+            ) from e
+
+        # 顺带在独占锁保护下安全清理陈旧的残留备份临时文件（默认 300s 阈值，绝不触碰正式备份）
+        try:
+            _cleanup_stale_backup_temps_unlocked(target_db_path, backups_dir=safety_dir, min_age_seconds=300.0)
+        except Exception as clean_err:
+            log.warning("恢复后清理陈旧临时文件跳过: %s", clean_err)
 
         return RestoreResult(
             applied=True,
