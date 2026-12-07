@@ -10,7 +10,7 @@ from .backup import (
     _same_path,
     assert_no_incomplete_restore,
 )
-from .db import init_db, upsert_item
+from .db import init_db, is_audio_only_path, upsert_item
 
 
 def migrate_old_videos(old_db_path: Path, new_db_path: Path) -> int:
@@ -44,6 +44,7 @@ def migrate_old_videos(old_db_path: Path, new_db_path: Path) -> int:
         count = 0
         try:
             for r in rows:
+                raw_media = r["video_path"] or ""
                 upsert_item(conn, {
                     "platform": "douyin",
                     "platform_id": r["aweme_id"],
@@ -53,7 +54,8 @@ def migrate_old_videos(old_db_path: Path, new_db_path: Path) -> int:
                     "publish_time": r["publish_time"] or "",
                     "source_type": r["source_type"] or "favorite",
                     "collection_name": r["collection_name"] or "",
-                    "video_path": r["video_path"] or "",
+                    "video_path": "" if is_audio_only_path(raw_media) else raw_media,
+                    "audio_path": raw_media if is_audio_only_path(raw_media) else "",
                     "transcript_path": r["transcript_path"] or "",
                     "note_path": r["note_path"] or "",
                     "asr_status": r["asr_status"] or "pending",

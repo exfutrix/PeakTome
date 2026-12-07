@@ -34,16 +34,21 @@ class YtDlpAdapterBase(PlatformAdapter):
             source_type=source_type,
         )
 
-    def download(self, item: VideoRecord, dest_dir: Path) -> VideoRecord:
+    def download(self, item: VideoRecord, dest_dir: Path, *, audio_only: bool = True) -> VideoRecord:
         url = item.url or self._video_url(item.platform_id)
-        item.video_path = str(
+        downloaded = str(
             ytdlp.download_media(
                 url,
                 dest_dir,
+                audio_only=audio_only,
                 platform=self.platform.value,
                 platform_id=item.platform_id,
             )
         )
+        if audio_only:
+            item.audio_path = downloaded
+        else:
+            item.video_path = downloaded
         return item
 
     def fetch_subtitles(self, item: VideoRecord, dest_dir: Path) -> Path | None:

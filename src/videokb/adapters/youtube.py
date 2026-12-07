@@ -42,5 +42,5 @@ class YouTubeAdapter(YtDlpAdapterBase):
         # 单条视频链接
         return [self._info_to_record(info, SourceType.MANUAL)]
 
-    def download(self, item: VideoRecord, dest_dir: Path) -> VideoRecord:
-        return super().download(item, dest_dir)
+    def download(self, item: VideoRecord, dest_dir: Path, *, audio_only: bool = True) -> VideoRecord:
+        return super().download(item, dest_dir, audio_only=audio_only)

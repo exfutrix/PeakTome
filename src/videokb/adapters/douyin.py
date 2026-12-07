@@ -15,7 +15,9 @@ from videokb.models import Platform, SourceType, VideoRecord
 
 _AWEME_RE = re.compile(r"_(\d{18,20})$")
 _DATETIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ _](\d{2})[.](\d{2})[.](\d{2})")
-_MEDIA_SUFFIXES = {".mp4", ".mov", ".mkv", ".mp3", ".m4a"}
+_VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv"}
+_AUDIO_SUFFIXES = {".mp3", ".m4a"}
+_MEDIA_SUFFIXES = _VIDEO_SUFFIXES | _AUDIO_SUFFIXES
 
 
 def parse_douyin_filename(stem: str) -> dict:
@@ -106,6 +108,8 @@ class DouyinAdapter(PlatformAdapter):
                 continue
             parent_name = media_file.parent.name
             is_like = "喜欢" in str(media_file) or "like" in str(media_file).lower()
+            suffix = media_file.suffix.lower()
+            resolved_path = str(media_file.resolve())
             records.append(VideoRecord(
                 platform=self.platform,
                 platform_id=parsed["aweme_id"],
@@ -116,7 +120,8 @@ class DouyinAdapter(PlatformAdapter):
                 collection_name=_collection_from_parent(parent_name),
                 tags=parsed["tags"],
                 url=f"https://www.douyin.com/video/{parsed['aweme_id']}",
-                video_path=str(media_file.resolve()),
+                video_path=resolved_path if suffix in _VIDEO_SUFFIXES else "",
+                audio_path=resolved_path if suffix in _AUDIO_SUFFIXES else "",
             ))
         return records
 

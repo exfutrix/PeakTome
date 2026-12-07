@@ -22,11 +22,19 @@ from .backup import (
     restore_journal_path,
     verify_backup,
 )
-from .db import REQUIRED_ITEMS_COLUMNS, SUPPORTED_USER_VERSION, init_db, upsert_item
+from .db import (
+    REQUIRED_ITEMS_COLUMNS,
+    SUPPORTED_USER_VERSION,
+    detect_misplaced_audio_paths,
+    init_db,
+    is_audio_only_path,
+    upsert_item,
+)
 from .migrations import migrate_old_videos
 
 __all__ = [
     "init_db", "upsert_item", "migrate_old_videos",
+    "detect_misplaced_audio_paths", "is_audio_only_path",
     "REQUIRED_ITEMS_COLUMNS", "SUPPORTED_USER_VERSION",
     "BACKUP_FORMAT_VERSION", "BackupError", "BackupMetadataError",
     "BackupIntegrityError", "SchemaCompatibilityError",

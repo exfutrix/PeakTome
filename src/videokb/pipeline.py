@@ -57,6 +57,7 @@ def _record_to_item(r: VideoRecord) -> dict:
         "collection_name": r.collection_name,
         "video_path": r.video_path,
         "subtitle_path": r.subtitle_path,
+        "audio_path": r.audio_path,
         "transcript_path": r.transcript_path,
         "note_path": r.note_path,
         "tags_json": json.dumps(r.tags, ensure_ascii=False),
@@ -88,6 +89,7 @@ def _row_to_record(row) -> VideoRecord:
         collection_name=row["collection_name"] or "",
         video_path=row["video_path"] or "",
         subtitle_path=row["subtitle_path"] or "",
+        audio_path=row["audio_path"] or "",
         transcript_path=row["transcript_path"] or "",
         note_path=row["note_path"] or "",
         category=row["category"] or "",
@@ -294,17 +296,21 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
             for row in conn.execute(q, params):
                 item = _row_to_record(row)
                 try:
-                    if not item.video_path or not Path(item.video_path).exists():
+                    has_local_media = (
+                        (bool(item.audio_path) and Path(item.audio_path).exists())
+                        or (bool(item.video_path) and Path(item.video_path).exists())
+                    )
+                    if not has_local_media:
                         item = adapter.download(item, media_dir)
                         conn.execute(
-                            "UPDATE items SET video_path=? WHERE platform=? AND platform_id=?",
-                            (item.video_path, platform, item.platform_id),
+                            "UPDATE items SET video_path=?, audio_path=? WHERE platform=? AND platform_id=?",
+                            (item.video_path, item.audio_path, platform, item.platform_id),
                         )
                     tp = obtain_transcript(item, adapter=adapter, transcriber=transcriber, out_dir=transcript_dir)
                     nv = int(_check_transcript_density(tp.read_text(encoding="utf-8", errors="ignore")))
                     conn.execute(
-                        "UPDATE items SET transcript_path=?, asr_status='done', needs_visual=?, updated_at=? WHERE platform=? AND platform_id=?",
-                        (str(tp), nv, _now(), platform, item.platform_id),
+                        "UPDATE items SET subtitle_path=?, transcript_path=?, asr_status='done', needs_visual=?, updated_at=? WHERE platform=? AND platform_id=?",
+                        (item.subtitle_path, str(tp), nv, _now(), platform, item.platform_id),
                     )
                     stats["transcribed"] += 1
                 except Exception as e:

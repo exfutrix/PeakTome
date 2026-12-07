@@ -107,6 +107,7 @@ def upsert_item(conn: sqlite3.Connection, item: dict[str, Any]) -> bool:
                 url = CASE WHEN url = '' THEN ? ELSE url END,
                 collection_name = CASE WHEN collection_name = '' THEN ? ELSE collection_name END,
                 video_path = CASE WHEN video_path = '' THEN ? ELSE video_path END,
+                audio_path = CASE WHEN audio_path = '' THEN ? ELSE audio_path END,
                 updated_at = ?
             WHERE platform = ? AND platform_id = ?
             """,
@@ -116,6 +117,7 @@ def upsert_item(conn: sqlite3.Connection, item: dict[str, Any]) -> bool:
                 item.get("url", ""),
                 item.get("collection_name", ""),
                 item.get("video_path", ""),
+                item.get("audio_path", ""),
                 now,
                 platform,
                 platform_id,
@@ -164,3 +166,44 @@ def upsert_item(conn: sqlite3.Connection, item: dict[str, Any]) -> bool:
     )
     conn.commit()
     return True
+
+
+_AUDIO_ONLY_SUFFIXES = frozenset({".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg", ".opus", ".wma"})
+
+
+def is_audio_only_path(path_str: str) -> bool:
+    """判断路径是否指向纯音频文件（含已知音频后缀或 .audio.<ext> 命名）。"""
+    if not path_str:
+        return False
+    p = Path(path_str)
+    if p.suffix.lower() in _AUDIO_ONLY_SUFFIXES:
+        return True
+    return p.stem.lower().endswith(".audio")
+
+
+def detect_misplaced_audio_paths(db_path: Path) -> list[dict[str, str]]:
+    """只读检测历史数据库中被误写入 video_path 的音频文件路径，绝不修改数据库。"""
+    if not db_path.exists():
+        return []
+    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT platform, platform_id, video_path, audio_path FROM items WHERE video_path != ''"
+        ).fetchall()
+        findings: list[dict[str, str]] = []
+        for r in rows:
+            vp = r["video_path"] or ""
+            if is_audio_only_path(vp):
+                findings.append(
+                    {
+                        "platform": r["platform"],
+                        "platform_id": r["platform_id"],
+                        "video_path": vp,
+                        "audio_path": r["audio_path"] or "",
+                    }
+                )
+        return findings
+    finally:
+        conn.close()
