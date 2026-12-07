@@ -1433,3 +1433,582 @@ def test_h19_rollback_reentry_after_mid_rollback_kill_with_wal(tmp_path):
     assert not jpath.exists()
     assert not prev_wal.exists()
     assert not prev_shm.exists()
+
+
+# =============================================================================
+# 24. Batch 4.1.2 T1: W1 真实子进程强杀（删旧 metadata 后、替换正式 DB 前）
+# =============================================================================
+def test_h20_t1_real_kill_overwrite_after_unlink_old_meta(tmp_path):
+    from videokb.storage.backup import _sha256_file
+
+    db_path = tmp_path / "live.db"
+    _seed_items(db_path, ["v1", "v2"])
+    target_bak = tmp_path / "backups" / "fixed.db"
+    first = backup_database(db_path, dest_path=target_bak)
+    old_sha = first.sha256
+    assert backup_meta_path(target_bak).is_file()
+
+    # 演进源库后执行 overwrite=True，在删除旧 metadata 后立即真实强杀子进程
+    _seed_items(db_path, ["v3"])
+    kill_code = """
+import sys, time
+from pathlib import Path
+from videokb.storage import backup_database
+
+def _hook(pt: str):
+    if pt == "after_unlink_old_meta":
+        print(f"READY:{pt}", flush=True)
+        time.sleep(60)
+
+backup_database(Path(sys.argv[1]), dest_path=Path(sys.argv[2]), overwrite=True, _sync_hook=_hook)
+"""
+    proc = _spawn_python(kill_code, str(db_path), str(target_bak))
+    _wait_ready_and_kill(proc, "READY:after_unlink_old_meta")
+
+    # 旧 DB 仍完整存在且哈希不变，旧 metadata 已缺失
+    assert target_bak.is_file()
+    assert _sha256_file(target_bak) == old_sha
+    assert not backup_meta_path(target_bak).exists()
+
+    # verify_backup 能通过 SQLite integrity 与 Schema 校验
+    ver = verify_backup(target_bak)
+    assert ver.integrity_ok is True
+    assert ver.metadata_present is False
+    assert ver.metadata_verified is False
+    assert ver.item_count == 2
+
+    # 使用该旧备份恢复到隔离数据库后，原始记录完整
+    isolated_restore_db = tmp_path / "restored_t1" / "sync_state.db"
+    rres = restore_database(target_bak, isolated_restore_db, confirm=True)
+    assert rres.applied is True
+    assert _read_ids(isolated_restore_db) == ["v1", "v2"]
+
+
+# =============================================================================
+# 25. Batch 4.1.2 T2: W2 真实子进程强杀（新 DB 替换成功后、写新 metadata 前）
+# =============================================================================
+def test_h21_t2_real_kill_overwrite_after_replace_backup_db(tmp_path):
+    from videokb.storage.backup import _sha256_file
+
+    db_path = tmp_path / "live.db"
+    _seed_items(db_path, ["v1"])
+    target_bak = tmp_path / "backups" / "fixed.db"
+    first = backup_database(db_path, dest_path=target_bak)
+    old_sha = first.sha256
+    assert backup_meta_path(target_bak).is_file()
+
+    _seed_items(db_path, ["v2", "v3"])
+    kill_code = """
+import sys, time
+from pathlib import Path
+from videokb.storage import backup_database
+
+def _hook(pt: str):
+    if pt == "after_replace_backup_db":
+        print(f"READY:{pt}", flush=True)
+        time.sleep(60)
+
+backup_database(Path(sys.argv[1]), dest_path=Path(sys.argv[2]), overwrite=True, _sync_hook=_hook)
+"""
+    proc = _spawn_python(kill_code, str(db_path), str(target_bak))
+    _wait_ready_and_kill(proc, "READY:after_replace_backup_db")
+
+    # 新 DB 已完整存在，旧 metadata 已提前删除不会造成 SHA-256 冲突
+    assert target_bak.is_file()
+    new_sha = _sha256_file(target_bak)
+    assert new_sha != old_sha
+    assert not backup_meta_path(target_bak).exists()
+
+    ver = verify_backup(target_bak)
+    assert ver.integrity_ok is True
+    assert ver.metadata_present is False
+    assert ver.metadata_verified is False
+    assert ver.item_count == 3
+
+    isolated_restore_db = tmp_path / "restored_t2" / "sync_state.db"
+    rres = restore_database(target_bak, isolated_restore_db, confirm=True)
+    assert rres.applied is True
+    assert _read_ids(isolated_restore_db) == ["v1", "v2", "v3"]
+
+
+# =============================================================================
+# 26. Batch 4.1.2 T3: W1b 旧 metadata 删除后 _fsync_dir 失败（原子恢复成功与恢复失败双路径）
+# =============================================================================
+def test_h22_t3_w1b_fsync_dir_failure_atomic_meta_recovery_and_error_chain(tmp_path, monkeypatch):
+    import errno
+    import videokb.storage.backup as bak_mod
+    from videokb.storage.backup import _sha256_file
+
+    db_path = tmp_path / "live.db"
+    _seed_items(db_path, ["m1", "m2"])
+    target_bak = tmp_path / "backups" / "w1b.db"
+    first = backup_database(db_path, dest_path=target_bak)
+    meta_file = backup_meta_path(target_bak)
+    orig_db_sha = first.sha256
+    orig_meta_bytes = meta_file.read_bytes()
+
+    _seed_items(db_path, ["m3"])
+    real_fsync_dir = bak_mod._fsync_dir
+
+    # (a) 首次目录 fsync（旧 metadata unlink 后）抛 OSError，随后原子恢复旧 metadata 成功
+    calls = {"n": 0}
+
+    def _fail_once_on_unlink_fsync(d: Path):
+        if d == meta_file.parent and not meta_file.exists() and calls["n"] == 0:
+            calls["n"] += 1
+            raise OSError(errno.EIO, "w1b unlink dir fsync EIO")
+        return real_fsync_dir(d)
+
+    monkeypatch.setattr(bak_mod, "_fsync_dir", _fail_once_on_unlink_fsync)
+    with pytest.raises(BackupError, match="已原子恢复旧元数据") as exc_ok:
+        backup_database(db_path, dest_path=target_bak, overwrite=True)
+    monkeypatch.undo()
+
+    assert calls["n"] == 1
+    assert isinstance(exc_ok.value.__cause__, OSError)
+    assert _sha256_file(target_bak) == orig_db_sha
+    assert meta_file.is_file()
+    assert meta_file.read_bytes() == orig_meta_bytes
+    assert list(target_bak.parent.glob(".videokb_bak_*")) == []
+    assert list(target_bak.parent.glob(".videokb_json_*")) == []
+    ver_a = verify_backup(target_bak)
+    assert ver_a.metadata_verified is True and ver_a.item_count == 2
+
+    # (b) 目录 fsync 持续失败导致旧 metadata 原子恢复也失败 -> 绝不静默吞掉，同时保留原始异常与恢复异常
+    def _fail_all_bdir_fsync(d: Path):
+        if d == meta_file.parent:
+            raise OSError(errno.EIO, "w1b persistent dir fsync EIO")
+        return real_fsync_dir(d)
+
+    monkeypatch.setattr(bak_mod, "_fsync_dir", _fail_all_bdir_fsync)
+    with pytest.raises(BackupError) as exc_both:
+        backup_database(db_path, dest_path=target_bak, overwrite=True)
+    monkeypatch.undo()
+
+    msg = str(exc_both.value)
+    assert "w1b persistent dir fsync EIO" in msg
+    assert "原子恢复旧元数据失败" in msg
+    assert isinstance(exc_both.value.__cause__, OSError)
+    restore_sub_err = getattr(exc_both.value, "metadata_restore_error", None)
+    assert isinstance(restore_sub_err, OSError)
+    # 旧 DB 仍然完好未被破坏，且不存在半截临时文件
+    assert _sha256_file(target_bak) == orig_db_sha
+    assert list(target_bak.parent.glob(".videokb_bak_*")) == []
+    assert list(target_bak.parent.glob(".videokb_json_*")) == []
+
+
+# =============================================================================
+# 27. Batch 4.1.2 T4: W3 正式 DB os.replace 失败（不执行真实替换，原子恢复旧 metadata）
+# =============================================================================
+def test_h23_t4_w3_os_replace_failure_preserves_old_db_and_restores_meta(tmp_path, monkeypatch):
+    import videokb.storage.backup as bak_mod
+    from videokb.storage.backup import _sha256_file
+
+    db_path = tmp_path / "live.db"
+    _seed_items(db_path, ["old1", "old2"])
+    target_bak = tmp_path / "backups" / "w3.db"
+    first = backup_database(db_path, dest_path=target_bak)
+    meta_file = backup_meta_path(target_bak)
+    orig_db_sha = first.sha256
+    orig_meta_bytes = meta_file.read_bytes()
+
+    _seed_items(db_path, ["new3"])
+    real_replace = bak_mod.os.replace
+
+    # 仅在替换正式备份 .db 时直接抛 OSError（绝不先调用 real_replace），允许 _atomic_write_bytes 恢复 meta_file
+    def _fail_db_replace_only(src, dst):
+        if Path(str(dst)) == target_bak:
+            raise PermissionError("simulated WinError 32 on target backup db")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(bak_mod.os, "replace", _fail_db_replace_only)
+    with pytest.raises(BackupError, match="已原子恢复旧元数据") as exc_w3:
+        backup_database(db_path, dest_path=target_bak, overwrite=True)
+    monkeypatch.undo()
+
+    assert isinstance(exc_w3.value.__cause__, PermissionError)
+    assert _sha256_file(target_bak) == orig_db_sha
+    assert meta_file.is_file()
+    assert meta_file.read_bytes() == orig_meta_bytes
+    assert list(target_bak.parent.glob(".videokb_bak_*")) == []
+    assert list(target_bak.parent.glob(".videokb_json_*")) == []
+
+    ver = verify_backup(target_bak)
+    assert ver.integrity_ok is True
+    assert ver.metadata_verified is True
+    assert ver.sha256 == orig_db_sha
+    assert ver.item_count == 2
+
+
+# =============================================================================
+# 28. Batch 4.1.2 T5: W4 双独立子进程并发 overwrite=True（独占锁防 DB 与 metadata 错配）
+# =============================================================================
+def test_h24_t5_concurrent_subprocesses_overwrite_exclusive_lock(tmp_path):
+    db_path = tmp_path / "live.db"
+    _seed_items(db_path, ["init1"])
+    target_bak = tmp_path / "backups" / "shared_target.db"
+    backup_database(db_path, dest_path=target_bak)
+
+    _seed_items(db_path, ["v2", "v3"])
+
+    # 进程 A 进入 overwrite=True，持独占锁停在 after_unlink_old_meta 等待父进程信号后再完成写入
+    proc_a_code = """
+import sys
+from pathlib import Path
+from videokb.storage import backup_database
+
+def _hook(pt: str):
+    if pt == "after_unlink_old_meta":
+        print("A_IN_OVERWRITE", flush=True)
+        sys.stdin.readline()
+
+res = backup_database(Path(sys.argv[1]), dest_path=Path(sys.argv[2]), overwrite=True, _sync_hook=_hook)
+print(f"A_DONE:{res.sha256}", flush=True)
+"""
+    proc_a = subprocess.Popen(
+        [sys.executable, "-c", proc_a_code, str(db_path), str(target_bak)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=_subproc_env(),
+    )
+    assert proc_a.stdout is not None and proc_a.stdin is not None
+    assert proc_a.stdout.readline().strip() == "A_IN_OVERWRITE"
+
+    # 进程 B 同时对同一目标执行 overwrite=True -> 必须被独占内核锁立即拒绝
+    proc_b_code = """
+import sys
+from pathlib import Path
+from videokb.storage import RestoreLockError, backup_database
+
+try:
+    backup_database(Path(sys.argv[1]), dest_path=Path(sys.argv[2]), overwrite=True)
+    print("B_UNEXPECTED_SUCCESS")
+    sys.exit(0)
+except RestoreLockError as e:
+    print(f"B_LOCKED:{e}")
+    sys.exit(2)
+"""
+    try:
+        res_b = _run_python(proc_b_code, str(db_path), str(target_bak))
+        assert res_b.returncode == 2
+        assert "B_LOCKED:" in res_b.stdout
+    finally:
+        proc_a.stdin.write("go\n")
+        proc_a.stdin.flush()
+        out_a, err_a = proc_a.communicate(timeout=15)
+
+    assert proc_a.returncode == 0, f"进程 A 失败: stdout={out_a} stderr={err_a}"
+    a_sha = [line.split(":", 1)[1] for line in out_a.splitlines() if line.startswith("A_DONE:")][0]
+
+    # 最终 DB 与 metadata SHA-256 完全一致且全部来自进程 A
+    ver = verify_backup(target_bak)
+    assert ver.integrity_ok is True
+    assert ver.metadata_verified is True
+    assert ver.sha256 == a_sha
+    assert ver.item_count == 3
+
+
+# =============================================================================
+# 29. Batch 4.1.2 T6: 独立子进程真实慢速 backup 与 cleanup_stale_backup_temps 并发测试
+# =============================================================================
+def test_h25_t6_cleanup_concurrent_with_real_slow_backup_subprocess(tmp_path):
+    db_path = tmp_path / "archive" / "sync_state.db"
+    bdir = tmp_path / "archive" / "backups"
+    # 写入约 200 页数据，使 pages_per_step=1, sleep_secs=0.02 真实持续约 4 秒
+    conn = init_db(db_path)
+    try:
+        pad = "知识内容填充_" * 320
+        for i in range(200):
+            upsert_item(conn, {"platform": "youtube", "platform_id": f"slow_{i:03d}", "title": f"T_{i}", "description": pad})
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 预热进程 B（完成 Python 启动与模块导入后阻塞等待指令），消除 Windows 子进程启动耗时造成的竞态
+    cleanup_code = """
+import sys
+from pathlib import Path
+from videokb.storage import RestoreLockError, cleanup_stale_backup_temps
+
+print("B_READY", flush=True)
+sys.stdin.readline()
+try:
+    cleanup_stale_backup_temps(Path(sys.argv[1]), backups_dir=Path(sys.argv[2]), min_age_seconds=0.0)
+    print("CLEANUP_UNEXPECTED_OK", flush=True)
+    sys.exit(0)
+except RestoreLockError as e:
+    print(f"CLEANUP_BLOCKED:{e}", flush=True)
+    sys.exit(2)
+"""
+    proc_b = subprocess.Popen(
+        [sys.executable, "-c", cleanup_code, str(db_path), str(bdir)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=_subproc_env(),
+    )
+    assert proc_b.stdout is not None and proc_b.stdin is not None
+    assert proc_b.stdout.readline().strip() == "B_READY"
+
+    # 持有短暂 SQLite 写事务使进程 A 的 Online Backup (pages_per_step=1, sleep_secs=0.02) 真实处于分页等待备份中
+    writer_conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    writer_conn.execute("BEGIN IMMEDIATE;")
+
+    slow_backup_code = """
+import json, sys
+from pathlib import Path
+from videokb.storage import backup_database
+
+res = backup_database(
+    Path(sys.argv[1]),
+    backups_dir=Path(sys.argv[2]),
+    pages_per_step=1,
+    sleep_secs=0.02,
+)
+print(json.dumps({"backup_path": str(res.backup_path), "sha256": res.sha256, "count": res.item_count}))
+"""
+    proc_a = _spawn_python(slow_backup_code, str(db_path), str(bdir))
+    writer_released = False
+    try:
+        # 等待进程 A 真实在磁盘上创建活跃的 .videokb_bak_*.tmp.db
+        deadline = time.time() + 15.0
+        active_tmps: list[Path] = []
+        while time.time() < deadline:
+            if proc_a.poll() is not None:
+                break
+            if bdir.exists():
+                active_tmps = list(bdir.glob(".videokb_bak_*.tmp.db"))
+                if active_tmps:
+                    break
+            time.sleep(0.01)
+        assert active_tmps, "未观察到慢速备份子进程产生的真实活跃临时备份文件"
+
+        # 触发已就绪的进程 B 立即执行 cleanup_stale_backup_temps(min_age_seconds=0.0)
+        proc_b.stdin.write("go\n")
+        proc_b.stdin.flush()
+        out_b, err_b = proc_b.communicate(timeout=10)
+        assert proc_b.returncode == 2, f"进程 B 未按预期被锁阻止: stdout={out_b} stderr={err_b}"
+        assert "CLEANUP_BLOCKED:" in out_b
+        # 确认进程 B 被拒绝时进程 A 仍在备份中，且进程 A 的活跃临时文件完好留在磁盘上未被误删
+        assert proc_a.poll() is None
+        assert active_tmps[0].exists()
+
+        # 释放写事务，让进程 A 完成 Online Backup 与元数据提交
+        writer_conn.execute("ROLLBACK;")
+        writer_conn.close()
+        writer_released = True
+
+        out_a, err_a = proc_a.communicate(timeout=25)
+        assert proc_a.returncode == 0, f"慢速备份进程 A 失败: stdout={out_a} stderr={err_a}"
+    finally:
+        if not writer_released:
+            try:
+                writer_conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            writer_conn.close()
+        for p in (proc_a, proc_b):
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+
+    info_a = json.loads(out_a.strip())
+    bak_file = Path(info_a["backup_path"])
+    assert bak_file.is_file()
+    assert list(bdir.glob(".videokb_bak_*")) == []
+    ver = verify_backup(bak_file)
+    assert ver.integrity_ok is True
+    assert ver.metadata_verified is True
+    assert ver.item_count == 200
+
+
+# =============================================================================
+# 30. Batch 4.1.2 T7: recover-restore 对正式 DB / WAL / SHM 为 Symlink 的拒绝与证据保护
+# =============================================================================
+def test_h26_t7_recover_restore_rejects_symlink_targets_before_any_mutation(tmp_path, monkeypatch, capsys):
+    import videokb.ui.cli as cli_mod
+
+    cfg = Config(
+        data_dir=tmp_path,
+        archive_dir=tmp_path / "archive",
+        vault_dir=tmp_path / "vault",
+        db_path=tmp_path / "archive" / "sync_state.db",
+    )
+    _seed_items(cfg.db_path, ["orig1", "orig2"])
+    bak = backup_database(cfg.db_path)
+    monkeypatch.setattr(cli_mod, "load_config", lambda: cfg)
+
+    external_file = tmp_path / "external_dir" / "precious.dat"
+    external_file.parent.mkdir(parents=True, exist_ok=True)
+    external_file.write_bytes(b"EXTERNAL_UNTOUCHED_DATA")
+
+    # 构造未完成恢复现场（prev_db、staged_db 与 Journal 均在场）
+    prev_db = cfg.db_path.parent / ".videokb_prev_sym123.db"
+    staged_db = cfg.db_path.parent / ".videokb_restore_sym123.tmp.db"
+    shutil.copy2(bak.backup_path, prev_db)
+    shutil.copy2(bak.backup_path, staged_db)
+    jpath = restore_journal_path(cfg.db_path)
+    jpath.write_text(
+        json.dumps(
+            {
+                "version": "v1",
+                "stage": "prepared",
+                "target_db": str(cfg.db_path.resolve()),
+                "had_existing_db": True,
+                "prev_db": str(prev_db.resolve()),
+                "prev_wal": "",
+                "prev_shm": "",
+                "staged_db": str(staged_db.resolve()),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 若平台支持真实 os.symlink，先验证真实 OS 符号链接指向外部文件时绝不触碰外部文件或在其旁建锁
+    real_symlink_supported = False
+    cfg.db_path.unlink()
+    try:
+        os.symlink(external_file, cfg.db_path)
+        real_symlink_supported = True
+    except OSError:
+        shutil.copy2(bak.backup_path, cfg.db_path)
+
+    if real_symlink_supported:
+        assert cli_main(["recover-restore"]) == 1
+        assert "符号链接" in capsys.readouterr().err
+        assert jpath.exists() and prev_db.exists() and staged_db.exists()
+        assert external_file.read_bytes() == b"EXTERNAL_UNTOUCHED_DATA"
+        assert not Path(f"{external_file}.videokb.lock").exists()
+        cfg.db_path.unlink()
+        shutil.copy2(bak.backup_path, cfg.db_path)
+
+    # 跨平台完整覆盖正式 DB、WAL、SHM 三类目标路径被替换为 Symlink 的前置拦截
+    for sym_target in (cfg.db_path, Path(f"{cfg.db_path}-wal"), Path(f"{cfg.db_path}-shm")):
+        orig_is_symlink = Path.is_symlink
+
+        def _mock_symlink(self, _t=sym_target):
+            if self == _t:
+                return True
+            return orig_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", _mock_symlink)
+        assert cli_main(["recover-restore"]) == 1
+        err_text = capsys.readouterr().err
+        assert "符号链接" in err_text
+        # 任何文件均未移动或删除，Journal 与现场证据完整保留，外部文件未触碰
+        assert jpath.exists()
+        assert prev_db.exists()
+        assert staged_db.exists()
+        assert external_file.read_bytes() == b"EXTERNAL_UNTOUCHED_DATA"
+        monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+
+# =============================================================================
+# 31. Batch 4.1.2 T8: 自定义备份目录清理边界 & recover-restore 清理错误隔离测试
+# =============================================================================
+def test_h27_t8_custom_backup_dir_cleanup_boundary_and_error_isolation(tmp_path, monkeypatch):
+    import videokb.storage.backup as bak_mod
+
+    db_path = tmp_path / "archive" / "sync_state.db"
+    default_bdir = tmp_path / "archive" / "backups"
+    custom_bdir = tmp_path / "external_custom_backups"
+    custom_bdir.mkdir(parents=True, exist_ok=True)
+
+    _seed_items(db_path, ["a1", "a2"])
+    bak = backup_database(db_path, backups_dir=default_bdir)
+    _seed_items(db_path, ["a3"])
+
+    old_ts = time.time() - 900.0
+
+    # 在外部自定义 safety_backup_dir 与默认 backups 目录分别放置陈旧的 VideoKB 临时文件
+    ext_stale_bak = custom_bdir / ".videokb_bak_111111111111.tmp.db"
+    ext_stale_json = custom_bdir / ".videokb_json_ExtAbc12.tmp"
+    def_stale_bak = default_bdir / ".videokb_bak_222222222222.tmp.db"
+    for p in (ext_stale_bak, ext_stale_json, def_stale_bak):
+        p.write_bytes(b"stale temp content")
+        os.utime(p, (old_ts, old_ts))
+
+    # (a) 显式传入外部自定义 safety_backup_dir 执行 restore_database -> 绝不能自动扫描或清理外部目录
+    r1 = restore_database(bak.backup_path, db_path, safety_backup_dir=custom_bdir, confirm=True)
+    assert r1.applied is True
+    assert r1.safety_backup_path is not None and r1.safety_backup_path.parent == custom_bdir
+    assert ext_stale_bak.exists(), "显式外部自定义备份目录不应被自动清理"
+    assert ext_stale_json.exists(), "显式外部自定义备份目录不应被自动清理"
+    assert def_stale_bak.exists()
+
+    # (b) 使用默认 backups 目录恢复 -> 自动清理默认目录陈旧临时文件，保留正式备份/metadata/evidence
+    ev_keep = default_bdir / "pre_restore_raw_sync_20261208_000000_ffffff.corrupt_evidence"
+    ev_meta_keep = corrupt_evidence_meta_path(ev_keep)
+    ev_keep.write_bytes(b"evidence")
+    ev_meta_keep.write_text('{"consistent_backup": false}', encoding="utf-8")
+    os.utime(ev_keep, (old_ts, old_ts))
+    os.utime(ev_meta_keep, (old_ts, old_ts))
+
+    r2 = restore_database(bak.backup_path, db_path, confirm=True)
+    assert r2.applied is True
+    assert not def_stale_bak.exists()
+    assert bak.backup_path.exists() and bak.meta_path.exists()
+    assert ev_keep.exists() and ev_meta_keep.exists()
+
+    # (c) recover-restore 成功后自动清理默认目录陈旧临时文件；且若清理函数抛异常，绝不影响已完成的回滚成功结果
+    def_stale_bak2 = default_bdir / ".videokb_bak_333333333333.tmp.db"
+    def_stale_bak2.write_bytes(b"stale2")
+    os.utime(def_stale_bak2, (old_ts, old_ts))
+
+    jpath = restore_journal_path(db_path)
+    jpath.write_text(
+        json.dumps(
+            {
+                "version": "v1",
+                "stage": "prepared",
+                "target_db": str(db_path.resolve()),
+                "had_existing_db": True,
+                "original_db_was_healthy": True,
+                "original_item_count": 2,
+                "prev_db": "",
+                "prev_wal": "",
+                "prev_shm": "",
+                "staged_db": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _boom_cleanup(*a, **k):
+        raise OSError("simulated post-recover cleanup failure")
+
+    monkeypatch.setattr(bak_mod, "_cleanup_stale_backup_temps_unlocked", _boom_cleanup)
+    rec = recover_incomplete_restore(db_path)
+    monkeypatch.undo()
+
+    assert rec is not None and rec["action"] == "rolled_back"
+    assert not jpath.exists()
+    assert _read_ids(db_path) == ["a1", "a2"]
+    assert def_stale_bak2.exists()
+
+    # 正常无故障下再次验证 recover-restore 会清理默认目录中的陈旧临时文件
+    jpath.write_text(
+        json.dumps(
+            {
+                "version": "v1",
+                "stage": "prepared",
+                "target_db": str(db_path.resolve()),
+                "had_existing_db": True,
+                "original_db_was_healthy": True,
+                "original_item_count": 2,
+                "prev_db": "",
+                "prev_wal": "",
+                "prev_shm": "",
+                "staged_db": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec2 = recover_incomplete_restore(db_path)
+    assert rec2 is not None and rec2["action"] == "rolled_back"
+    assert not def_stale_bak2.exists()

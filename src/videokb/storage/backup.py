@@ -207,14 +207,14 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """在目标文件同目录创建安全临时文件，完成写入、flush、fsync 后原子替换并同步父目录。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
     tmp_path: str | None = None
     try:
         fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix=".videokb_json_", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
@@ -227,6 +227,11 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             except OSError:
                 pass
         raise
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    _atomic_write_bytes(path, payload)
 
 
 def _copy_file_with_fsync(src: Path, dst: Path) -> None:
@@ -491,14 +496,14 @@ def _verify_sqlite_file_readonly(db_file: Path) -> tuple[int, tuple[str, ...], i
     """只读校验 SQLite 文件，绝不向目标文件所在目录写入 -wal/-shm 或修改 mtime。"""
     try:
         with db_file.open("rb") as f:
-            header = f.read(16)
+            header = f.read(20)
     except OSError as e:
         raise BackupIntegrityError(f"无法读取备份文件: {e}") from e
-    if len(header) < 16 or header != _SQLITE_MAGIC:
+    if len(header) < 20 or header[:16] != _SQLITE_MAGIC:
         raise BackupIntegrityError("文件不是有效的 SQLite 3 数据库（文件头校验失败）")
 
-    # 若存在伴生 WAL/SHM（例如手工复制的 WAL 备份或刚回滚的 WAL 现场），统一在隔离临时目录重放校验
-    if _wal_path(db_file).exists() or _shm_path(db_file).exists():
+    # 若存在伴生 WAL/SHM，或文件头标记为 WAL 模式（byte 18/19 == 2，直接以 ?mode=ro 打开会在同目录生成 -wal/-shm），统一在隔离临时目录校验
+    if _wal_path(db_file).exists() or _shm_path(db_file).exists() or header[18] == 2 or header[19] == 2:
         return _verify_sqlite_in_isolated_temp(db_file)
 
     conn: sqlite3.Connection | None = None
@@ -693,6 +698,21 @@ def assert_no_incomplete_restore(db_path: Path) -> None:
     )
 
 
+def _restore_old_metadata_atomically(
+    meta_file: Path,
+    old_meta_bytes: bytes | None,
+) -> tuple[str, Exception | None]:
+    """在 overwrite 失败路径上尝试原子恢复旧 .meta.json；返回附加说明文本与恢复异常（如有）。"""
+    if old_meta_bytes is None or meta_file.exists():
+        return "", None
+    try:
+        _atomic_write_bytes(meta_file, old_meta_bytes)
+        return "；已原子恢复旧元数据文件", None
+    except Exception as restore_err:
+        log.error("原子恢复旧元数据文件失败(%s): %s", meta_file, restore_err)
+        return f"；且原子恢复旧元数据失败({type(restore_err).__name__}: {restore_err})", restore_err
+
+
 def _backup_database_core(
     src_db_path: Path,
     dest_path: Path | None = None,
@@ -702,6 +722,7 @@ def _backup_database_core(
     pages_per_step: int = 256,
     sleep_secs: float = 0.05,
     prefix: str | None = None,
+    _sync_hook: Callable[[str], None] | None = None,
 ) -> BackupResult:
     assert_no_incomplete_restore(src_db_path)
 
@@ -766,28 +787,52 @@ def _backup_database_core(
             raise BackupError(f"清理临时备份伴生文件失败: {'; '.join(sidecar_errs)}")
 
         ver = verify_backup(tmp_path)
+        post_verify_sidecar_errs = _cleanup_sqlite_sidecars(tmp_path)
+        if post_verify_sidecar_errs:
+            raise BackupError(f"清理校验后临时备份伴生文件失败: {'; '.join(post_verify_sidecar_errs)}")
         meta_file = backup_meta_path(target_path)
         old_meta_bytes: bytes | None = None
+        old_meta_unlinked = False
         if overwrite and meta_file.exists():
-            # 在覆盖正式 .db 之前先移走旧 .meta.json，避免进程在替换 .db 后、写新 .meta.json 前被强杀导致新库配旧 SHA-256
+            # 在覆盖正式 .db 之前先移除旧 .meta.json，避免进程在替换 .db 后、写新 .meta.json 前被强杀导致新库配旧 SHA-256
             try:
                 old_meta_bytes = meta_file.read_bytes()
+            except OSError as e:
+                raise BackupError(f"覆盖备份前读取旧元数据文件失败({meta_file}): {e}") from e
+            try:
                 meta_file.unlink()
+                old_meta_unlinked = True
                 _fsync_dir(meta_file.parent)
             except OSError as e:
-                raise BackupError(f"覆盖备份前清理旧元数据文件失败({meta_file}): {e}") from e
+                restore_note, restore_err = (
+                    _restore_old_metadata_atomically(meta_file, old_meta_bytes)
+                    if old_meta_unlinked
+                    else ("", None)
+                )
+                err = BackupError(f"覆盖备份前清理旧元数据文件失败({meta_file}): {e}{restore_note}")
+                if restore_err is not None:
+                    err.metadata_restore_error = restore_err  # type: ignore[attr-defined]
+                raise err from e
+
+        if _sync_hook is not None and old_meta_unlinked:
+            _sync_hook("after_unlink_old_meta")
 
         try:
             os.replace(tmp_path, target_path)
         except OSError as e:
-            if old_meta_bytes is not None and not meta_file.exists():
-                try:
-                    meta_file.write_bytes(old_meta_bytes)
-                except OSError:
-                    pass
-            raise BackupError(f"提交正式备份文件失败({target_path}): {e}") from e
+            restore_note, restore_err = (
+                _restore_old_metadata_atomically(meta_file, old_meta_bytes)
+                if old_meta_unlinked
+                else ("", None)
+            )
+            err = BackupError(f"提交正式备份文件失败({target_path}): {e}{restore_note}")
+            if restore_err is not None:
+                err.metadata_restore_error = restore_err  # type: ignore[attr-defined]
+            raise err from e
 
         committed_db = True
+        if _sync_hook is not None:
+            _sync_hook("after_replace_backup_db")
         try:
             _fsync_dir(target_path.parent)
         except OSError as e:
@@ -855,15 +900,19 @@ def backup_database(
     pages_per_step: int = 256,
     sleep_secs: float = 0.05,
     prefix: str | None = None,
+    _sync_hook: Callable[[str], None] | None = None,
 ) -> BackupResult:
     """使用 SQLite Online Backup API 创建一致性单文件备份与独立原子提交的 .meta.json。
 
     提交语义：
-    1. 获取共享维护锁并检查未完成 Restore Journal（防止备份恢复中间态）。
+    1. overwrite=False 获取共享维护锁（保持普通备份并发能力），overwrite=True 获取独占维护锁（防并发覆盖元数据错配）；
+       并检查未完成 Restore Journal（防止备份恢复中间态）。
     2. 先在临时文件完成在线备份与 integrity_check/Schema 校验，再原子提交正式 .db；任何前置失败均清理临时文件。
     3. .meta.json 单独原子写入；若失败，保留已验证的 .db，清理过期旧 .meta.json 并抛 BackupMetadataError。
     """
-    with DatabaseMaintenanceLock(src_db_path, operation="backup", mode="shared"):
+    lock_mode = "exclusive" if overwrite else "shared"
+    lock_op = "backup_overwrite" if overwrite else "backup"
+    with DatabaseMaintenanceLock(src_db_path, operation=lock_op, mode=lock_mode):
         return _backup_database_core(
             src_db_path,
             dest_path=dest_path,
@@ -872,6 +921,7 @@ def backup_database(
             pages_per_step=pages_per_step,
             sleep_secs=sleep_secs,
             prefix=prefix,
+            _sync_hook=_sync_hook,
         )
 
 
@@ -1563,8 +1613,19 @@ def _recover_incomplete_restore_unlocked(target_db_path: Path) -> dict[str, Any]
     jpath = restore_journal_path(target_db_path)
     if not jpath.exists() and not jpath.is_symlink():
         return None
+    _assert_target_not_symlink(target_db_path)
     journal = _load_and_validate_journal(jpath, target_db_path)
-    return _rollback_and_verify_journal(journal, target_db_path, jpath)
+    result = _rollback_and_verify_journal(journal, target_db_path, jpath)
+    default_backups_dir = target_db_path.parent / "backups"
+    try:
+        _cleanup_stale_backup_temps_unlocked(
+            target_db_path,
+            backups_dir=default_backups_dir,
+            min_age_seconds=300.0,
+        )
+    except Exception as clean_err:
+        log.warning("recover-restore 完成后清理默认备份目录陈旧临时文件失败（不影响已完成恢复）: %s", clean_err)
+    return result
 
 
 def recover_incomplete_restore(target_db_path: Path) -> dict[str, Any] | None:
@@ -1572,6 +1633,7 @@ def recover_incomplete_restore(target_db_path: Path) -> dict[str, Any] | None:
     jpath = restore_journal_path(target_db_path)
     if not jpath.exists() and not jpath.is_symlink():
         return None
+    _assert_target_not_symlink(target_db_path)
     with DatabaseMaintenanceLock(target_db_path, operation="recover", mode="exclusive"):
         return _recover_incomplete_restore_unlocked(target_db_path)
 
@@ -1860,11 +1922,17 @@ def restore_database(
                 f"请执行 `videokb recover-restore` 完成收尾清理。"
             ) from e
 
-        # 顺带在独占锁保护下安全清理陈旧的残留备份临时文件（默认 300s 阈值，绝不触碰正式备份）
-        try:
-            _cleanup_stale_backup_temps_unlocked(target_db_path, backups_dir=safety_dir, min_age_seconds=300.0)
-        except Exception as clean_err:
-            log.warning("恢复后清理陈旧临时文件跳过: %s", clean_err)
+        # 仅当未显式指定外部目录或路径等于默认 backups 目录时，才在独占锁保护下自动清理陈旧临时文件
+        default_backups_dir = target_db_path.parent / "backups"
+        if safety_backup_dir is None or _same_path(safety_dir, default_backups_dir):
+            try:
+                _cleanup_stale_backup_temps_unlocked(
+                    target_db_path,
+                    backups_dir=default_backups_dir,
+                    min_age_seconds=300.0,
+                )
+            except Exception as clean_err:
+                log.warning("恢复后清理默认备份目录陈旧临时文件失败（不影响已完成恢复）: %s", clean_err)
 
         return RestoreResult(
             applied=True,
