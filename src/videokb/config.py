@@ -43,6 +43,16 @@ def _env_first(default: str, *names: str) -> str:
     return default
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
 DEFAULT_CATEGORY_DIRS = {
     "AI与大模型": "01-AI与大模型",
     "AI工具与Agent": "02-AI工具与Agent",
@@ -79,6 +89,20 @@ class Config:
     moc_llm_model: str = ""
     asr_engine: str = "jianying"
     category_dirs: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CATEGORY_DIRS))
+    note_direct_max_chars: int = 12000
+    note_chunk_max_chars: int = 8000
+    note_reduce_max_chars: int = 12000
+    note_max_input_tokens: int = 12000
+    note_output_reserve_tokens: int = 4096
+    note_model_context_window: int = 0
+    note_chunk_overlap_blocks: int = 1
+    note_chunk_retries: int = 2
+    note_rate_limit_retries: int = 2
+    note_max_reduce_fanin: int = 8
+    note_max_reduce_depth: int = 6
+    note_max_chunks: int = 60
+    note_max_llm_calls: int = 120
+    note_max_estimated_total_input_tokens: int = 500000
 
 
 def load_config(env_path: Path | None = None) -> Config:
@@ -104,4 +128,18 @@ def load_config(env_path: Path | None = None) -> Config:
         moc_llm_model=os.environ.get("MOC_LLM_MODEL", llm_model),
         asr_engine=os.environ.get("ASR_ENGINE", "jianying"),
         category_dirs=load_category_dirs(data_dir),
+        note_direct_max_chars=_env_int("NOTE_DIRECT_MAX_CHARS", 12000),
+        note_chunk_max_chars=_env_int("NOTE_CHUNK_MAX_CHARS", 8000),
+        note_reduce_max_chars=_env_int("NOTE_REDUCE_MAX_CHARS", 12000),
+        note_max_input_tokens=_env_int("NOTE_MAX_INPUT_TOKENS", 12000),
+        note_output_reserve_tokens=_env_int("NOTE_OUTPUT_RESERVE_TOKENS", 4096),
+        note_model_context_window=_env_int("NOTE_MODEL_CONTEXT_WINDOW", 0),
+        note_chunk_overlap_blocks=_env_int("NOTE_CHUNK_OVERLAP_BLOCKS", 1),
+        note_chunk_retries=_env_int("NOTE_CHUNK_RETRIES", 2),
+        note_rate_limit_retries=_env_int("NOTE_RATE_LIMIT_RETRIES", 2),
+        note_max_reduce_fanin=_env_int("NOTE_MAX_REDUCE_FANIN", 8),
+        note_max_reduce_depth=_env_int("NOTE_MAX_REDUCE_DEPTH", 6),
+        note_max_chunks=_env_int("NOTE_MAX_CHUNKS", 60),
+        note_max_llm_calls=_env_int("NOTE_MAX_LLM_CALLS", 120),
+        note_max_estimated_total_input_tokens=_env_int("NOTE_MAX_ESTIMATED_TOTAL_INPUT_TOKENS", 500000),
     )

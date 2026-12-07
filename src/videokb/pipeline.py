@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import re
 import tempfile
 from pathlib import Path
 
 from videokb.adapters import get_adapter
+from videokb.ai.checkpoint import checkpoint_path, clear_checkpoint
 from videokb.ai.moc import collect_topic_notes, synthesize_moc
-from videokb.ai.notes import generate_note
+from videokb.ai.notes import LongVideoConfig, generate_note
 from videokb.config import Config
 from videokb.knowledge import build_identity_map, sanitize_filename, write_note_safely
 from videokb.utils import redact_secrets
@@ -19,6 +21,8 @@ from videokb.providers.base import ProviderAuthError, ProviderRateLimitError
 from videokb.storage import init_db, upsert_item
 from videokb.transcription.strategy import obtain_transcript
 from videokb.transcription.videocaptioner import VideoCaptionerTranscriber
+
+log = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -94,6 +98,35 @@ def _make_provider(cfg: Config, provider=None):
     )
 
 
+def _build_long_video_config(cfg: Config) -> LongVideoConfig:
+    return LongVideoConfig(
+        direct_max_chars=cfg.note_direct_max_chars,
+        chunk_max_chars=cfg.note_chunk_max_chars,
+        reduce_max_chars=cfg.note_reduce_max_chars,
+        max_input_tokens=cfg.note_max_input_tokens,
+        output_reserve_tokens=cfg.note_output_reserve_tokens,
+        model_context_window=cfg.note_model_context_window,
+        overlap_blocks=cfg.note_chunk_overlap_blocks,
+        chunk_retries=cfg.note_chunk_retries,
+        rate_limit_retries=cfg.note_rate_limit_retries,
+        max_reduce_fanin=cfg.note_max_reduce_fanin,
+        max_reduce_depth=cfg.note_max_reduce_depth,
+        max_chunks=cfg.note_max_chunks,
+        max_llm_calls=cfg.note_max_llm_calls,
+        max_estimated_total_input_tokens=cfg.note_max_estimated_total_input_tokens,
+    )
+
+
+def _skip_write_error_message(write_result: str) -> str:
+    if write_result == "skipped_exists":
+        return "跳过写入(skipped_exists): 已存在同身份笔记未覆盖；确认仅刷新 AI 区请运行 incremental --update-ai-zone"
+    if write_result == "skipped_locked":
+        return "跳过写入(skipped_locked): 笔记已设 manual_lock: true，已跳过保护人工内容"
+    if write_result == "skipped_no_markers":
+        return "跳过写入(skipped_no_markers): 笔记缺少 AI-SYNC 标记，未覆盖人工正文"
+    return f"跳过写入: {write_result}"
+
+
 def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update: bool, provider, priority_ids: list[str] | None = None) -> int:
     """对 asr_status='done' 且 note_status='pending' 的条目生成笔记。返回生成数。
 
@@ -103,6 +136,8 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
     """
     count = 0
     abort = False
+    long_cfg = _build_long_video_config(cfg)
+    cache_dir = cfg.archive_dir / "analysis_cache"
     # 一次性扫描 vault，建立 (platform, platform_id) → 笔记路径 的稳定身份映射
     identity_map = build_identity_map(cfg.vault_dir)
     q = "SELECT * FROM items WHERE platform=? AND asr_status='done' AND note_status='pending'"
@@ -115,11 +150,19 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
     params.append(limit)
     for row in conn.execute(q, params):
         item = _row_to_record(row)
+        cp_file = checkpoint_path(cache_dir, item.platform.value, item.platform_id)
         try:
             transcript_text = ""
             if item.transcript_path and Path(item.transcript_path).exists():
                 transcript_text = Path(item.transcript_path).read_text(encoding="utf-8", errors="ignore")
-            data = generate_note(item, transcript_text, provider, category_dirs=cfg.category_dirs)
+            data = generate_note(
+                item,
+                transcript_text,
+                provider,
+                category_dirs=cfg.category_dirs,
+                long_video_cfg=long_cfg,
+                checkpoint_file=cp_file,
+            )
 
             # 通过稳定身份定位已有笔记（platform + platform_id），支持移动/重命名
             existing = identity_map.get((item.platform.value, item.platform_id), [])
@@ -156,31 +199,50 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
             )
             if write_result in ("created", "updated_ai_zone"):
                 conn.execute(
-                    "UPDATE items SET note_path=?, note_status='done', category=?, tags_json=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    "UPDATE items SET note_path=?, note_status='done', category=?, tags_json=?, error='', updated_at=? WHERE platform=? AND platform_id=?",
                     (str(note_path), data["category"], json.dumps(data["tags"], ensure_ascii=False), _now(), platform, item.platform_id),
                 )
+                conn.commit()
                 count += 1
+                # 仅在 SQLite commit 成功后自动清理 Checkpoint；清理失败绝不影响已提交的 done 状态
+                try:
+                    clear_checkpoint(cp_file)
+                except OSError as cleanup_err:
+                    log.warning("Checkpoint 清理失败（不影响已提交状态）: %s (%s)", cp_file.name, cleanup_err)
             else:
-                # 跳过写入（manual_lock / 已存在 / 缺标记）：不得标记 done，记录原因
+                # 跳过写入（manual_lock / 已存在 / 缺标记）：不得标记 done，保留 Checkpoint 供后续恢复
                 conn.execute(
                     "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
-                    (f"跳过写入: {write_result}", _now(), platform, item.platform_id),
+                    (_skip_write_error_message(write_result)[:200], _now(), platform, item.platform_id),
                 )
+                conn.commit()
         except ProviderRateLimitError as e:
-            # 限流：Provider 层已退避重试，仍失败则只标记该条，不丢整批
+            # 限流：应用层已退避重试仍失败则仅标记该条，保留已完成分段缓存
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             conn.execute(
                 "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
                 (redact_secrets(f"限流: {e}")[:200], _now(), platform, item.platform_id),
             )
+            conn.commit()
         except Exception as e:
-            # 认证/额度错误中止本轮；其他异常只标记该条并继续
-            conn.execute(
-                "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
-                (redact_secrets(str(e))[:200], _now(), platform, item.platform_id),
-            )
+            # 认证/额度错误中止本轮；其他异常（含分段失败、汇总失败、SQLite commit 失败）只标记该条并继续
             if isinstance(e, ProviderAuthError):
                 abort = True
-        conn.commit()
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            try:
+                conn.execute(
+                    "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (redact_secrets(str(e))[:200], _now(), platform, item.platform_id),
+                )
+                conn.commit()
+            except Exception as db_err:
+                log.warning("记录失败状态时 SQLite 写入异常: %s", db_err)
         if abort:
             break
     return count
@@ -363,15 +425,28 @@ def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
 
 
 def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, provider=None, limit: int = 10) -> int:
-    """重置 note_status 并重新生成 AI 摘要（可指定单条或整平台）。"""
+    """重置 note_status 并重新生成 AI 摘要（可指定单条或整平台）；清理对应旧分段缓存。"""
     provider = _make_provider(cfg, provider)
     conn = init_db(cfg.db_path)
+    cache_dir = cfg.archive_dir / "analysis_cache"
     try:
         if platform_id:
+            target_ids = [platform_id]
             conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND platform_id=?", (platform, platform_id))
         else:
+            target_ids = [
+                r["platform_id"]
+                for r in conn.execute(
+                    "SELECT platform_id FROM items WHERE platform=? AND asr_status='done'", (platform,)
+                ).fetchall()
+            ]
             conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND asr_status='done'", (platform,))
         conn.commit()
+        for pid in target_ids:
+            try:
+                clear_checkpoint(checkpoint_path(cache_dir, platform, pid))
+            except OSError as e:
+                log.warning("reanalyze 清理旧缓存失败: %s/%s (%s)", platform, pid, e)
         return _analyze_pending(conn, cfg, platform, limit=limit, allow_update=True, provider=provider)
     finally:
         conn.close()

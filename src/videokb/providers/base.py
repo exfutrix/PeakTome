@@ -16,9 +16,25 @@ class ProviderAuthError(ProviderError):
 class ProviderRateLimitError(ProviderError):
     """请求限流（如 429）。"""
 
+    def __init__(self, message: str = "", *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 class ProviderRequestError(ProviderError):
-    """普通请求失败（网络 / 服务端错误等）。"""
+    """普通请求失败（网络 / 服务端 / 参数 / Schema 错误等基类）。"""
+
+
+class ProviderBadRequestError(ProviderRequestError):
+    """永久性客户端/参数/模型/上下文错误（如 400/404/422），禁止重试。"""
+
+
+class ProviderTransientError(ProviderRequestError):
+    """暂时性网络中断或服务端错误（如连接异常、408/409/5xx），允许有限重试。"""
+
+
+class ProviderSchemaError(ProviderRequestError):
+    """模型返回非法 JSON 或结构不符合预期，允许有限重试。"""
 
 
 class ProviderTimeoutError(ProviderError):

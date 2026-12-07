@@ -131,3 +131,76 @@ def test_pipeline_does_not_import_openai():
     assert "import openai" not in text
     assert "ProviderAuthError" in text
     assert "ProviderRateLimitError" in text
+
+
+def test_provider_granular_exception_classification_and_sdk_retries(monkeypatch):
+    import pytest
+    import videokb.providers.openai_compat as oc
+    from videokb.providers.base import (
+        ProviderBadRequestError,
+        ProviderSchemaError,
+        ProviderTransientError,
+    )
+
+    class _FakeStatus(Exception):
+        def __init__(self, msg, status_code):
+            super().__init__(msg)
+            self.status_code = status_code
+
+    class _FakeConn(Exception):
+        pass
+
+    monkeypatch.setattr(oc, "APIStatusError", _FakeStatus)
+    monkeypatch.setattr(oc, "APIConnectionError", _FakeConn)
+
+    p = oc.OpenAICompatProvider(base_url="https://x", api_key="k", model="m")
+    assert p.sdk_max_retries == 0
+    assert p._client.max_retries == 0
+
+    class _Completions:
+        def __init__(self, exc=None, content=""):
+            self.exc = exc
+            self.content = content
+
+        def create(self, **kw):
+            if self.exc is not None:
+                raise self.exc
+
+            class _Msg:
+                def __init__(self, c):
+                    self.content = c
+
+            class _Choice:
+                def __init__(self, c):
+                    self.message = _Msg(c)
+
+            class _Resp:
+                def __init__(self, c):
+                    self.choices = [_Choice(c)]
+
+            return _Resp(self.content)
+
+    class _Chat:
+        def __init__(self, exc=None, content=""):
+            self.completions = _Completions(exc=exc, content=content)
+
+    class _Client:
+        def __init__(self, exc=None, content=""):
+            self.chat = _Chat(exc=exc, content=content)
+
+    p._client = _Client(exc=_FakeStatus("bad request", 400))
+    with pytest.raises(ProviderBadRequestError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+    p._client = _Client(exc=_FakeStatus("server error", 503))
+    with pytest.raises(ProviderTransientError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+    p._client = _Client(exc=_FakeConn("conn reset"))
+    with pytest.raises(ProviderTransientError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+    # structured_json 返回非 dict JSON（如数组）必须抛 ProviderSchemaError
+    p._client = _Client(content="[1, 2, 3]")
+    with pytest.raises(ProviderSchemaError):
+        p.structured_json([{"role": "user", "content": "hi"}])

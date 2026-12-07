@@ -1,9 +1,66 @@
-from .prompts import SINGLE_VIDEO_SYSTEM_PROMPT, MOC_SYNTHESIS_SYSTEM_PROMPT
-from .notes import CATEGORY_DIRS, build_ai_block, build_user_prompt, generate_note
+from .checkpoint import (
+    AnalysisCheckpoint,
+    CheckpointIOError,
+    checkpoint_path,
+    clear_checkpoint,
+    compute_fingerprint,
+    initialize_checkpoint,
+    load_checkpoint,
+    save_checkpoint_atomic,
+)
+from .chunking import (
+    CHUNKING_ALGO_VERSION,
+    MESSAGE_FRAMING_TOKENS,
+    MIN_VIABLE_PAYLOAD_TOKENS,
+    SrtBlock,
+    TranscriptChunk,
+    chunk_transcript,
+    estimate_messages_tokens,
+    estimate_tokens,
+    parse_srt_blocks,
+    split_oversized_block,
+)
+from .prompts import (
+    CHUNK_EXTRACT_SYSTEM_PROMPT,
+    MOC_SYNTHESIS_SYSTEM_PROMPT,
+    NOTE_SCHEMA_VERSION,
+    PROMPT_VERSION,
+    REDUCE_FINAL_SYSTEM_PROMPT,
+    REDUCE_INTERMEDIATE_SYSTEM_PROMPT,
+    SINGLE_VIDEO_SYSTEM_PROMPT,
+    compute_prompt_hash,
+)
+from .notes import (
+    BudgetConfigurationError,
+    CATEGORY_DIRS,
+    CostLimitExceededError,
+    LongTranscriptAnalysisError,
+    LongVideoConfig,
+    PromptBudgetExceededError,
+    SynthesisBudgetError,
+    build_ai_block,
+    build_prompt_metadata_header,
+    build_user_prompt,
+    compute_metadata_hash,
+    generate_note,
+)
 from .moc import collect_topic_notes, synthesize_moc
 
 __all__ = [
-    "SINGLE_VIDEO_SYSTEM_PROMPT", "MOC_SYNTHESIS_SYSTEM_PROMPT",
-    "CATEGORY_DIRS", "build_ai_block", "build_user_prompt", "generate_note",
+    "PROMPT_VERSION", "NOTE_SCHEMA_VERSION", "CHUNKING_ALGO_VERSION",
+    "MESSAGE_FRAMING_TOKENS", "MIN_VIABLE_PAYLOAD_TOKENS",
+    "SINGLE_VIDEO_SYSTEM_PROMPT", "CHUNK_EXTRACT_SYSTEM_PROMPT",
+    "REDUCE_INTERMEDIATE_SYSTEM_PROMPT", "REDUCE_FINAL_SYSTEM_PROMPT",
+    "MOC_SYNTHESIS_SYSTEM_PROMPT", "compute_prompt_hash",
+    "SrtBlock", "TranscriptChunk", "estimate_tokens", "estimate_messages_tokens",
+    "parse_srt_blocks", "split_oversized_block", "chunk_transcript",
+    "AnalysisCheckpoint", "CheckpointIOError", "checkpoint_path",
+    "compute_fingerprint", "load_checkpoint", "save_checkpoint_atomic",
+    "initialize_checkpoint", "clear_checkpoint",
+    "CATEGORY_DIRS", "LongVideoConfig", "LongTranscriptAnalysisError",
+    "BudgetConfigurationError", "PromptBudgetExceededError",
+    "CostLimitExceededError", "SynthesisBudgetError",
+    "build_prompt_metadata_header", "compute_metadata_hash",
+    "build_ai_block", "build_user_prompt", "generate_note",
     "collect_topic_notes", "synthesize_moc",
 ]

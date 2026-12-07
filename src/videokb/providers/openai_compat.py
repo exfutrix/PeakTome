@@ -19,11 +19,31 @@ from openai import (
 from .base import (
     AIProvider,
     ProviderAuthError,
+    ProviderBadRequestError,
     ProviderRateLimitError,
     ProviderRequestError,
+    ProviderSchemaError,
     ProviderTimeoutError,
+    ProviderTransientError,
     register_provider,
 )
+
+DEFAULT_JSON_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
+
+
+def _extract_retry_after(exc: Exception) -> float | None:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    val = headers.get("retry-after") or headers.get("Retry-After")
+    if val is None:
+        return None
+    try:
+        secs = float(val)
+        return secs if secs >= 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 @register_provider
@@ -33,7 +53,9 @@ class OpenAICompatProvider(AIProvider):
     def __init__(self, *, base_url: str, api_key: str, model: str, moc_model: str | None = None, **_: Any):
         if not api_key:
             raise RuntimeError("未配置 LLM_API_KEY，请在 .env 中填写大模型 API Key。")
-        self._client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=3)
+        # 固定 SDK max_retries=0，所有重试统一由应用层受控管理，避免双层重试与成本统计失真
+        self._client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=0)
+        self.sdk_max_retries = 0
         self.model = model
         self.moc_model = moc_model or model
 
@@ -46,27 +68,37 @@ class OpenAICompatProvider(AIProvider):
         except AuthenticationError as e:
             raise ProviderAuthError(str(e)) from e
         except RateLimitError as e:
-            raise ProviderRateLimitError(str(e)) from e
+            raise ProviderRateLimitError(str(e), retry_after=_extract_retry_after(e)) from e
         except APITimeoutError as e:
             raise ProviderTimeoutError(str(e)) from e
         except APIConnectionError as e:
-            raise ProviderRequestError(str(e)) from e
+            raise ProviderTransientError(str(e)) from e
         except APIStatusError as e:
-            if e.status_code in (401, 402, 403):
+            code = getattr(e, "status_code", None)
+            if code in (401, 402, 403):
                 raise ProviderAuthError(str(e)) from e
+            if code == 429:
+                raise ProviderRateLimitError(str(e), retry_after=_extract_retry_after(e)) from e
+            if code in (408, 409) or (isinstance(code, int) and code >= 500):
+                raise ProviderTransientError(str(e)) from e
+            if isinstance(code, int) and 400 <= code < 500:
+                raise ProviderBadRequestError(str(e)) from e
             raise ProviderRequestError(str(e)) from e
         except Exception as e:
             raise ProviderRequestError(str(e)) from e
         return resp.choices[0].message.content or ""
 
     def structured_json(self, messages, *, temperature=0.2) -> dict:
-        raw = self.chat(messages, temperature=temperature, response_format={"type": "json_object"})
+        raw = self.chat(messages, temperature=temperature, response_format=DEFAULT_JSON_RESPONSE_FORMAT)
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as e:
             # 兜底：用 json_repair 修复 LLM 偶发的非法 JSON（依赖可选）
             try:
                 from json_repair import repair_json
-                return json.loads(repair_json(raw))
-            except Exception:
-                raise
+                parsed = json.loads(repair_json(raw))
+            except Exception as repair_err:
+                raise ProviderSchemaError(f"结构化 JSON 解析失败: {repair_err}") from e
+        if not isinstance(parsed, dict):
+            raise ProviderSchemaError(f"结构化输出期望 JSON 对象，实际为 {type(parsed).__name__}")
+        return parsed
