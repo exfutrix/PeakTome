@@ -15,6 +15,7 @@ from videokb.knowledge import sanitize_filename, write_note_safely
 from videokb.utils import redact_secrets
 from videokb.models import Platform, SourceType, VideoRecord
 from videokb.providers import get_provider
+from videokb.providers.base import ProviderAuthError, ProviderRateLimitError
 from videokb.storage import init_db, upsert_item
 from videokb.transcription.strategy import obtain_transcript
 from videokb.transcription.videocaptioner import VideoCaptionerTranscriber
@@ -100,8 +101,6 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
     认证/额度类错误（401/402/403）则中止本轮剩余循环；429 限流仅标记该条继续。
     priority_ids 指定的条目优先处理。
     """
-    from openai import APIStatusError, RateLimitError  # 延迟导入，避免强依赖
-
     count = 0
     abort = False
     q = "SELECT * FROM items WHERE platform=? AND asr_status='done' AND note_status='pending'"
@@ -144,19 +143,19 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
                 (str(note_path), data["category"], json.dumps(data["tags"], ensure_ascii=False), _now(), platform, item.platform_id),
             )
             count += 1
-        except RateLimitError as e:
-            # 429 限流：SDK 已退避重试，仍失败则只标记该条，不丢整批
+        except ProviderRateLimitError as e:
+            # 限流：Provider 层已退避重试，仍失败则只标记该条，不丢整批
             conn.execute(
                 "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
                 (redact_secrets(f"限流: {e}")[:200], _now(), platform, item.platform_id),
             )
         except Exception as e:
-            # 认证/额度（401/402/403）中止本轮；其他异常只标记该条并继续
+            # 认证/额度错误中止本轮；其他异常只标记该条并继续
             conn.execute(
                 "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
                 (redact_secrets(str(e))[:200], _now(), platform, item.platform_id),
             )
-            if isinstance(e, APIStatusError) and e.status_code in (401, 402, 403):
+            if isinstance(e, ProviderAuthError):
                 abort = True
         conn.commit()
         if abort:
@@ -178,11 +177,10 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
     stats = {"collected": 0, "transcribed": 0, "notes": 0}
 
     try:
-        # 1) 采集 + 入库（幂等去重）；无 source 时跳过采集，直接处理已有 pending 队列
-        if source:
-            for r in adapter.collect(source):
-                if upsert_item(conn, _record_to_item(r)):
-                    stats["collected"] += 1
+        # 1) 采集 + 入库（幂等去重）；source 始终传给 Adapter，由各 Adapter 自行处理 None
+        for r in adapter.collect(source):
+            if upsert_item(conn, _record_to_item(r)):
+                stats["collected"] += 1
 
         # 2) 下载 + 转写待处理项（逐条提交；priority_ids 优先）
         q = "SELECT * FROM items WHERE platform=? AND asr_status='pending'"

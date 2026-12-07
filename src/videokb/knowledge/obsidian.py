@@ -68,7 +68,7 @@ def write_note_safely(
             return "skipped_exists"
         if AI_START in existing and AI_END in existing:
             pattern = re.compile(re.escape(AI_START) + r".*?" + re.escape(AI_END), flags=re.DOTALL)
-            replaced = pattern.sub(f"{AI_START}\n{ai_block_markdown.strip()}\n{AI_END}", existing, count=1)
+            replaced = pattern.sub(lambda m: f"{AI_START}\n{ai_block_markdown.strip()}\n{AI_END}", existing, count=1)
             _atomic_write(note_path, replaced)
             return "updated_ai_zone"
         return "skipped_no_markers"

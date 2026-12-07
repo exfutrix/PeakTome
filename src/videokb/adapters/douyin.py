@@ -56,6 +56,12 @@ def _collection_from_parent(parent_name: str) -> str:
     return parent_name
 
 
+def _looks_like_url(value: str) -> bool:
+    """判断传入值是否为 URL（http/https 或常见抖音域名）。"""
+    s = str(value).strip().lower()
+    return s.startswith(("http://", "https://")) or "douyin.com" in s or "iesdouyin.com" in s
+
+
 @register_adapter
 class DouyinAdapter(PlatformAdapter):
     platform = Platform.DOUYIN
@@ -82,6 +88,11 @@ class DouyinAdapter(PlatformAdapter):
         )
 
     def collect(self, source: str | None = None, source_type: str = "favorite") -> list[VideoRecord]:
+        if source and _looks_like_url(source):
+            raise ValueError(
+                "抖音适配器暂不支持 URL 直接导入。请先用 TikTokDownloader 将视频下载到本地目录"
+                "（TIKTOK_DOWNLOAD_DIR），再运行 incremental --platform douyin 扫描该目录。"
+            )
         root = Path(source) if source else self._default_download_dir()
         if not root.exists():
             return []

@@ -5,6 +5,26 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 
+class ProviderError(Exception):
+    """AI Provider 通用异常基类（供应商无关）。"""
+
+
+class ProviderAuthError(ProviderError):
+    """认证失败 / 额度不足（如 401/402/403）。"""
+
+
+class ProviderRateLimitError(ProviderError):
+    """请求限流（如 429）。"""
+
+
+class ProviderRequestError(ProviderError):
+    """普通请求失败（网络 / 服务端错误等）。"""
+
+
+class ProviderTimeoutError(ProviderError):
+    """请求超时。"""
+
+
 class AIProvider(ABC):
     name: str = ""
 

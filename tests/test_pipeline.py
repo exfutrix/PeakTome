@@ -62,7 +62,7 @@ def test_incremental_no_source_does_not_crash(tmp_path):
 
     class _NoopAdapter:
         def collect(self, source, source_type="manual"):
-            raise AssertionError("无 source 时不应调用 collect")
+            return []  # YouTube/Bilibili 无 source 时安全返回空
         def download(self, item, dest_dir):
             raise AssertionError("不应下载")
         def fetch_subtitles(self, item, dest_dir):
@@ -172,3 +172,29 @@ def test_run_topics_aggregates(tmp_path):
     topics = run_topics(cfg, min_notes=2)
     assert ("RAG", 2) in topics
     assert ("Agent", 1) not in topics
+
+
+def test_run_incremental_passes_none_to_collect(tmp_path):
+    from videokb.pipeline import run_incremental
+
+    calls = []
+
+    class _RecAdapter:
+        def collect(self, source, source_type="favorite"):
+            calls.append(source)
+            return []
+        def download(self, item, dest_dir):
+            return item
+        def fetch_subtitles(self, item, dest_dir):
+            return None
+
+    class _MockProvider:
+        name = "mock"
+        def structured_json(self, messages, *, temperature=0.2):
+            return {}
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            return ""
+
+    cfg = Config(data_dir=tmp_path, archive_dir=tmp_path / "archive", vault_dir=tmp_path / "vault", db_path=tmp_path / "t.db")
+    run_incremental(cfg, platform="douyin", source=None, adapter=_RecAdapter(), provider=_MockProvider(), transcriber=None)
+    assert calls == [None]

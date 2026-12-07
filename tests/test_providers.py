@@ -47,3 +47,87 @@ def test_note_uses_note_model_and_moc_uses_moc_model():
 
     assert fake.chat.completions.models[0] == "model-a"
     assert fake.chat.completions.models[1] == "model-b"
+
+
+def test_provider_exception_mapping(monkeypatch):
+    import pytest
+    import videokb.providers.openai_compat as oc
+    from videokb.providers.base import (
+        ProviderAuthError,
+        ProviderRateLimitError,
+        ProviderRequestError,
+        ProviderTimeoutError,
+    )
+
+    class _FakeAuth(Exception):
+        pass
+
+    class _FakeRateLimit(Exception):
+        pass
+
+    class _FakeTimeout(Exception):
+        pass
+
+    class _FakeConn(Exception):
+        pass
+
+    class _FakeStatus(Exception):
+        def __init__(self, msg, status_code):
+            super().__init__(msg)
+            self.status_code = status_code
+
+    monkeypatch.setattr(oc, "AuthenticationError", _FakeAuth)
+    monkeypatch.setattr(oc, "RateLimitError", _FakeRateLimit)
+    monkeypatch.setattr(oc, "APITimeoutError", _FakeTimeout)
+    monkeypatch.setattr(oc, "APIConnectionError", _FakeConn)
+    monkeypatch.setattr(oc, "APIStatusError", _FakeStatus)
+
+    p = oc.OpenAICompatProvider(base_url="https://x", api_key="k", model="m")
+
+    class _Completions:
+        def __init__(self, exc):
+            self.exc = exc
+        def create(self, **kw):
+            raise self.exc
+
+    class _Chat:
+        def __init__(self, exc):
+            self.completions = _Completions(exc)
+
+    class _Client:
+        def __init__(self, exc):
+            self.chat = _Chat(exc)
+
+    p._client = _Client(_FakeRateLimit())
+    with pytest.raises(ProviderRateLimitError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+    p._client = _Client(_FakeAuth())
+    with pytest.raises(ProviderAuthError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+    p._client = _Client(_FakeStatus("quota", 402))
+    with pytest.raises(ProviderAuthError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+    p._client = _Client(_FakeTimeout())
+    with pytest.raises(ProviderTimeoutError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+    p._client = _Client(_FakeStatus("server", 500))
+    with pytest.raises(ProviderRequestError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+    p._client = _Client(RuntimeError("boom"))
+    with pytest.raises(ProviderRequestError):
+        p.chat([{"role": "user", "content": "hi"}])
+
+
+def test_pipeline_does_not_import_openai():
+    from pathlib import Path
+    src = Path(__file__).resolve().parent.parent / "src" / "videokb" / "pipeline.py"
+    text = src.read_text(encoding="utf-8")
+    assert "from openai" not in text
+    assert "import openai" not in text
+    assert "ProviderAuthError" in text
+    assert "ProviderRateLimitError" in text
