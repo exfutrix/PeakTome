@@ -73,7 +73,11 @@ REQUIRED_ITEMS_COLUMNS: tuple[str, ...] = (
 SUPPORTED_USER_VERSION = 0
 
 
-def init_db(db_path: Path) -> sqlite3.Connection:
+def init_db(db_path: Path, *, _allow_during_restore: bool = False) -> sqlite3.Connection:
+    if not _allow_during_restore:
+        from .backup import assert_no_incomplete_restore
+
+        assert_no_incomplete_restore(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row

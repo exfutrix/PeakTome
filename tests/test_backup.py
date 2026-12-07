@@ -206,15 +206,17 @@ def test_06_restore_failure_rolls_back_original_db_intact(tmp_path, monkeypatch)
     _seed_items(db_path, ["new3"])
     assert _read_ids(db_path) == ["new3", "orig1", "orig2"]
 
-    # 模拟恢复后自检失败（替换文件之后阶段抛异常）
+    # 模拟恢复后自检失败（仅在 swapped_new 阶段首次自检抛异常，随后允许回滚后验证真实执行）
     real_inspect = bak_mod._inspect_sqlite_connection
-    call_count = {"n": 0}
+    injected = {"done": False}
+    jpath = restore_journal_path(db_path)
 
     def _boom_post_check(conn):
-        call_count["n"] += 1
-        # 前两次为备份预检与暂存预检，第 3 次为恢复后自检
-        if call_count["n"] >= 3:
-            raise BackupIntegrityError("simulated post-restore integrity failure")
+        if not injected["done"] and jpath.exists():
+            jdata = json.loads(jpath.read_text(encoding="utf-8"))
+            if jdata.get("stage") == "swapped_new":
+                injected["done"] = True
+                raise BackupIntegrityError("simulated post-restore integrity failure")
         return real_inspect(conn)
 
     monkeypatch.setattr(bak_mod, "_inspect_sqlite_connection", _boom_post_check)
@@ -222,9 +224,10 @@ def test_06_restore_failure_rolls_back_original_db_intact(tmp_path, monkeypatch)
     with pytest.raises(RestoreError, match="自动回滚"):
         restore_database(bak.backup_path, db_path, confirm=True)
 
-    # 原数据库必须完整回滚为含 new3 的原状，且无残留 Journal
+    assert injected["done"] is True
+    # 原数据库必须完整回滚为含 new3 的原状，并通过回滚后验证才清理 Journal
     assert _read_ids(db_path) == ["new3", "orig1", "orig2"]
-    assert not restore_journal_path(db_path).exists()
+    assert not jpath.exists()
 
 
 # 7. 恢复前保护原库（涵盖健康原库与已损坏原库两种场景）
@@ -399,10 +402,9 @@ def test_13_restore_journal_crash_recovery_rolls_back_incomplete_restore(tmp_pat
     _seed_items(db_path, ["target3"])
     target_bak = backup_database(db_path)
 
-    # 模拟进程在 swapped_new 阶段突然崩溃：旧库被移至 prev_db，线上库处于未校验半成品状态，Journal 残留
+    # 模拟进程在 swapped_new 阶段突然崩溃：旧库被移至 prev_db，staged_db 已替换至线上库（不再存在），线上库未校验，Journal 残留
     prev_db = tmp_path / ".videokb_prev_crash.db"
     staged_db = tmp_path / ".videokb_restore_crash.tmp.db"
-    staged_db.write_bytes(b"leftover staged")
     os.replace(orig_bak.backup_path, prev_db)
     db_path.write_bytes(b"UNVERIFIED_PARTIAL_AFTER_CRASH")
 
@@ -415,6 +417,10 @@ def test_13_restore_journal_crash_recovery_rolls_back_incomplete_restore(tmp_pat
                 "pid": 999999,
                 "target_db": str(db_path),
                 "had_existing_db": True,
+                "had_existing_wal": False,
+                "had_existing_shm": False,
+                "original_db_was_healthy": True,
+                "original_item_count": 2,
                 "prev_db": str(prev_db),
                 "prev_wal": str(tmp_path / ".videokb_prev_crash.db-wal"),
                 "prev_shm": str(tmp_path / ".videokb_prev_crash.db-shm"),
@@ -424,7 +430,7 @@ def test_13_restore_journal_crash_recovery_rolls_back_incomplete_restore(tmp_pat
         encoding="utf-8",
     )
 
-    # (a) 直接调用 recover_incomplete_restore 优先安全回滚旧库
+    # (a) 直接调用 recover_incomplete_restore 优先安全回滚旧库并验证通过后清理 Journal
     rec = recover_incomplete_restore(db_path)
     assert rec is not None and rec["action"] == "rolled_back"
     assert not jpath.exists()
@@ -485,12 +491,14 @@ def test_14_restore_exclusivity_lock_and_busy_probe(tmp_path):
         holder.close()
     assert _read_ids(db_path) == ["v1", "v2"]
 
-    # (c) 异常退出的僵死维护锁（不存在的 PID）-> 自动清理并成功恢复
+    # (c) 残留陈旧元数据且无内核锁持有的锁文件 -> 内核锁直接获取成功，不依赖删文件或 PID 探测
     lpath = db_lock_path(db_path)
-    lpath.write_text(json.dumps({"pid": 999999, "operation": "incremental", "token": "dead"}), encoding="utf-8")
+    lpath.write_text(json.dumps({"pid": 999999, "operation": "incremental", "mode": "exclusive"}), encoding="utf-8")
     rres = restore_database(bak.backup_path, db_path, confirm=True)
     assert rres.applied is True
-    assert not lpath.exists()
+    # 锁文件保持不删除（防止 TOCTOU），但内核锁已释放可立即再次获取
+    with DatabaseMaintenanceLock(db_path, operation="verify_unlocked", mode="exclusive"):
+        pass
     assert _read_ids(db_path) == ["v1"]
 
 

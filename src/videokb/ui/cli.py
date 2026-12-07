@@ -106,7 +106,7 @@ def main(argv=None) -> int:
         except BackupMetadataError as e:
             print(f"警告：{e}", file=sys.stderr)
             return 1
-        except BackupError as e:
+        except (BackupError, RestoreError) as e:
             print(f"备份失败：{e}", file=sys.stderr)
             return 1
         print(
@@ -146,78 +146,82 @@ def main(argv=None) -> int:
             f"提示：ObsidianVault 现有笔记未被改动；后续增量同步将通过身份映射保护已有笔记。"
         )
         return 0
-    if args.cmd == "migrate":
-        n = migrate_old_videos(cfg.db_path, cfg.db_path)
-        print(f"迁移完成：处理 {n} 条记录（videos → items，幂等）")
-        return 0
-    if args.cmd == "list":
-        for row in run_list(cfg, platform=args.platform):
-            print(f"{row['platform']:8s} {row['platform_id']:20s} {row['asr_status']:9s} {row['note_status']:9s} {row['category'] or '-':12s} {row['title'][:40]}")
-        return 0
-    if args.cmd == "search":
-        rows = run_search(cfg, args.keyword, platform=args.platform, category=args.category, tag=args.tag, author=args.author)
-        print(f"命中 {len(rows)} 条：")
-        for row in rows:
-            print(f"{row['platform']:8s} {row['platform_id']:20s} {row['category'] or '-':12s} {row['author'][:12]:12s} {row['title'][:36]}")
-        return 0
-    if args.cmd == "show":
-        d = run_show(cfg, args.platform, args.platform_id)
-        if d is None:
-            print(f"未找到：{args.platform} / {args.platform_id}")
-            return 1
-        print(json.dumps({
-            "platform": d["platform"], "platform_id": d["platform_id"],
-            "title": d["title"], "author": d["author"],
-            "category": d["category"], "tags": d.get("tags_json"),
-            "url": d.get("url"), "publish_time": d.get("publish_time"),
-            "asr_status": d["asr_status"], "note_status": d["note_status"],
-            "transcript_path": d.get("transcript_path"), "note_path": d.get("note_path"),
-        }, ensure_ascii=False, indent=2))
-        if d.get("note_preview"):
-            print("\n--- AI 摘要预览 ---")
-            print(d["note_preview"])
-        return 0
-    if args.cmd == "reanalyze":
-        n = run_reanalyze(cfg, args.platform, platform_id=args.platform_id, limit=args.limit)
-        print(f"重新生成完成：{n} 条")
-        return 0
-    if args.cmd == "retry":
-        n = run_retry(cfg, platform=args.platform, stage=args.stage, limit=args.limit)
-        print(f"已重置 {n} 条失败记录为待处理。")
-        return 0
-    if args.cmd == "failures":
-        rows = run_failures(cfg)
-        if not rows:
-            print("无失败记录。")
-        for row in rows:
-            print(f"{row['platform']:8s} {row['platform_id']:20s} asr={row['asr_status']:9s} note={row['note_status']:9s} {row['error'][:60]}")
-        return 0
-    if args.cmd == "import":
-        n = run_import(cfg, args.platform, args.url)
-        print(f"导入完成：新增 {n} 条")
-        return 0
-    if args.cmd == "add":
-        result = run_add(cfg, args.url, queue_only=args.queue_only, limit=args.limit)
-        print(f"已导入 {result['imported']} 条（平台 {result['platform']}）；生成笔记 {result.get('notes', 0)} 篇")
-        return 0
-    if args.cmd == "topics":
-        rows = run_topics(cfg, min_notes=args.min_notes)
-        if not rows:
-            print("暂无达到阈值的专题。")
-        for t, c in rows:
-            print(f"{c:3d} 篇  {t}")
-        return 0
-    if args.cmd == "moc":
-        path = run_moc(cfg, args.topic, min_notes=args.min_notes)
-        if path is None:
-            print(f"命中主题 [{args.topic}] 的笔记不足 {args.min_notes} 篇，未生成 MOC。")
-        else:
-            print(f"MOC 已生成：{path}")
-        return 0
-    if args.cmd == "incremental":
-        stats = run_incremental(cfg, platform=args.platform, source=args.source, limit=args.limit, allow_update=args.update_ai_zone)
-        print(f"增量完成：新增采集 {stats['collected']}，转写 {stats['transcribed']}，生成笔记 {stats['notes']}")
-        return 0
+    try:
+        if args.cmd == "migrate":
+            n = migrate_old_videos(cfg.db_path, cfg.db_path)
+            print(f"迁移完成：处理 {n} 条记录（videos → items，幂等）")
+            return 0
+        if args.cmd == "list":
+            for row in run_list(cfg, platform=args.platform):
+                print(f"{row['platform']:8s} {row['platform_id']:20s} {row['asr_status']:9s} {row['note_status']:9s} {row['category'] or '-':12s} {row['title'][:40]}")
+            return 0
+        if args.cmd == "search":
+            rows = run_search(cfg, args.keyword, platform=args.platform, category=args.category, tag=args.tag, author=args.author)
+            print(f"命中 {len(rows)} 条：")
+            for row in rows:
+                print(f"{row['platform']:8s} {row['platform_id']:20s} {row['category'] or '-':12s} {row['author'][:12]:12s} {row['title'][:36]}")
+            return 0
+        if args.cmd == "show":
+            d = run_show(cfg, args.platform, args.platform_id)
+            if d is None:
+                print(f"未找到：{args.platform} / {args.platform_id}")
+                return 1
+            print(json.dumps({
+                "platform": d["platform"], "platform_id": d["platform_id"],
+                "title": d["title"], "author": d["author"],
+                "category": d["category"], "tags": d.get("tags_json"),
+                "url": d.get("url"), "publish_time": d.get("publish_time"),
+                "asr_status": d["asr_status"], "note_status": d["note_status"],
+                "transcript_path": d.get("transcript_path"), "note_path": d.get("note_path"),
+            }, ensure_ascii=False, indent=2))
+            if d.get("note_preview"):
+                print("\n--- AI 摘要预览 ---")
+                print(d["note_preview"])
+            return 0
+        if args.cmd == "reanalyze":
+            n = run_reanalyze(cfg, args.platform, platform_id=args.platform_id, limit=args.limit)
+            print(f"重新生成完成：{n} 条")
+            return 0
+        if args.cmd == "retry":
+            n = run_retry(cfg, platform=args.platform, stage=args.stage, limit=args.limit)
+            print(f"已重置 {n} 条失败记录为待处理。")
+            return 0
+        if args.cmd == "failures":
+            rows = run_failures(cfg)
+            if not rows:
+                print("无失败记录。")
+            for row in rows:
+                print(f"{row['platform']:8s} {row['platform_id']:20s} asr={row['asr_status']:9s} note={row['note_status']:9s} {row['error'][:60]}")
+            return 0
+        if args.cmd == "import":
+            n = run_import(cfg, args.platform, args.url)
+            print(f"导入完成：新增 {n} 条")
+            return 0
+        if args.cmd == "add":
+            result = run_add(cfg, args.url, queue_only=args.queue_only, limit=args.limit)
+            print(f"已导入 {result['imported']} 条（平台 {result['platform']}）；生成笔记 {result.get('notes', 0)} 篇")
+            return 0
+        if args.cmd == "topics":
+            rows = run_topics(cfg, min_notes=args.min_notes)
+            if not rows:
+                print("暂无达到阈值的专题。")
+            for t, c in rows:
+                print(f"{c:3d} 篇  {t}")
+            return 0
+        if args.cmd == "moc":
+            path = run_moc(cfg, args.topic, min_notes=args.min_notes)
+            if path is None:
+                print(f"命中主题 [{args.topic}] 的笔记不足 {args.min_notes} 篇，未生成 MOC。")
+            else:
+                print(f"MOC 已生成：{path}")
+            return 0
+        if args.cmd == "incremental":
+            stats = run_incremental(cfg, platform=args.platform, source=args.source, limit=args.limit, allow_update=args.update_ai_zone)
+            print(f"增量完成：新增采集 {stats['collected']}，转写 {stats['transcribed']}，生成笔记 {stats['notes']}")
+            return 0
+    except RestoreError as e:
+        print(f"操作被拒绝：{e}", file=sys.stderr)
+        return 1
     parser.print_help()
     return 2
 

@@ -23,6 +23,7 @@ from videokb.storage import (
     BackupVerification,
     DatabaseMaintenanceLock,
     RestoreResult,
+    assert_no_incomplete_restore,
     backup_database,
     init_db,
     restore_database,
@@ -262,15 +263,15 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                     limit: int = 15, allow_update: bool = False,
                     provider=None, transcriber=None, adapter=None,
                     priority_ids: list[str] | None = None) -> dict:
-    adapter = adapter or get_adapter(platform)
-    transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
-    provider = _make_provider(cfg, provider)
-
     transcript_dir = cfg.archive_dir / "transcripts"
     media_dir = cfg.archive_dir / "media"
     stats = {"collected": 0, "transcribed": 0, "notes": 0}
 
-    with DatabaseMaintenanceLock(cfg.db_path, operation="incremental"):
+    with DatabaseMaintenanceLock(cfg.db_path, operation="incremental", mode="shared"):
+        assert_no_incomplete_restore(cfg.db_path)
+        adapter = adapter or get_adapter(platform)
+        transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
+        provider = _make_provider(cfg, provider)
         conn = init_db(cfg.db_path)
         try:
             # 1) 采集 + 入库（幂等去重）；source 始终传给 Adapter，由各 Adapter 自行处理 None
@@ -322,7 +323,7 @@ def run_import(cfg: Config, platform: str, url: str) -> int:
     """手动导入视频/列表链接（YouTube/Bilibili 用）。返回新增条数。"""
     adapter = get_adapter(platform)
     added = 0
-    with DatabaseMaintenanceLock(cfg.db_path, operation="import"):
+    with DatabaseMaintenanceLock(cfg.db_path, operation="import", mode="shared"):
         conn = init_db(cfg.db_path)
         try:
             for r in adapter.collect(url):
@@ -351,7 +352,7 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
     platform = detect_platform(url)
     adapter = get_adapter(platform)
     imported: list[str] = []
-    with DatabaseMaintenanceLock(cfg.db_path, operation="add"):
+    with DatabaseMaintenanceLock(cfg.db_path, operation="add", mode="shared"):
         conn = init_db(cfg.db_path)
         try:
             for r in adapter.collect(url):
@@ -369,61 +370,64 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
 
 def run_topics(cfg: Config, min_notes: int = 3) -> list[tuple[str, int]]:
     """统计 SQLite 中各标签命中笔记数，返回按降序排列的可汇总专题。"""
-    conn = init_db(cfg.db_path)
-    counts: dict[str, int] = {}
-    try:
-        for row in conn.execute("SELECT tags_json FROM items WHERE tags_json != '' AND tags_json != '[]'"):
-            try:
-                tags = json.loads(row["tags_json"] or "[]")
-            except Exception:
-                continue
-            for t in tags:
-                t = str(t).lstrip("#").strip()
-                if t in ("视频知识库", "MOC", "专题汇总"):
+    with DatabaseMaintenanceLock(cfg.db_path, operation="topics", mode="shared"):
+        conn = init_db(cfg.db_path)
+        counts: dict[str, int] = {}
+        try:
+            for row in conn.execute("SELECT tags_json FROM items WHERE tags_json != '' AND tags_json != '[]'"):
+                try:
+                    tags = json.loads(row["tags_json"] or "[]")
+                except Exception:
                     continue
-                counts[t] = counts.get(t, 0) + 1
-        result = [(t, c) for t, c in counts.items() if c >= min_notes]
-        result.sort(key=lambda x: (-x[1], x[0]))
-        return result
-    finally:
-        conn.close()
+                for t in tags:
+                    t = str(t).lstrip("#").strip()
+                    if t in ("视频知识库", "MOC", "专题汇总"):
+                        continue
+                    counts[t] = counts.get(t, 0) + 1
+            result = [(t, c) for t, c in counts.items() if c >= min_notes]
+            result.sort(key=lambda x: (-x[1], x[0]))
+            return result
+        finally:
+            conn.close()
 
 
 def run_search(cfg: Config, keyword: str | None = None, *, platform: str | None = None,
                category: str | None = None, tag: str | None = None, author: str | None = None) -> list[dict]:
     """按关键词/平台/分类/标签/作者检索知识库条目。"""
-    conn = init_db(cfg.db_path)
-    try:
-        q = "SELECT platform, platform_id, title, author, category, tags_json, asr_status, note_status, url FROM items WHERE 1=1"
-        params: list = []
-        if platform:
-            q += " AND platform=?"
-            params.append(platform)
-        if category:
-            q += " AND category=?"
-            params.append(category)
-        if author:
-            q += " AND author LIKE ?"
-            params.append(f"%{author}%")
-        if keyword:
-            q += " AND (title LIKE ? OR author LIKE ?)"
-            params += [f"%{keyword}%", f"%{keyword}%"]
-        if tag:
-            q += " AND tags_json LIKE ?"
-            params.append(f'%"{tag}"%')
-        q += " ORDER BY platform, platform_id"
-        return [dict(r) for r in conn.execute(q, params).fetchall()]
-    finally:
-        conn.close()
+    with DatabaseMaintenanceLock(cfg.db_path, operation="search", mode="shared"):
+        conn = init_db(cfg.db_path)
+        try:
+            q = "SELECT platform, platform_id, title, author, category, tags_json, asr_status, note_status, url FROM items WHERE 1=1"
+            params: list = []
+            if platform:
+                q += " AND platform=?"
+                params.append(platform)
+            if category:
+                q += " AND category=?"
+                params.append(category)
+            if author:
+                q += " AND author LIKE ?"
+                params.append(f"%{author}%")
+            if keyword:
+                q += " AND (title LIKE ? OR author LIKE ?)"
+                params += [f"%{keyword}%", f"%{keyword}%"]
+            if tag:
+                q += " AND tags_json LIKE ?"
+                params.append(f'%"{tag}"%')
+            q += " ORDER BY platform, platform_id"
+            return [dict(r) for r in conn.execute(q, params).fetchall()]
+        finally:
+            conn.close()
 
 
 def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
     """查看单条记录的元数据 + 笔记 AI 摘要预览。"""
-    conn = init_db(cfg.db_path)
-    try:
-        row = conn.execute("SELECT * FROM items WHERE platform=? AND platform_id=?", (platform, platform_id)).fetchone()
-    finally:
-        conn.close()
+    with DatabaseMaintenanceLock(cfg.db_path, operation="show", mode="shared"):
+        conn = init_db(cfg.db_path)
+        try:
+            row = conn.execute("SELECT * FROM items WHERE platform=? AND platform_id=?", (platform, platform_id)).fetchone()
+        finally:
+            conn.close()
     if not row:
         return None
     d = dict(row)
@@ -439,9 +443,10 @@ def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
 
 def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, provider=None, limit: int = 10) -> int:
     """重置 note_status 并重新生成 AI 摘要（可指定单条或整平台）；清理对应旧分段缓存。"""
-    provider = _make_provider(cfg, provider)
     cache_dir = cfg.archive_dir / "analysis_cache"
-    with DatabaseMaintenanceLock(cfg.db_path, operation="reanalyze"):
+    with DatabaseMaintenanceLock(cfg.db_path, operation="reanalyze", mode="shared"):
+        assert_no_incomplete_restore(cfg.db_path)
+        provider = _make_provider(cfg, provider)
         conn = init_db(cfg.db_path)
         try:
             if platform_id:
@@ -469,7 +474,7 @@ def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, pr
 def run_retry(cfg: Config, platform: str | None = None, stage: str = "all", limit: int = 10) -> int:
     """将失败条目重置为待处理（asr / note / all），清空旧 error。返回重置条数。"""
     total = 0
-    with DatabaseMaintenanceLock(cfg.db_path, operation="retry"):
+    with DatabaseMaintenanceLock(cfg.db_path, operation="retry", mode="shared"):
         conn = init_db(cfg.db_path)
         try:
             def _reset(col: str) -> None:
@@ -496,15 +501,16 @@ def run_retry(cfg: Config, platform: str | None = None, stage: str = "all", limi
 
 def run_failures(cfg: Config) -> list[dict]:
     """列出失败记录（asr 失败 / 笔记失败 / 有错误信息）。"""
-    conn = init_db(cfg.db_path)
-    try:
-        rows = conn.execute(
-            "SELECT platform, platform_id, title, asr_status, note_status, error FROM items "
-            "WHERE asr_status='failed' OR note_status='failed' OR error != '' ORDER BY platform, platform_id"
-        ).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    with DatabaseMaintenanceLock(cfg.db_path, operation="failures", mode="shared"):
+        conn = init_db(cfg.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT platform, platform_id, title, asr_status, note_status, error FROM items "
+                "WHERE asr_status='failed' OR note_status='failed' OR error != '' ORDER BY platform, platform_id"
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
 
 
 def run_moc(cfg: Config, topic: str, *, min_notes: int = 3, provider=None) -> Path | None:
@@ -536,19 +542,20 @@ def run_moc(cfg: Config, topic: str, *, min_notes: int = 3, provider=None) -> Pa
 
 
 def run_list(cfg: Config, platform: str | None = None) -> list[dict]:
-    conn = init_db(cfg.db_path)
-    try:
-        if platform:
-            rows = conn.execute(
-                "SELECT platform, platform_id, title, asr_status, note_status, category FROM items WHERE platform=? ORDER BY platform_id", (platform,)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT platform, platform_id, title, asr_status, note_status, category FROM items ORDER BY platform, platform_id"
-            ).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    with DatabaseMaintenanceLock(cfg.db_path, operation="list", mode="shared"):
+        conn = init_db(cfg.db_path)
+        try:
+            if platform:
+                rows = conn.execute(
+                    "SELECT platform, platform_id, title, asr_status, note_status, category FROM items WHERE platform=? ORDER BY platform_id", (platform,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT platform, platform_id, title, asr_status, note_status, category FROM items ORDER BY platform, platform_id"
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
 
 
 def run_backup(cfg: Config, *, output_path: Path | None = None, overwrite: bool = False) -> BackupResult:
@@ -579,18 +586,20 @@ def run_restore(cfg: Config, backup_path: Path, *, confirm: bool = False) -> Res
 def run_selftest() -> str:
     with tempfile.TemporaryDirectory(prefix="videokb_test_") as tmp:
         t = Path(tmp)
-        conn = init_db(t / "t.db")
-        try:
-            assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is True
-            assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is False
-            note = t / "n.md"
-            fm = {"platform": "youtube", "platform_id": "vid1", "title": "RAG", "tags": ["RAG"]}
-            assert write_note_safely(note, fm, "初始 AI 摘要") == "created"
-            note.write_text(note.read_text(encoding="utf-8") + "\n我的手工批注\n", encoding="utf-8")
-            assert write_note_safely(note, fm, "更新后 AI 摘要", allow_update_ai_zone=True) == "updated_ai_zone"
-            assert "我的手工批注" in note.read_text(encoding="utf-8")
-            note.write_text(note.read_text(encoding="utf-8").replace("manual_lock: false", "manual_lock: true"), encoding="utf-8")
-            assert write_note_safely(note, fm, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
-        finally:
-            conn.close()
+        test_db = t / "t.db"
+        with DatabaseMaintenanceLock(test_db, operation="selftest", mode="shared"):
+            conn = init_db(test_db)
+            try:
+                assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is True
+                assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is False
+                note = t / "n.md"
+                fm = {"platform": "youtube", "platform_id": "vid1", "title": "RAG", "tags": ["RAG"]}
+                assert write_note_safely(note, fm, "初始 AI 摘要") == "created"
+                note.write_text(note.read_text(encoding="utf-8") + "\n我的手工批注\n", encoding="utf-8")
+                assert write_note_safely(note, fm, "更新后 AI 摘要", allow_update_ai_zone=True) == "updated_ai_zone"
+                assert "我的手工批注" in note.read_text(encoding="utf-8")
+                note.write_text(note.read_text(encoding="utf-8").replace("manual_lock: false", "manual_lock: true"), encoding="utf-8")
+                assert write_note_safely(note, fm, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
+            finally:
+                conn.close()
     return "SELF-TEST PASSED: SQLite 去重、AI-SYNC 区块隔离与 manual_lock 防覆盖全部通过"
