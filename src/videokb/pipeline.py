@@ -189,7 +189,9 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
                 note_path = existing[0]
             else:
                 safe_title = sanitize_filename(item.title)
-                note_path = cfg.vault_dir / data["folder"] / f"{safe_title}_{item.platform_id[-6:]}.md"
+                raw_suffix = item.platform_id[-6:] if item.platform_id else "id"
+                safe_suffix = sanitize_filename(raw_suffix, max_len=16).replace(" ", "_")
+                note_path = cfg.vault_dir / data["folder"] / f"{safe_title}_{safe_suffix}.md"
 
             write_result = write_note_safely(
                 note_path,

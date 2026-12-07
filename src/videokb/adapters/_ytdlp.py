@@ -36,12 +36,24 @@ class YtDlpAdapterBase(PlatformAdapter):
 
     def download(self, item: VideoRecord, dest_dir: Path) -> VideoRecord:
         url = item.url or self._video_url(item.platform_id)
-        item.video_path = str(ytdlp.download_media(url, dest_dir))
+        item.video_path = str(
+            ytdlp.download_media(
+                url,
+                dest_dir,
+                platform=self.platform.value,
+                platform_id=item.platform_id,
+            )
+        )
         return item
 
     def fetch_subtitles(self, item: VideoRecord, dest_dir: Path) -> Path | None:
         url = item.url or self._video_url(item.platform_id)
-        return ytdlp.download_subtitles(url, dest_dir, platform_id=item.platform_id)
+        return ytdlp.download_subtitles(
+            url,
+            dest_dir,
+            platform=self.platform.value,
+            platform_id=item.platform_id,
+        )
 
     def _video_url(self, platform_id: str) -> str:
         raise NotImplementedError
