@@ -13,13 +13,15 @@
 - **防覆盖**：`manual_lock` + AI-SYNC 区块隔离，绝不覆盖你的手工批注。
 - **模型可切换**：任意 OpenAI 兼容供应商（DeepSeek / Gemini / Claude / Ollama / Moonshot…）。
 
-## 支持的平台
+## 支持的平台与采集边界
 
-| 平台 | 采集方式 | 字幕 | 登录要求 |
-|---|---|---|---|
-| 抖音 | TikTokDownloader（外部工具，本地扫描） | 无官方字幕 → ASR | Cookie（存于 TikTokDownloader） |
-| YouTube | yt-dlp | 官方字幕 → ASR | 公开内容无需；私人数据需 OAuth/Cookie |
-| Bilibili | yt-dlp | 官方字幕 → ASR | 公开内容无需；收藏夹/稍后再看需 Cookie |
+| 平台 | 支持的导入方式 | 字幕/转写 | 登录 / Cookie 依赖 | 说明 |
+|---|---|---|---|---|
+| 抖音（`douyin`） | **仅支持本地目录导入**（`incremental --platform douyin`） | 无官方字幕 → ASR | Cookie 由外部工具 TikTokDownloader 自行管理 | **不支持抖音 URL 直接下载或导入**；需先用 TikTokDownloader 下载到本地目录（`TIKTOK_DOWNLOAD_DIR`） |
+| YouTube（`youtube`） | URL 导入（单条视频 / 公开播放列表 / 公开频道，基于 `yt-dlp`） | 官方字幕优先 → ASR | 公开内容无需登录；私人列表需 Cookie/鉴权（当前未内置自动登录） | 实际在线拉取受本地网络与平台风控环境影响 |
+| Bilibili（`bilibili`） | URL 导入（单条视频 / 公开列表，基于 `yt-dlp`） | 官方字幕优先 → ASR | 公开内容无需登录；收藏夹/稍后再看需 Cookie（当前未内置自动登录） | 实际在线拉取受本地网络与平台风控环境影响 |
+
+> 当前仅实现上述 3 个平台适配器，未内置其他视频平台支持。
 
 ## 工作原理
 
@@ -90,16 +92,52 @@ python -m videokb failures
 
 | 命令 | 说明 |
 |---|---|
-| `incremental` | 增量全流程：采集 → 转写 → AI 笔记 |
-| `import <url>` | 手动导入视频/列表链接 |
-| `list` | 列出知识库条目 |
+| `incremental` | 增量全流程：采集 → 转写 → AI 笔记（支持 `--platform` / `--source` / `--limit` / `--update-ai-zone`） |
+| `import <url>` | 手动导入 YouTube / Bilibili 视频或公开列表链接（仅入库） |
+| `add <url>` | 自动识别 YouTube / Bilibili 链接并导入处理（支持 `--queue-only`） |
+| `list` | 列出知识库条目（支持 `--platform`） |
 | `search <关键词>` | 按关键词/平台/分类/标签/作者检索 |
-| `show <id>` | 查看元数据 + AI 摘要预览 |
-| `reanalyze [id]` | 重新生成 AI 摘要 |
+| `show <id>` | 查看单条元数据 + AI 摘要预览 |
+| `reanalyze [id]` | 重新生成 AI 摘要（可指定单条或整平台，自动清理旧分段缓存） |
 | `failures` | 查看失败记录 |
-| `moc <主题>` | 跨视频专题汇总 |
-| `migrate` | 旧库迁移（一次性） |
-| `selftest` | 本地自检 |
+| `retry` | 将失败条目重置为待处理（支持 `--platform` / `--stage asr|note|all` / `--limit`） |
+| `topics` | 统计并推荐可汇总的专题标签 |
+| `moc <主题>` | 跨视频专题汇总（无损读取完整笔记并在超预算时分批层级汇总） |
+| `backup` | 使用 SQLite Online Backup API 创建一致性单文件备份与 `.meta.json` |
+| `verify-backup <path>` | 只读校验备份文件 SQLite 完整性、Schema 兼容性与 SHA-256 |
+| `restore <path>` | 恢复预检（不传 `--yes` 绝不修改正式数据库）；传 `--yes` 执行受 Journal 保护的安全恢复 |
+| `recover-restore` | 仅回滚或收尾未完成的数据库恢复事务（不应用任何新备份） |
+| `migrate` | 旧库迁移（`videos` → `items`，幂等） |
+| `selftest` | 本地自检（不调用外部 API） |
+
+## SQLite 数据库备份与恢复
+
+VideoKB 使用 SQLite WAL 模式存储同步状态，并提供内置备份与安全恢复命令（默认不自动删除或轮转旧备份）：
+
+```bash
+# 1. 创建一致性在线备份（默认输出到 archive/backups/ 并生成 .meta.json）
+python -m videokb backup
+
+# 2. 独立校验备份完整性、SHA-256 与 Schema 兼容性
+python -m videokb verify-backup <backup_path>
+
+# 3. 恢复预检（只读检查，不修改正式数据库）
+python -m videokb restore <backup_path>
+
+# 4. 正式恢复（必须显式传 --yes；恢复前自动创建安全备份并写入 Restore Journal）
+python -m videokb restore <backup_path> --yes
+
+# 5. 若恢复中途异常中断，仅执行安全回滚或收尾清理
+python -m videokb recover-restore
+```
+
+**操作注意事项与平台差异：**
+
+- **恢复前必须关闭外部 SQLite 工具**：执行 `restore --yes` 或 `recover-restore` 前，请先停止其他 VideoKB 进程，并关闭 DB Browser for SQLite、VS Code SQLite 插件等所有可能持有数据库连接的外部工具。
+- **跨平台持久化保证差异**：
+  - Windows 与 POSIX 均使用操作系统内核文件锁（Windows `LockFileEx` / POSIX `flock`）、SQLite Online Backup API、Restore Journal、恢复前安全副本与回滚后完整性校验。
+  - **POSIX（Linux / macOS）**：文件替换与元数据提交后会对父目录执行 `os.fsync(dir_fd)`，确保目录项变更落盘。
+  - **Windows（NTFS）**：系统不支持目录句柄 `fsync`，且 `os.replace()` 不具备硬件级 `MOVEFILE_WRITE_THROUGH` 保证；突发物理断电时依靠 Restore Journal 与 SHA-256 校验执行 fail-closed 安全回滚。
 
 ## 目录结构
 
@@ -121,13 +159,42 @@ videokb/
 
 ## 配置项（.env）
 
+完整变量列表见 [.env.example](.env.example)。常用配置如下：
+
 | 变量 | 说明 | 默认 |
 |---|---|---|
-| `AI_PROVIDER` | AI 供应商 | openai_compat |
+| `AI_PROVIDER` | AI 供应商 | `openai_compat` |
 | `LLM_API_KEY` | 模型 API Key（必填） | - |
-| `LLM_BASE_URL` | API 地址 | https://api.deepseek.com/v1 |
-| `LLM_MODEL` | 笔记模型 | deepseek-chat |
-| `ASR_ENGINE` | 转写引擎 | jianying |
+| `LLM_BASE_URL` | API 地址 | `https://api.deepseek.com/v1` |
+| `LLM_MODEL` | 笔记模型 | `deepseek-chat` |
+| `MOC_LLM_MODEL` | MOC 汇总模型 | 同 `LLM_MODEL` |
+| `ASR_ENGINE` | 转写引擎（`jianying` / `bijian` / `whisper-api` / `whisper-cpp`） | `jianying` |
+| `TIKTOK_DOWNLOAD_DIR` | 抖音本地下载目录（TikTokDownloader 输出路径） | `./tools/TikTokDownloader/Volume` |
+| `VIDEOKB_DATA_DIR` | 本地数据根目录 | 按操作系统默认 |
+| `VIDEOKB_ARCHIVE_DIR` | 归档目录（媒体 / 逐字稿 / 数据库 / 备份） | `<DATA_DIR>/archive` |
+| `VIDEOKB_VAULT_DIR` | Obsidian 知识库目录 | `<DATA_DIR>/ObsidianVault` |
+| `VIDEOKB_DB_PATH` | SQLite 数据库文件路径 | `<ARCHIVE_DIR>/sync_state.db` |
+| `NOTE_*` | 长视频分段 Map-Reduce 预算与成本护栏（见 `.env.example`） | 内置安全默认值 |
+
+## 测试与故障排查
+
+```bash
+# 运行全部自动化测试（完全隔离在临时目录，不触碰真实个人数据）
+pytest -v
+
+# 运行内置自检（不调用外部 API）
+python -m videokb selftest
+
+# 提交或发布前扫描敏感信息
+python scripts/secret_scan.py
+```
+
+常见问题：
+
+- **提示“检测到未完成的恢复事务”**：说明上次数据库恢复异常中断，系统已自动阻断读写以保护数据；请先关闭其他进程后执行 `python -m videokb recover-restore`。
+- **提示“数据库维护锁冲突”或“无法获取独占访问”**：请停止其他 VideoKB 进程，并关闭所有打开 `sync_state.db` 的外部 SQLite 工具。
+- **抖音 URL 导入报错**：抖音不支持 URL 直接导入，请先用 TikTokDownloader 下载到本地目录后运行 `python -m videokb incremental --platform douyin`。
+- **单条任务转写或 AI 生成失败**：运行 `python -m videokb failures` 查看脱敏错误信息，修复后用 `python -m videokb retry` 重置再运行 `incremental`。
 
 ## 数据边界与隐私
 

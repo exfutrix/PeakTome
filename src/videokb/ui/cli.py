@@ -47,7 +47,7 @@ def main(argv=None) -> int:
     p_imp.add_argument("url")
     p_imp.add_argument("--platform", default="youtube", help="平台：youtube / bilibili")
 
-    p_add = sub.add_parser("add", help="一键导入：自动识别平台并立即处理")
+    p_add = sub.add_parser("add", help="一键导入：自动识别 YouTube/Bilibili 链接并立即处理（抖音需本地目录导入）")
     p_add.add_argument("url")
     p_add.add_argument("--queue-only", action="store_true", help="仅入库，不立即处理")
     p_add.add_argument("--limit", type=int, default=10)
@@ -93,7 +93,7 @@ def main(argv=None) -> int:
 
     p_res = sub.add_parser("restore", help="从已验证备份恢复数据库（不传 --yes 仅执行预检）")
     p_res.add_argument("backup_path", help="待恢复的 .db 备份文件路径")
-    p_res.add_argument("--yes", action="store_true", help="显式确认执行正式恢复（请先停止其他 VideoKB 进程）")
+    p_res.add_argument("--yes", action="store_true", help="显式确认执行正式恢复（请先停止其他 VideoKB 进程并关闭外部 SQLite 工具）")
 
     sub.add_parser("recover-restore", help="仅回滚或收尾未完成的数据库恢复事务（不应用任何新备份）")
 
