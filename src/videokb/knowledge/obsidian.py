@@ -13,20 +13,27 @@ from typing import Any
 
 import yaml
 
+from videokb.utils.paths import is_windows_reserved_name
+
 AI_START = "<!-- AI-SYNC-START -->"
 AI_END = "<!-- AI-SYNC-END -->"
+_FRONTMATTER_RE = re.compile(r"^\ufeff?---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", flags=re.DOTALL)
+_AI_SYNC_TOKEN_RE = re.compile(r"<!--\s*AI-SYNC-(?:START|END)\b")
 
 
 def sanitize_filename(text: str, max_len: int = 55) -> str:
-    """清理 Windows 非法文件名字符。"""
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", text).strip()
+    """清理 Windows 非法文件名字符并防护 Windows 保留设备名。"""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t\x00]+', " ", text).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
-    return (cleaned[:max_len].rstrip(" .")) or "未命名视频笔记"
+    result = (cleaned[:max_len].rstrip(" .")) or "未命名视频笔记"
+    if is_windows_reserved_name(result):
+        result = f"_{result}"[:max_len].rstrip(" .") or "未命名视频笔记"
+    return result
 
 
 def parse_frontmatter(md_text: str) -> dict[str, Any]:
-    """解析 frontmatter 为 dict（yaml.safe_load）。解析失败或非 dict 返回 {}。"""
-    m = re.match(r"^---\s*\n(.*?)\n---\s*\n", md_text, flags=re.DOTALL)
+    """解析 frontmatter 为 dict（yaml.safe_load，兼容 UTF-8 BOM）。解析失败或非 dict 返回 {}。"""
+    m = _FRONTMATTER_RE.match(md_text)
     if not m:
         return {}
     try:
@@ -37,7 +44,7 @@ def parse_frontmatter(md_text: str) -> dict[str, Any]:
 
 
 def has_manual_lock(md_text: str) -> bool:
-    """检测 YAML Frontmatter 中是否存在 manual_lock: true（优先 yaml 解析，正则兜底）。"""
+    """检测 YAML Frontmatter 中是否存在 manual_lock: true（兼容 UTF-8 BOM，优先 yaml 解析，正则兜底）。"""
     fm = parse_frontmatter(md_text)
     if "manual_lock" in fm:
         v = fm["manual_lock"]
@@ -46,35 +53,35 @@ def has_manual_lock(md_text: str) -> bool:
         if isinstance(v, str):
             return v.strip().lower() == "true"
         return bool(v)
-    fm_match = re.match(r"^---\s*\n(.*?)\n---\s*\n", md_text, flags=re.DOTALL)
+    fm_match = _FRONTMATTER_RE.match(md_text)
     if not fm_match:
         return False
     return bool(re.search(r"^\s*manual_lock\s*:\s*true\s*$", fm_match.group(1), flags=re.MULTILINE | re.IGNORECASE))
 
 
 def _identity_from_regex(md_text: str) -> tuple[str, str]:
-    """正则兜底提取 (platform, platform_id)（应对 yaml 解析失败的旧笔记）。"""
-    fm_match = re.match(r"^---\s*\n(.*?)\n---\s*\n", md_text, flags=re.DOTALL)
+    """正则兜底提取 (platform, platform_id)（兼容 UTF-8 BOM，应对 yaml 解析失败的旧笔记）。"""
+    fm_match = _FRONTMATTER_RE.match(md_text)
     if not fm_match:
         return "", ""
     fm = fm_match.group(1)
     platform = ""
     platform_id = ""
-    m = re.search(r"^\s*platform\s*:\s*['\"]?([^'\"\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
+    m = re.search(r"^\s*platform\s*:\s*['\"]?([^'\"\r\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
     if m:
         platform = m.group(1).strip()
-    m = re.search(r"^\s*platform_id\s*:\s*['\"]?([^'\"\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
+    m = re.search(r"^\s*platform_id\s*:\s*['\"]?([^'\"\r\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
     if m:
         platform_id = m.group(1).strip()
     if not platform and not platform_id:
-        m = re.search(r"^\s*douyin_id\s*:\s*['\"]?([^'\"\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
+        m = re.search(r"^\s*douyin_id\s*:\s*['\"]?([^'\"\r\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
         if m:
             return "douyin", m.group(1).strip()
     return platform, platform_id
 
 
 def parse_frontmatter_identity(md_text: str) -> tuple[str, str]:
-    """从 frontmatter 提取 (platform, platform_id)；兼容旧 douyin_id 格式。缺失则为空字符串。"""
+    """从 frontmatter 提取 (platform, platform_id)；兼容 UTF-8 BOM 与旧 douyin_id 格式。缺失则为空字符串。"""
     fm = parse_frontmatter(md_text)
     platform = str(fm.get("platform") or "").strip()
     platform_id = str(fm.get("platform_id") or "").strip()
@@ -101,19 +108,60 @@ def build_identity_map(vault_dir: Path) -> dict[tuple[str, str], list[Path]]:
     return result
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    """POSIX 下同步父目录项落盘；Windows 不支持目录句柄 fsync，安全跳过。"""
+    if os.name == "nt":
+        return
+    flags = getattr(os, "O_RDONLY", 0) | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(str(dir_path), flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _atomic_write(path: Path, text: str) -> None:
-    """同目录写临时文件后 os.replace 原子替换，防止写入中途断电截断原文件。"""
+    """同目录写临时文件 -> flush + fsync -> os.replace 原子替换 -> POSIX 目录 fsync。"""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".videokb_tmp_", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
+        tmp = ""
+        _fsync_dir(path.parent)
     except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
+
+
+def _validate_ai_sync_markers(existing: str) -> tuple[str, int, int]:
+    """严格校验 AI-SYNC 区块标记：仅允许恰好 1 对合法且顺序正确的标记，其余一律 fail-safe 拒绝。"""
+    start_count = existing.count(AI_START)
+    end_count = existing.count(AI_END)
+    token_count = len(_AI_SYNC_TOKEN_RE.findall(existing))
+
+    if start_count == 0 and end_count == 0 and token_count == 0:
+        return "skipped_no_markers", -1, -1
+    if start_count != 1 or end_count != 1 or token_count != 2:
+        return "skipped_invalid_markers", -1, -1
+
+    start_idx = existing.find(AI_START)
+    end_idx = existing.find(AI_END)
+    if end_idx <= start_idx:
+        return "skipped_invalid_markers", -1, -1
+    return "ok", start_idx, end_idx
 
 
 def write_note_safely(
@@ -127,7 +175,8 @@ def write_note_safely(
     - 文件不存在：创建完整文档（YAML + AI-SYNC 区块 + 独立人工批注区）。
     - 存在且 manual_lock: true：绝对跳过，返回 'skipped_locked'。
     - 存在且未开 allow_update_ai_zone：跳过，返回 'skipped_exists'。
-    - 开 allow_update_ai_zone 且未加锁：仅替换 AI-SYNC 区块，返回 'updated_ai_zone'。
+    - 开 allow_update_ai_zone 且未加锁：仅在恰好存在 1 对顺序合法的 AI-SYNC 标记时替换该区块，
+      返回 'updated_ai_zone'；缺失标记返回 'skipped_no_markers'，重复/倒序/畸形标记返回 'skipped_invalid_markers'。
     """
     note_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -137,12 +186,16 @@ def write_note_safely(
             return "skipped_locked"
         if not allow_update_ai_zone:
             return "skipped_exists"
-        if AI_START in existing and AI_END in existing:
-            pattern = re.compile(re.escape(AI_START) + r".*?" + re.escape(AI_END), flags=re.DOTALL)
-            replaced = pattern.sub(lambda m: f"{AI_START}\n{ai_block_markdown.strip()}\n{AI_END}", existing, count=1)
-            _atomic_write(note_path, replaced)
-            return "updated_ai_zone"
-        return "skipped_no_markers"
+        status, start_idx, end_idx = _validate_ai_sync_markers(existing)
+        if status != "ok":
+            return status
+        replaced = (
+            existing[:start_idx]
+            + f"{AI_START}\n{ai_block_markdown.strip()}\n{AI_END}"
+            + existing[end_idx + len(AI_END):]
+        )
+        _atomic_write(note_path, replaced)
+        return "updated_ai_zone"
 
     frontmatter_dict = {
         "platform": frontmatter["platform"],

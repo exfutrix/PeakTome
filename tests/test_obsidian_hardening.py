@@ -1,0 +1,367 @@
+"""Stage 1 Early A：Obsidian 写入保护、UTF-8 BOM、AI-SYNC 防护、Windows 保留名与 MOC 身份/状态处理测试。"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from videokb.config import Config
+from videokb.knowledge.obsidian import (
+    AI_END,
+    AI_START,
+    _atomic_write,
+    build_identity_map,
+    has_manual_lock,
+    parse_frontmatter,
+    parse_frontmatter_identity,
+    sanitize_filename,
+    write_note_safely,
+)
+from videokb.pipeline import MocWriteSkippedError, run_moc
+from videokb.utils.paths import (
+    is_windows_reserved_name,
+    safe_identity_stem,
+    safe_legacy_flat_path,
+    safe_platform_segment,
+)
+
+ALL_22_WINDOWS_RESERVED = [
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+]
+
+FM = {
+    "platform": "youtube",
+    "platform_id": "vid_bom_01",
+    "title": "测试笔记",
+    "author": "作者",
+    "source_type": "manual",
+    "collection": "",
+    "source_url": "https://example.com/v",
+    "publish_time": "2026-12-08",
+    "category": "AI与大模型",
+    "needs_visual": False,
+    "tags": ["RAG"],
+}
+
+
+# ---- 1. UTF-8 BOM 兼容 ----
+
+def test_utf8_bom_frontmatter_identity_and_manual_lock(tmp_path):
+    """UTF-8 BOM + LF/CRLF 下正常 YAML 与损坏 YAML 兜底均可正确识别身份与 manual_lock。"""
+    bom_valid = (
+        "\ufeff---\r\n"
+        "platform: youtube\r\n"
+        "platform_id: vid_bom_01\r\n"
+        "manual_lock: true\r\n"
+        "---\r\n"
+        f"{AI_START}\r\n旧内容\r\n{AI_END}\r\n"
+        "人工批注\r\n"
+    )
+    fm = parse_frontmatter(bom_valid)
+    assert fm["platform"] == "youtube"
+    assert fm["platform_id"] == "vid_bom_01"
+    assert parse_frontmatter_identity(bom_valid) == ("youtube", "vid_bom_01")
+    assert has_manual_lock(bom_valid) is True
+
+    # 损坏 YAML + UTF-8 BOM 走正则兜底，仍能识别身份与 manual_lock
+    bom_broken_yaml = (
+        '\ufeff---\n'
+        'title: "未闭合引号\n'
+        'platform: douyin\n'
+        'platform_id: 7704620780851563810\n'
+        'manual_lock: true\n'
+        '---\n'
+        '正文\n'
+    )
+    assert parse_frontmatter(bom_broken_yaml) == {}
+    assert parse_frontmatter_identity(bom_broken_yaml) == ("douyin", "7704620780851563810")
+    assert has_manual_lock(bom_broken_yaml) is True
+
+    # build_identity_map 与 write_note_safely 在带 BOM + CRLF 原始字节文件上均保护 manual_lock
+    note = tmp_path / "bom_locked.md"
+    raw_bytes = bom_valid.encode("utf-8")
+    note.write_bytes(raw_bytes)
+    imap = build_identity_map(tmp_path)
+    assert imap[("youtube", "vid_bom_01")] == [note]
+    assert write_note_safely(note, FM, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
+    assert note.read_bytes() == raw_bytes
+
+    # 未加锁的 BOM 文件允许刷新 AI 区，且保留 BOM 与人工批注
+    bom_unlocked = bom_valid.replace("manual_lock: true", "manual_lock: false")
+    note2 = tmp_path / "bom_unlocked.md"
+    note2.write_bytes(bom_unlocked.encode("utf-8"))
+    assert write_note_safely(note2, FM, "新 AI 正文", allow_update_ai_zone=True) == "updated_ai_zone"
+    updated = note2.read_text(encoding="utf-8")
+    assert updated.startswith("\ufeff---")
+    assert "新 AI 正文" in updated
+    assert "人工批注" in updated
+
+
+# ---- 2. AI-SYNC 标记正常、缺失、重复、倒序与畸形 ----
+
+@pytest.mark.parametrize(
+    "body,expected_status",
+    [
+        # 缺失标记
+        ("只有人工手写正文，没有任何同步标记。\n", "skipped_no_markers"),
+        # 倒序标记（END 在 START 之前）
+        (f"前言\n{AI_END}\n人工内容\n{AI_START}\n后记\n", "skipped_invalid_markers"),
+        # 仅单侧 START
+        (f"前言\n{AI_START}\n未闭合内容\n", "skipped_invalid_markers"),
+        # 仅单侧 END
+        (f"前言\n人工内容\n{AI_END}\n", "skipped_invalid_markers"),
+        # 重复 START
+        (f"{AI_START}\nA\n{AI_START}\nB\n{AI_END}\n人工\n", "skipped_invalid_markers"),
+        # 重复 END
+        (f"{AI_START}\nA\n{AI_END}\n人工\n{AI_END}\n", "skipped_invalid_markers"),
+        # 多对重复标记
+        (f"{AI_START}\nA\n{AI_END}\n中间人工\n{AI_START}\nB\n{AI_END}\n", "skipped_invalid_markers"),
+        # 畸形未闭合注释
+        ("前言\n<!-- AI-SYNC-START\n内容\n<!-- AI-SYNC-END -->\n", "skipped_invalid_markers"),
+        # 合法一对旁多出畸形碎片
+        (f"{AI_START}\nA\n{AI_END}\n<!-- AI-SYNC-START\n人工\n", "skipped_invalid_markers"),
+    ],
+)
+def test_ai_sync_marker_malformed_cases_fail_safe(tmp_path, body, expected_status):
+    """缺失/倒序/单侧/重复/畸形 AI-SYNC 标记必须 fail-safe 拒绝覆盖，原文件字节不变。"""
+    p = tmp_path / "note.md"
+    raw = (
+        "---\n"
+        "platform: youtube\n"
+        "platform_id: vid_bom_01\n"
+        "manual_lock: false\n"
+        "---\n"
+        f"{body}"
+    )
+    p.write_text(raw, encoding="utf-8")
+    before_bytes = p.read_bytes()
+
+    res = write_note_safely(p, FM, "新 AI 内容", allow_update_ai_zone=True)
+    assert res == expected_status
+    assert p.read_bytes() == before_bytes
+
+
+def test_ai_sync_marker_normal_update_preserves_surrounding_content(tmp_path):
+    """正常唯一且顺序合法的 AI-SYNC 标记可精确替换，前后人工内容完整保留。"""
+    p = tmp_path / "normal.md"
+    raw = (
+        "---\n"
+        "platform: youtube\n"
+        "platform_id: vid_bom_01\n"
+        "manual_lock: false\n"
+        "---\n"
+        "顶部人工摘录\n"
+        f"{AI_START}\n旧 AI 内容\n{AI_END}\n"
+        "底部人工思考\n"
+    )
+    p.write_text(raw, encoding="utf-8")
+
+    res = write_note_safely(p, FM, "更新后 AI 内容 \\1 \\g<1>", allow_update_ai_zone=True)
+    assert res == "updated_ai_zone"
+    after = p.read_text(encoding="utf-8")
+    assert "顶部人工摘录" in after
+    assert "底部人工思考" in after
+    assert "更新后 AI 内容 \\1 \\g<1>" in after
+    assert "旧 AI 内容" not in after
+
+
+# ---- 3. Windows 全部 22 个保留设备名及边界 ----
+
+@pytest.mark.parametrize("name", ALL_22_WINDOWS_RESERVED)
+def test_windows_reserved_names_all_22_protected(name):
+    """全部 22 个 Windows 保留设备名及大小写/扩展名/尾随空格/点号边界均受防护。"""
+    variants = [
+        name,
+        name.lower(),
+        name.capitalize(),
+        f"{name}.md",
+        f"{name.lower()}.tar.gz",
+        f"{name}   ",
+        f"{name}...",
+        f"{name} .txt",
+    ]
+    for v in variants:
+        assert is_windows_reserved_name(v) is True
+        sanitized = sanitize_filename(v)
+        assert not is_windows_reserved_name(sanitized), f"sanitize_filename({v!r}) -> {sanitized!r} 仍为保留名"
+        assert sanitized.startswith("_")
+
+    stem = safe_identity_stem("youtube", name)
+    assert not is_windows_reserved_name(stem)
+    seg = safe_platform_segment(name)
+    assert not is_windows_reserved_name(seg)
+
+
+def test_windows_non_reserved_names_not_false_positive():
+    """非保留设备名（CONSOLE、COM10、LPT0、my_con 等）不应被误判。"""
+    for safe_name in ("CONSOLE", "COM0", "COM10", "LPT0", "LPT10", "my_con", "auxiliary", "nullable.md"):
+        assert is_windows_reserved_name(safe_name) is False
+        assert sanitize_filename(safe_name) == safe_name
+
+
+# ---- 4. safe_legacy_flat_path 保留名安全 ----
+
+@pytest.mark.parametrize("name", ALL_22_WINDOWS_RESERVED)
+def test_safe_legacy_flat_path_rejects_windows_reserved_names(tmp_path, name):
+    """safe_legacy_flat_path 必须拒绝全部 22 个保留名及其大小写/扩展名/尾随空格变体。"""
+    for variant in (name, name.lower(), f"{name}.srt", f"{name.lower()} .srt", f"{name}."):
+        assert safe_legacy_flat_path(tmp_path, variant) is None
+
+    ok = safe_legacy_flat_path(tmp_path, "BV1xx411c7mD.srt")
+    assert ok == tmp_path / "BV1xx411c7mD.srt"
+
+
+# ---- 5 & 6. MOC 移动/重命名身份定位、manual_lock 保护与异常状态报告 ----
+
+class _MockMocProvider:
+    name = "mock"
+    moc_model = "mock-moc"
+
+    def __init__(self, reply: str = "## 更新后的 MOC 正文"):
+        self.reply = reply
+        self.calls = 0
+
+    def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+        self.calls += 1
+        return self.reply
+
+
+def _seed_topic_notes(vault_dir: Path, topic: str = "RAG", count: int = 3) -> None:
+    note_dir = vault_dir / "01-AI与大模型"
+    note_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(1, count + 1):
+        (note_dir / f"note_{i}.md").write_text(
+            "---\n"
+            "platform: youtube\n"
+            f"platform_id: v{i}\n"
+            f"title: {topic} 笔记 {i}\n"
+            "tags: \n"
+            f"  - {topic}\n"
+            "---\n"
+            f"关于 {topic} 的学习内容 {i}。\n",
+            encoding="utf-8",
+        )
+
+
+def test_run_moc_follows_moved_and_renamed_moc_file(tmp_path):
+    """用户移动并重命名 MOC 后，run_moc 通过稳定身份定位原文件并保留人工内容，不创建重复 MOC。"""
+    cfg = Config(
+        data_dir=tmp_path,
+        archive_dir=tmp_path / "archive",
+        vault_dir=tmp_path / "vault",
+        db_path=tmp_path / "archive" / "sync_state.db",
+    )
+    _seed_topic_notes(cfg.vault_dir, "RAG", count=3)
+
+    p1 = run_moc(cfg, "RAG", min_notes=3, provider=_MockMocProvider("第一版 MOC"))
+    assert p1 is not None and p1.exists()
+
+    # 用户把 MOC 移动到自定义目录并改名，还补充了手工笔记
+    moved = cfg.vault_dir / "01-AI与大模型" / "我的RAG知识总图.md"
+    moved.write_text(
+        p1.read_text(encoding="utf-8") + "\n## 个人总结\nMOC_MANUAL_NOTE_KEEP\n",
+        encoding="utf-8",
+    )
+    p1.unlink()
+
+    p2 = run_moc(cfg, "RAG", min_notes=3, provider=_MockMocProvider("第二版 MOC"))
+    assert p2 == moved
+    assert not p1.exists()  # 未在默认路径重新建重复 MOC
+    content = moved.read_text(encoding="utf-8")
+    assert "第二版 MOC" in content
+    assert "第一版 MOC" not in content
+    assert "MOC_MANUAL_NOTE_KEEP" in content
+
+
+def test_run_moc_locked_and_invalid_markers_and_conflict_fail_safe(tmp_path):
+    """MOC manual_lock（含 BOM）、AI-SYNC 倒序与多身份冲突均不得覆盖原文件，并显式抛 MocWriteSkippedError。"""
+    cfg = Config(
+        data_dir=tmp_path,
+        archive_dir=tmp_path / "archive",
+        vault_dir=tmp_path / "vault",
+        db_path=tmp_path / "archive" / "sync_state.db",
+    )
+    _seed_topic_notes(cfg.vault_dir, "RAG", count=3)
+
+    moc_path = run_moc(cfg, "RAG", min_notes=3, provider=_MockMocProvider("初版 MOC"))
+    assert moc_path is not None
+
+    # 1) 加锁 + UTF-8 BOM：必须不覆盖，并明确报 skipped_locked
+    locked_raw = "\ufeff" + moc_path.read_text(encoding="utf-8").replace("manual_lock: false", "manual_lock: true")
+    moc_path.write_text(locked_raw, encoding="utf-8")
+    with pytest.raises(MocWriteSkippedError) as exc_info:
+        run_moc(cfg, "RAG", min_notes=3, provider=_MockMocProvider("试图覆盖"))
+    assert exc_info.value.reason == "skipped_locked"
+    assert exc_info.value.path == moc_path
+    assert moc_path.read_text(encoding="utf-8") == locked_raw
+
+    # 2) 解锁但破坏 AI-SYNC 为倒序：必须不覆盖，并明确报 skipped_invalid_markers
+    broken_raw = (
+        "---\n"
+        "platform: moc\n"
+        "platform_id: moc_rag\n"
+        "manual_lock: false\n"
+        "---\n"
+        f"{AI_END}\n手写内容\n{AI_START}\n"
+    )
+    moc_path.write_text(broken_raw, encoding="utf-8")
+    with pytest.raises(MocWriteSkippedError) as exc_info2:
+        run_moc(cfg, "RAG", min_notes=3, provider=_MockMocProvider("试图覆盖"))
+    assert exc_info2.value.reason == "skipped_invalid_markers"
+    assert moc_path.read_text(encoding="utf-8") == broken_raw
+
+    # 3) 存在两份同身份 MOC（身份冲突）：0 次 LLM 调用即 fail-safe 拒绝
+    dup_moc = cfg.vault_dir / "01-AI与大模型" / "重复MOC.md"
+    dup_moc.write_text(broken_raw, encoding="utf-8")
+    prov = _MockMocProvider("不应调用")
+    with pytest.raises(MocWriteSkippedError) as exc_info3:
+        run_moc(cfg, "RAG", min_notes=3, provider=prov)
+    assert exc_info3.value.reason == "identity_conflict"
+    assert prov.calls == 0
+
+
+# ---- 7. 原子写入可靠落盘与异常保护 ----
+
+def test_atomic_write_calls_fsync_and_preserves_original_on_failure(tmp_path, monkeypatch):
+    """_atomic_write 正常路径调用 os.fsync；fsync 或 os.replace 失败时原文件保持完整且无残留临时文件。"""
+    target = tmp_path / "target.md"
+    target.write_text("原始内容-ORIGINAL", encoding="utf-8")
+
+    # 正常路径确认调用 os.fsync
+    fsync_calls: list[int] = []
+    real_fsync = os.fsync
+
+    def _spy_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    _atomic_write(target, "更新后内容-UPDATED")
+    assert len(fsync_calls) >= 1
+    assert target.read_text(encoding="utf-8") == "更新后内容-UPDATED"
+    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+
+    # 注入 os.fsync 失败：原文件完好且临时文件被清理
+    def _boom_fsync(fd):
+        raise OSError("模拟磁盘 fsync 失败")
+
+    monkeypatch.setattr(os, "fsync", _boom_fsync)
+    with pytest.raises(OSError, match="fsync"):
+        _atomic_write(target, "半截损坏内容")
+    assert target.read_text(encoding="utf-8") == "更新后内容-UPDATED"
+    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+
+    # 恢复 fsync，注入 os.replace 失败：原文件完好且临时文件被清理
+    monkeypatch.setattr(os, "fsync", real_fsync)
+
+    def _boom_replace(src, dst):
+        raise OSError("模拟 os.replace 失败")
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="os.replace"):
+        _atomic_write(target, "替换失败内容")
+    assert target.read_text(encoding="utf-8") == "更新后内容-UPDATED"
+    assert list(tmp_path.glob(".videokb_tmp_*")) == []

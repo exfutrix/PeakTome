@@ -131,6 +131,23 @@ def _build_long_video_config(cfg: Config) -> LongVideoConfig:
     )
 
 
+class MocWriteSkippedError(RuntimeError):
+    """MOC 笔记因锁定、标记异常或身份冲突被安全跳过时抛出，避免误报成功。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        path: Path | None = None,
+        paths: list[Path] | None = None,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.path = path
+        self.paths = list(paths or ([path] if path is not None else []))
+
+
 def _skip_write_error_message(write_result: str) -> str:
     if write_result == "skipped_exists":
         return "跳过写入(skipped_exists): 已存在同身份笔记未覆盖；确认仅刷新 AI 区请运行 incremental --update-ai-zone"
@@ -138,6 +155,8 @@ def _skip_write_error_message(write_result: str) -> str:
         return "跳过写入(skipped_locked): 笔记已设 manual_lock: true，已跳过保护人工内容"
     if write_result == "skipped_no_markers":
         return "跳过写入(skipped_no_markers): 笔记缺少 AI-SYNC 标记，未覆盖人工正文"
+    if write_result == "skipped_invalid_markers":
+        return "跳过写入(skipped_invalid_markers): 笔记 AI-SYNC 标记异常（缺失单侧、重复、倒序或畸形），未覆盖人工正文"
     return f"跳过写入: {write_result}"
 
 
@@ -527,13 +546,28 @@ def run_moc(cfg: Config, topic: str, *, min_notes: int = 3, provider=None) -> Pa
     notes = collect_topic_notes(cfg.vault_dir, topic, min_notes=min_notes)
     if not notes:
         return None
+
+    moc_id = f"moc_{topic.strip().lower()}"
+    identity_map = build_identity_map(cfg.vault_dir)
+    existing = identity_map.get(("moc", moc_id), [])
+    if len(existing) > 1:
+        raise MocWriteSkippedError(
+            f"MOC 身份冲突：发现 {len(existing)} 个同身份 MOC 笔记({moc_id})，已安全拒绝覆盖",
+            reason="identity_conflict",
+            path=existing[0],
+            paths=existing,
+        )
+    if len(existing) == 1:
+        moc_path = existing[0]
+    else:
+        moc_path = cfg.vault_dir / "99-专题汇总-MOC" / f"MOC-{sanitize_filename(topic)}系统化学习指南.md"
+
     body = synthesize_moc(topic, notes, provider)
-    moc_path = cfg.vault_dir / "99-专题汇总-MOC" / f"MOC-{sanitize_filename(topic)}系统化学习指南.md"
-    write_note_safely(
+    write_result = write_note_safely(
         moc_path,
         frontmatter={
             "platform": "moc",
-            "platform_id": f"moc_{topic.lower()}",
+            "platform_id": moc_id,
             "title": f"{topic} 系统化学习指南（基于 {len(notes)} 条视频笔记汇总）",
             "author": "AI 专题整合",
             "source_type": "moc_synthesis",
@@ -547,6 +581,12 @@ def run_moc(cfg: Config, topic: str, *, min_notes: int = 3, provider=None) -> Pa
         ai_block_markdown=body,
         allow_update_ai_zone=True,
     )
+    if write_result not in ("created", "updated_ai_zone"):
+        raise MocWriteSkippedError(
+            f"MOC {_skip_write_error_message(write_result)} ({moc_path})",
+            reason=write_result,
+            path=moc_path,
+        )
     return moc_path
 
 

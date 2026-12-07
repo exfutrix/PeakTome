@@ -17,11 +17,20 @@ _WINDOWS_RESERVED = frozenset(
 )
 
 
+def is_windows_reserved_name(name: str) -> bool:
+    """判断文件名或主名是否命中 Windows 保留设备名（忽略大小写、扩展名及尾随空格/点号）。"""
+    cleaned = str(name or "").rstrip(" .")
+    if not cleaned:
+        return False
+    base = cleaned.split(".", 1)[0].rstrip(" ").lower()
+    return base in _WINDOWS_RESERVED
+
+
 def safe_platform_segment(platform: str) -> str:
     """将平台名规范为单个安全目录段，杜绝路径分隔符与越界段。"""
     raw = str(platform or "").strip().lower()
     cleaned = _SAFE_PLATFORM_RE.sub("_", raw).strip("._-")[:24]
-    if not cleaned or cleaned in _WINDOWS_RESERVED:
+    if not cleaned or is_windows_reserved_name(cleaned):
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
         return f"p_{digest}"
     return cleaned
@@ -35,11 +44,11 @@ def safe_identity_stem(platform: str, platform_id: str) -> str:
       确保不同异常 ID 不会因字符清洗而碰撞，且绝不包含路径分隔符。
     """
     pid = str(platform_id or "").strip()
-    if _PLAIN_ID_RE.fullmatch(pid) and pid.lower() not in _WINDOWS_RESERVED:
+    if _PLAIN_ID_RE.fullmatch(pid) and not is_windows_reserved_name(pid):
         return pid
 
     prefix = _SAFE_ID_CLEAN_RE.sub("_", pid).strip("._-")[:24] or "id"
-    if prefix.lower() in _WINDOWS_RESERVED:
+    if is_windows_reserved_name(prefix):
         prefix = f"id_{prefix}"
     digest = hashlib.sha256(f"{platform}\0{platform_id}".encode("utf-8")).hexdigest()[:12]
     return f"{prefix}_{digest}"
@@ -61,8 +70,15 @@ def platform_scoped_dir(base_dir: Path, platform: str) -> Path:
 
 
 def safe_legacy_flat_path(base_dir: Path, filename: str) -> Path | None:
-    """仅当历史平铺文件名不含路径分隔符且严格位于 base_dir 内时返回路径，否则返回 None。"""
-    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+    """仅当历史平铺文件名不含路径分隔符、非 Windows 保留设备名且严格位于 base_dir 内时返回路径。"""
+    if (
+        not filename
+        or "\x00" in filename
+        or "/" in filename
+        or "\\" in filename
+        or filename in (".", "..")
+        or is_windows_reserved_name(filename)
+    ):
         return None
     candidate = base_dir / filename
     try:
