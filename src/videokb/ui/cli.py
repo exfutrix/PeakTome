@@ -4,23 +4,32 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from videokb.config import load_config
 from videokb.pipeline import (
     run_add,
+    run_backup,
     run_failures,
     run_import,
     run_incremental,
     run_list,
     run_moc,
     run_reanalyze,
+    run_restore,
     run_retry,
     run_search,
     run_selftest,
     run_show,
     run_topics,
+    run_verify_backup,
 )
-from videokb.storage import migrate_old_videos
+from videokb.storage import (
+    BackupError,
+    BackupMetadataError,
+    RestoreError,
+    migrate_old_videos,
+)
 
 
 def main(argv=None) -> int:
@@ -74,11 +83,68 @@ def main(argv=None) -> int:
     sub.add_parser("selftest", help="本地自检（不调用外部 API）")
     sub.add_parser("migrate", help="旧库迁移（videos → items，幂等）")
 
+    p_bak = sub.add_parser("backup", help="使用 SQLite Online Backup API 创建一致性数据库备份")
+    p_bak.add_argument("--output", default=None, help="自定义备份路径（文件或目录；默认 archive/backups/）")
+    p_bak.add_argument("--overwrite", action="store_true", help="允许覆盖指定目标文件")
+
+    p_vfy = sub.add_parser("verify-backup", help="校验备份文件完整性、SHA-256 与 Schema 兼容性")
+    p_vfy.add_argument("backup_path", help="待校验的 .db 备份文件路径")
+
+    p_res = sub.add_parser("restore", help="从已验证备份恢复数据库（不传 --yes 仅执行预检）")
+    p_res.add_argument("backup_path", help="待恢复的 .db 备份文件路径")
+    p_res.add_argument("--yes", action="store_true", help="显式确认执行正式恢复（请先停止其他 VideoKB 进程）")
+
     args = parser.parse_args(argv)
     cfg = load_config()
 
     if args.cmd == "selftest":
         print(run_selftest())
+        return 0
+    if args.cmd == "backup":
+        try:
+            res = run_backup(cfg, output_path=Path(args.output) if args.output else None, overwrite=args.overwrite)
+        except BackupMetadataError as e:
+            print(f"警告：{e}", file=sys.stderr)
+            return 1
+        except BackupError as e:
+            print(f"备份失败：{e}", file=sys.stderr)
+            return 1
+        print(
+            f"备份成功：{res.backup_path}\n"
+            f"元数据：{res.meta_path}\n"
+            f"记录数：{res.item_count} | SHA-256：{res.sha256[:16]}... | integrity_check：ok"
+        )
+        return 0
+    if args.cmd == "verify-backup":
+        try:
+            ver = run_verify_backup(Path(args.backup_path))
+        except BackupError as e:
+            print(f"校验失败：{e}", file=sys.stderr)
+            return 1
+        meta_note = "已通过 SHA-256 校验" if ver.metadata_verified else "未找到 .meta.json（仅通过 SQLite 完整性与 Schema 校验）"
+        print(
+            f"校验通过：{ver.backup_path}\n"
+            f"记录数：{ver.item_count} | user_version：{ver.user_version} | SHA-256：{ver.sha256[:16]}... | {meta_note}"
+        )
+        return 0
+    if args.cmd == "restore":
+        try:
+            res = run_restore(cfg, Path(args.backup_path), confirm=args.yes)
+        except (BackupError, RestoreError) as e:
+            print(f"恢复中止：{e}", file=sys.stderr)
+            return 1
+        if not res.applied:
+            print(
+                f"恢复预检通过（未修改正式数据库）：{res.backup_path}\n"
+                f"预计恢复记录数：{res.verified_item_count} | SHA-256：{res.sha256[:16]}...\n"
+                f"确认执行恢复请追加 --yes 参数，并先停止其他正在运行的 VideoKB 进程。"
+            )
+            return 0
+        print(
+            f"恢复成功：{res.target_db_path}\n"
+            f"已验证记录数：{res.verified_item_count} | 恢复前安全备份：{res.safety_backup_path or '无（原库不存在）'}\n"
+            f"提示：ObsidianVault 现有笔记未被改动；后续增量同步将通过身份映射保护已有笔记。"
+        )
         return 0
     if args.cmd == "migrate":
         n = migrate_old_videos(cfg.db_path, cfg.db_path)

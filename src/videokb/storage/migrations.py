@@ -27,25 +27,27 @@ def migrate_old_videos(old_db_path: Path, new_db_path: Path) -> int:
 
     conn = init_db(new_db_path)
     count = 0
-    for r in rows:
-        upsert_item(conn, {
-            "platform": "douyin",
-            "platform_id": r["aweme_id"],
-            "title": r["title"] or "",
-            "author": r["author"] or "",
-            "url": r["share_url"] or "",
-            "publish_time": r["publish_time"] or "",
-            "source_type": r["source_type"] or "favorite",
-            "collection_name": r["collection_name"] or "",
-            "video_path": r["video_path"] or "",
-            "transcript_path": r["transcript_path"] or "",
-            "note_path": r["note_path"] or "",
-            "asr_status": r["asr_status"] or "pending",
-            "note_status": r["note_status"] or "pending",
-            "category": r["category"] or "",
-            "tags_json": r["tags_json"] or "[]",
-            "needs_visual": r["needs_visual"] or 0,
-        })
-        count += 1
-    conn.close()
+    try:
+        for r in rows:
+            upsert_item(conn, {
+                "platform": "douyin",
+                "platform_id": r["aweme_id"],
+                "title": r["title"] or "",
+                "author": r["author"] or "",
+                "url": r["share_url"] or "",
+                "publish_time": r["publish_time"] or "",
+                "source_type": r["source_type"] or "favorite",
+                "collection_name": r["collection_name"] or "",
+                "video_path": r["video_path"] or "",
+                "transcript_path": r["transcript_path"] or "",
+                "note_path": r["note_path"] or "",
+                "asr_status": r["asr_status"] or "pending",
+                "note_status": r["note_status"] or "pending",
+                "category": r["category"] or "",
+                "tags_json": r["tags_json"] or "[]",
+                "needs_visual": r["needs_visual"] or 0,
+            })
+            count += 1
+    finally:
+        conn.close()
     return count

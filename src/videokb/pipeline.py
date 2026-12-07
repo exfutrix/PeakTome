@@ -18,7 +18,17 @@ from videokb.utils import redact_secrets
 from videokb.models import Platform, SourceType, VideoRecord
 from videokb.providers import get_provider
 from videokb.providers.base import ProviderAuthError, ProviderRateLimitError
-from videokb.storage import init_db, upsert_item
+from videokb.storage import (
+    BackupResult,
+    BackupVerification,
+    DatabaseMaintenanceLock,
+    RestoreResult,
+    backup_database,
+    init_db,
+    restore_database,
+    upsert_item,
+    verify_backup,
+)
 from videokb.transcription.strategy import obtain_transcript
 from videokb.transcription.videocaptioner import VideoCaptionerTranscriber
 
@@ -256,68 +266,70 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
     transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
     provider = _make_provider(cfg, provider)
 
-    conn = init_db(cfg.db_path)
     transcript_dir = cfg.archive_dir / "transcripts"
     media_dir = cfg.archive_dir / "media"
     stats = {"collected": 0, "transcribed": 0, "notes": 0}
 
-    try:
-        # 1) 采集 + 入库（幂等去重）；source 始终传给 Adapter，由各 Adapter 自行处理 None
-        for r in adapter.collect(source):
-            if upsert_item(conn, _record_to_item(r)):
-                stats["collected"] += 1
+    with DatabaseMaintenanceLock(cfg.db_path, operation="incremental"):
+        conn = init_db(cfg.db_path)
+        try:
+            # 1) 采集 + 入库（幂等去重）；source 始终传给 Adapter，由各 Adapter 自行处理 None
+            for r in adapter.collect(source):
+                if upsert_item(conn, _record_to_item(r)):
+                    stats["collected"] += 1
 
-        # 2) 下载 + 转写待处理项（逐条提交；priority_ids 优先）
-        q = "SELECT * FROM items WHERE platform=? AND asr_status='pending'"
-        params: list = [platform]
-        if priority_ids:
-            ph = ",".join("?" for _ in priority_ids)
-            q += f" ORDER BY CASE WHEN platform_id IN ({ph}) THEN 0 ELSE 1 END, rowid"
-            params += list(priority_ids)
-        q += " LIMIT ?"
-        params.append(limit)
-        for row in conn.execute(q, params):
-            item = _row_to_record(row)
-            try:
-                if not item.video_path or not Path(item.video_path).exists():
-                    item = adapter.download(item, media_dir)
+            # 2) 下载 + 转写待处理项（逐条提交；priority_ids 优先）
+            q = "SELECT * FROM items WHERE platform=? AND asr_status='pending'"
+            params: list = [platform]
+            if priority_ids:
+                ph = ",".join("?" for _ in priority_ids)
+                q += f" ORDER BY CASE WHEN platform_id IN ({ph}) THEN 0 ELSE 1 END, rowid"
+                params += list(priority_ids)
+            q += " LIMIT ?"
+            params.append(limit)
+            for row in conn.execute(q, params):
+                item = _row_to_record(row)
+                try:
+                    if not item.video_path or not Path(item.video_path).exists():
+                        item = adapter.download(item, media_dir)
+                        conn.execute(
+                            "UPDATE items SET video_path=? WHERE platform=? AND platform_id=?",
+                            (item.video_path, platform, item.platform_id),
+                        )
+                    tp = obtain_transcript(item, adapter=adapter, transcriber=transcriber, out_dir=transcript_dir)
+                    nv = int(_check_transcript_density(tp.read_text(encoding="utf-8", errors="ignore")))
                     conn.execute(
-                        "UPDATE items SET video_path=? WHERE platform=? AND platform_id=?",
-                        (item.video_path, platform, item.platform_id),
+                        "UPDATE items SET transcript_path=?, asr_status='done', needs_visual=?, updated_at=? WHERE platform=? AND platform_id=?",
+                        (str(tp), nv, _now(), platform, item.platform_id),
                     )
-                tp = obtain_transcript(item, adapter=adapter, transcriber=transcriber, out_dir=transcript_dir)
-                nv = int(_check_transcript_density(tp.read_text(encoding="utf-8", errors="ignore")))
-                conn.execute(
-                    "UPDATE items SET transcript_path=?, asr_status='done', needs_visual=?, updated_at=? WHERE platform=? AND platform_id=?",
-                    (str(tp), nv, _now(), platform, item.platform_id),
-                )
-                stats["transcribed"] += 1
-            except Exception as e:
-                conn.execute(
-                    "UPDATE items SET asr_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
-                    (redact_secrets(str(e))[:200], _now(), platform, item.platform_id),
-                )
-            conn.commit()
+                    stats["transcribed"] += 1
+                except Exception as e:
+                    conn.execute(
+                        "UPDATE items SET asr_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                        (redact_secrets(str(e))[:200], _now(), platform, item.platform_id),
+                    )
+                conn.commit()
 
-        # 3) AI 笔记
-        stats["notes"] = _analyze_pending(conn, cfg, platform, limit, allow_update, provider, priority_ids=priority_ids)
-        conn.commit()
-    finally:
-        conn.close()
+            # 3) AI 笔记
+            stats["notes"] = _analyze_pending(conn, cfg, platform, limit, allow_update, provider, priority_ids=priority_ids)
+            conn.commit()
+        finally:
+            conn.close()
     return stats
 
 
 def run_import(cfg: Config, platform: str, url: str) -> int:
     """手动导入视频/列表链接（YouTube/Bilibili 用）。返回新增条数。"""
     adapter = get_adapter(platform)
-    conn = init_db(cfg.db_path)
     added = 0
-    try:
-        for r in adapter.collect(url):
-            if upsert_item(conn, _record_to_item(r)):
-                added += 1
-    finally:
-        conn.close()
+    with DatabaseMaintenanceLock(cfg.db_path, operation="import"):
+        conn = init_db(cfg.db_path)
+        try:
+            for r in adapter.collect(url):
+                if upsert_item(conn, _record_to_item(r)):
+                    added += 1
+        finally:
+            conn.close()
     return added
 
 
@@ -339,14 +351,15 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
     platform = detect_platform(url)
     adapter = get_adapter(platform)
     imported: list[str] = []
-    conn = init_db(cfg.db_path)
-    try:
-        for r in adapter.collect(url):
-            upsert_item(conn, _record_to_item(r))
-            imported.append(r.platform_id)
-        conn.commit()
-    finally:
-        conn.close()
+    with DatabaseMaintenanceLock(cfg.db_path, operation="add"):
+        conn = init_db(cfg.db_path)
+        try:
+            for r in adapter.collect(url):
+                upsert_item(conn, _record_to_item(r))
+                imported.append(r.platform_id)
+            conn.commit()
+        finally:
+            conn.close()
     if queue_only or not imported:
         return {"platform": platform, "imported": len(imported), "collected": 0, "transcribed": 0, "notes": 0}
     stats = run_incremental(cfg, platform=platform, source=None, limit=limit,
@@ -427,56 +440,58 @@ def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
 def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, provider=None, limit: int = 10) -> int:
     """重置 note_status 并重新生成 AI 摘要（可指定单条或整平台）；清理对应旧分段缓存。"""
     provider = _make_provider(cfg, provider)
-    conn = init_db(cfg.db_path)
     cache_dir = cfg.archive_dir / "analysis_cache"
-    try:
-        if platform_id:
-            target_ids = [platform_id]
-            conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND platform_id=?", (platform, platform_id))
-        else:
-            target_ids = [
-                r["platform_id"]
-                for r in conn.execute(
-                    "SELECT platform_id FROM items WHERE platform=? AND asr_status='done'", (platform,)
-                ).fetchall()
-            ]
-            conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND asr_status='done'", (platform,))
-        conn.commit()
-        for pid in target_ids:
-            try:
-                clear_checkpoint(checkpoint_path(cache_dir, platform, pid))
-            except OSError as e:
-                log.warning("reanalyze 清理旧缓存失败: %s/%s (%s)", platform, pid, e)
-        return _analyze_pending(conn, cfg, platform, limit=limit, allow_update=True, provider=provider)
-    finally:
-        conn.close()
+    with DatabaseMaintenanceLock(cfg.db_path, operation="reanalyze"):
+        conn = init_db(cfg.db_path)
+        try:
+            if platform_id:
+                target_ids = [platform_id]
+                conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND platform_id=?", (platform, platform_id))
+            else:
+                target_ids = [
+                    r["platform_id"]
+                    for r in conn.execute(
+                        "SELECT platform_id FROM items WHERE platform=? AND asr_status='done'", (platform,)
+                    ).fetchall()
+                ]
+                conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND asr_status='done'", (platform,))
+            conn.commit()
+            for pid in target_ids:
+                try:
+                    clear_checkpoint(checkpoint_path(cache_dir, platform, pid))
+                except OSError as e:
+                    log.warning("reanalyze 清理旧缓存失败: %s/%s (%s)", platform, pid, e)
+            return _analyze_pending(conn, cfg, platform, limit=limit, allow_update=True, provider=provider)
+        finally:
+            conn.close()
 
 
 def run_retry(cfg: Config, platform: str | None = None, stage: str = "all", limit: int = 10) -> int:
     """将失败条目重置为待处理（asr / note / all），清空旧 error。返回重置条数。"""
-    conn = init_db(cfg.db_path)
     total = 0
-    try:
-        def _reset(col: str) -> None:
-            nonlocal total
-            q = (f"UPDATE items SET {col}='pending', error='', updated_at=? WHERE rowid IN "
-                 f"(SELECT rowid FROM items WHERE {col}='failed'")
-            params: list = [_now()]
-            if platform:
-                q += " AND platform=?"
-                params.append(platform)
-            q += " LIMIT ?)"
-            params.append(limit)
-            cur = conn.execute(q, params)
-            total += cur.rowcount
-            conn.commit()
-        if stage in ("asr", "all"):
-            _reset("asr_status")
-        if stage in ("note", "all"):
-            _reset("note_status")
-        return total
-    finally:
-        conn.close()
+    with DatabaseMaintenanceLock(cfg.db_path, operation="retry"):
+        conn = init_db(cfg.db_path)
+        try:
+            def _reset(col: str) -> None:
+                nonlocal total
+                q = (f"UPDATE items SET {col}='pending', error='', updated_at=? WHERE rowid IN "
+                     f"(SELECT rowid FROM items WHERE {col}='failed'")
+                params: list = [_now()]
+                if platform:
+                    q += " AND platform=?"
+                    params.append(platform)
+                q += " LIMIT ?)"
+                params.append(limit)
+                cur = conn.execute(q, params)
+                total += cur.rowcount
+                conn.commit()
+            if stage in ("asr", "all"):
+                _reset("asr_status")
+            if stage in ("note", "all"):
+                _reset("note_status")
+            return total
+        finally:
+            conn.close()
 
 
 def run_failures(cfg: Config) -> list[dict]:
@@ -536,19 +551,46 @@ def run_list(cfg: Config, platform: str | None = None) -> list[dict]:
         conn.close()
 
 
+def run_backup(cfg: Config, *, output_path: Path | None = None, overwrite: bool = False) -> BackupResult:
+    """执行 SQLite Online Backup（默认输出到 archive/backups）。"""
+    return backup_database(
+        cfg.db_path,
+        dest_path=output_path,
+        backups_dir=cfg.archive_dir / "backups",
+        overwrite=overwrite,
+    )
+
+
+def run_verify_backup(backup_path: Path) -> BackupVerification:
+    """校验 SQLite 备份文件完整性、SHA-256 与 Schema 兼容性。"""
+    return verify_backup(backup_path)
+
+
+def run_restore(cfg: Config, backup_path: Path, *, confirm: bool = False) -> RestoreResult:
+    """验证并安全恢复 SQLite 数据库（confirm=False 时仅执行只读预检）。"""
+    return restore_database(
+        backup_path,
+        cfg.db_path,
+        safety_backup_dir=cfg.archive_dir / "backups",
+        confirm=confirm,
+    )
+
+
 def run_selftest() -> str:
     with tempfile.TemporaryDirectory(prefix="videokb_test_") as tmp:
         t = Path(tmp)
         conn = init_db(t / "t.db")
-        assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is True
-        assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is False
-        note = t / "n.md"
-        fm = {"platform": "youtube", "platform_id": "vid1", "title": "RAG", "tags": ["RAG"]}
-        assert write_note_safely(note, fm, "初始 AI 摘要") == "created"
-        note.write_text(note.read_text(encoding="utf-8") + "\n我的手工批注\n", encoding="utf-8")
-        assert write_note_safely(note, fm, "更新后 AI 摘要", allow_update_ai_zone=True) == "updated_ai_zone"
-        assert "我的手工批注" in note.read_text(encoding="utf-8")
-        note.write_text(note.read_text(encoding="utf-8").replace("manual_lock: false", "manual_lock: true"), encoding="utf-8")
-        assert write_note_safely(note, fm, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
-        conn.close()
+        try:
+            assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is True
+            assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is False
+            note = t / "n.md"
+            fm = {"platform": "youtube", "platform_id": "vid1", "title": "RAG", "tags": ["RAG"]}
+            assert write_note_safely(note, fm, "初始 AI 摘要") == "created"
+            note.write_text(note.read_text(encoding="utf-8") + "\n我的手工批注\n", encoding="utf-8")
+            assert write_note_safely(note, fm, "更新后 AI 摘要", allow_update_ai_zone=True) == "updated_ai_zone"
+            assert "我的手工批注" in note.read_text(encoding="utf-8")
+            note.write_text(note.read_text(encoding="utf-8").replace("manual_lock: false", "manual_lock: true"), encoding="utf-8")
+            assert write_note_safely(note, fm, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
+        finally:
+            conn.close()
     return "SELF-TEST PASSED: SQLite 去重、AI-SYNC 区块隔离与 manual_lock 防覆盖全部通过"

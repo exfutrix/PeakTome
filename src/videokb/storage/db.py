@@ -42,13 +42,44 @@ CREATE TABLE IF NOT EXISTS items (
 """
 
 
+REQUIRED_ITEMS_COLUMNS: tuple[str, ...] = (
+    "platform",
+    "platform_id",
+    "title",
+    "author",
+    "channel",
+    "description",
+    "url",
+    "publish_time",
+    "duration",
+    "language",
+    "source_type",
+    "collection_name",
+    "video_path",
+    "subtitle_path",
+    "audio_path",
+    "transcript_path",
+    "note_path",
+    "asr_status",
+    "note_status",
+    "category",
+    "tags_json",
+    "needs_visual",
+    "error",
+    "created_at",
+    "updated_at",
+)
+
+SUPPORTED_USER_VERSION = 0
+
+
 def init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
-    conn.execute(SCHEMA)
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(SCHEMA)
     conn.commit()
     return conn
 
