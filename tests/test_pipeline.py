@@ -174,6 +174,133 @@ def test_run_topics_aggregates(tmp_path):
     assert ("Agent", 1) not in topics
 
 
+def _mock_provider(category="AI与大模型"):
+    class _P:
+        name = "mock"
+        def structured_json(self, messages, *, temperature=0.2):
+            return {"category": category, "tags": ["RAG"], "one_line_takeaway": "s", "core_points": ["p"], "actionable_steps_or_code": "c", "structured_notes": "n", "further_study": ["q"]}
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            return "MOC"
+    return _P()
+
+
+def _noop_adapter():
+    class _A:
+        def collect(self, source, source_type="favorite"):
+            return []
+        def download(self, item, dest_dir):
+            return item
+        def fetch_subtitles(self, item, dest_dir):
+            return None
+    return _A()
+
+
+def _seed_pending(cfg, platform_id, title):
+    srt = cfg.archive_dir / "transcripts" / f"{platform_id}.srt"
+    srt.parent.mkdir(parents=True, exist_ok=True)
+    srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nhi", encoding="utf-8")
+    conn = init_db(cfg.db_path)
+    upsert_item(conn, {"platform": "youtube", "platform_id": platform_id, "title": title, "asr_status": "done", "note_status": "pending", "transcript_path": str(srt)})
+    conn.close()
+
+
+def test_analyze_marks_done_only_on_success(tmp_path):
+    import sqlite3
+    from videokb.pipeline import run_incremental
+
+    cfg = _cfg(tmp_path)
+    _seed_pending(cfg, "v1", "标题A")
+    _seed_pending(cfg, "v2", "标题B")
+
+    # 预置 v2 的锁定笔记（manual_lock: true）
+    lock_note = cfg.vault_dir / "00-Inbox-待复核" / "锁定的笔记_v2.md"
+    lock_note.parent.mkdir(parents=True, exist_ok=True)
+    lock_note.write_text('---\nplatform: "youtube"\nplatform_id: "v2"\ntitle: "标题B"\nmanual_lock: true\n---\n', encoding="utf-8")
+    lock_before = lock_note.read_text(encoding="utf-8")
+
+    stats = run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_mock_provider(), transcriber=None, limit=10)
+    assert stats["notes"] == 1  # 只有 v1 成功
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    rows = {r[1]: r for r in conn.execute("SELECT platform, platform_id, note_status, error FROM items").fetchall()}
+    assert rows["v1"][2] == "done"
+    assert rows["v2"][2] == "failed"  # 被锁跳过 → 不 done
+    assert "跳过写入" in (rows["v2"][3] or "")
+    conn.close()
+
+    # 锁定笔记内容未被覆盖
+    assert lock_note.read_text(encoding="utf-8") == lock_before
+
+
+def test_analyze_write_exception_marks_failed(tmp_path, monkeypatch):
+    import sqlite3
+    import videokb.pipeline as pl
+    from videokb.pipeline import run_incremental
+
+    cfg = _cfg(tmp_path)
+    _seed_pending(cfg, "v1", "标题")
+
+    def _boom(*a, **k):
+        raise RuntimeError("磁盘写入失败")
+
+    monkeypatch.setattr(pl, "write_note_safely", _boom)
+
+    stats = run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_mock_provider(), transcriber=None, limit=10)
+    assert stats["notes"] == 0
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    row = conn.execute("SELECT note_status, error FROM items WHERE platform='youtube' AND platform_id='v1'").fetchone()
+    assert row[0] == "failed"
+    assert "磁盘写入失败" in row[1]
+    conn.close()
+
+
+def test_note_relocated_by_identity(tmp_path):
+    from videokb.pipeline import run_incremental, run_reanalyze
+
+    cfg = _cfg(tmp_path)
+    _seed_pending(cfg, "v1", "原始标题")
+    run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_mock_provider(), transcriber=None, limit=10)
+
+    original = cfg.vault_dir / "01-AI与大模型" / "原始标题_v1.md"
+    moved = cfg.vault_dir / "03-Python与开发" / "改名后_v1.md"
+    moved.parent.mkdir(parents=True, exist_ok=True)
+    original.rename(moved)  # 模拟用户移动 + 重命名
+
+    # 重新生成：应更新 moved 笔记，而非在旧目录新建
+    run_reanalyze(cfg, "youtube", platform_id="v1", provider=_mock_provider("AI工具与Agent"), limit=10)
+
+    assert not original.exists()  # 旧路径没有重复文件
+    assert moved.exists()  # 移动后的笔记仍在
+    # 只有一份同身份笔记
+    from videokb.knowledge import build_identity_map
+    m = build_identity_map(cfg.vault_dir)
+    assert len(m.get(("youtube", "v1"), [])) == 1
+
+
+def test_note_identity_conflict(tmp_path):
+    import sqlite3
+    from videokb.pipeline import run_incremental
+
+    cfg = _cfg(tmp_path)
+    _seed_pending(cfg, "v1", "标题")
+
+    # 手动造两个同身份笔记
+    for i, folder in enumerate(("01-AI与大模型", "02-AI工具与Agent")):
+        p = cfg.vault_dir / folder / f"笔记{i}_v1.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f'---\nplatform: "youtube"\nplatform_id: "v1"\ntitle: "标题"\n---\n', encoding="utf-8")
+
+    stats = run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_mock_provider(), transcriber=None, limit=10)
+    assert stats["notes"] == 0
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    row = conn.execute("SELECT note_status, error FROM items WHERE platform='youtube' AND platform_id='v1'").fetchone()
+    assert row[0] == "failed"
+    assert "冲突" in row[1]
+    conn.close()
+
+
 def test_run_incremental_passes_none_to_collect(tmp_path):
     from videokb.pipeline import run_incremental
 

@@ -30,6 +30,43 @@ def has_manual_lock(md_text: str) -> bool:
     return bool(re.search(r"^\s*manual_lock\s*:\s*true\s*$", fm_match.group(1), flags=re.MULTILINE | re.IGNORECASE))
 
 
+def parse_frontmatter_identity(md_text: str) -> tuple[str, str]:
+    """从 frontmatter 提取 (platform, platform_id)；兼容旧 douyin_id 格式。缺失则为空字符串。"""
+    fm_match = re.match(r"^---\s*\n(.*?)\n---\s*\n", md_text, flags=re.DOTALL)
+    if not fm_match:
+        return "", ""
+    fm = fm_match.group(1)
+    platform = ""
+    platform_id = ""
+    m = re.search(r"^\s*platform\s*:\s*['\"]?([^'\"\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
+    if m:
+        platform = m.group(1).strip()
+    m = re.search(r"^\s*platform_id\s*:\s*['\"]?([^'\"\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
+    if m:
+        platform_id = m.group(1).strip()
+    if not platform and not platform_id:
+        # 兼容旧格式 douyin_id
+        m = re.search(r"^\s*douyin_id\s*:\s*['\"]?([^'\"\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
+        if m:
+            platform = "douyin"
+            platform_id = m.group(1).strip()
+    return platform, platform_id
+
+
+def build_identity_map(vault_dir: Path) -> dict[tuple[str, str], list[Path]]:
+    """扫描 vault，返回 (platform, platform_id) → 笔记路径列表 的映射。"""
+    result: dict[tuple[str, str], list[Path]] = {}
+    if not vault_dir.exists():
+        return result
+    for md in vault_dir.rglob("*.md"):
+        platform, platform_id = parse_frontmatter_identity(
+            md.read_text(encoding="utf-8", errors="ignore")
+        )
+        if platform and platform_id:
+            result.setdefault((platform, platform_id), []).append(md)
+    return result
+
+
 def _atomic_write(path: Path, text: str) -> None:
     """同目录写临时文件后 os.replace 原子替换，防止写入中途断电截断原文件。"""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".videokb_tmp_", suffix=".md")

@@ -11,7 +11,7 @@ from videokb.adapters import get_adapter
 from videokb.ai.moc import collect_topic_notes, synthesize_moc
 from videokb.ai.notes import generate_note
 from videokb.config import Config
-from videokb.knowledge import sanitize_filename, write_note_safely
+from videokb.knowledge import build_identity_map, sanitize_filename, write_note_safely
 from videokb.utils import redact_secrets
 from videokb.models import Platform, SourceType, VideoRecord
 from videokb.providers import get_provider
@@ -103,6 +103,8 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
     """
     count = 0
     abort = False
+    # 一次性扫描 vault，建立 (platform, platform_id) → 笔记路径 的稳定身份映射
+    identity_map = build_identity_map(cfg.vault_dir)
     q = "SELECT * FROM items WHERE platform=? AND asr_status='done' AND note_status='pending'"
     params: list = [platform]
     if priority_ids:
@@ -118,9 +120,23 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
             if item.transcript_path and Path(item.transcript_path).exists():
                 transcript_text = Path(item.transcript_path).read_text(encoding="utf-8", errors="ignore")
             data = generate_note(item, transcript_text, provider, category_dirs=cfg.category_dirs)
-            safe_title = sanitize_filename(item.title)
-            note_path = cfg.vault_dir / data["folder"] / f"{safe_title}_{item.platform_id[-6:]}.md"
-            write_note_safely(
+
+            # 通过稳定身份定位已有笔记（platform + platform_id），支持移动/重命名
+            existing = identity_map.get((item.platform.value, item.platform_id), [])
+            if len(existing) > 1:
+                conn.execute(
+                    "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (f"身份冲突：发现 {len(existing)} 个同身份笔记", _now(), platform, item.platform_id),
+                )
+                conn.commit()
+                continue
+            if len(existing) == 1:
+                note_path = existing[0]
+            else:
+                safe_title = sanitize_filename(item.title)
+                note_path = cfg.vault_dir / data["folder"] / f"{safe_title}_{item.platform_id[-6:]}.md"
+
+            write_result = write_note_safely(
                 note_path,
                 frontmatter={
                     "platform": item.platform.value,
@@ -138,11 +154,18 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
                 ai_block_markdown=data["ai_block"],
                 allow_update_ai_zone=allow_update,
             )
-            conn.execute(
-                "UPDATE items SET note_path=?, note_status='done', category=?, tags_json=?, updated_at=? WHERE platform=? AND platform_id=?",
-                (str(note_path), data["category"], json.dumps(data["tags"], ensure_ascii=False), _now(), platform, item.platform_id),
-            )
-            count += 1
+            if write_result in ("created", "updated_ai_zone"):
+                conn.execute(
+                    "UPDATE items SET note_path=?, note_status='done', category=?, tags_json=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (str(note_path), data["category"], json.dumps(data["tags"], ensure_ascii=False), _now(), platform, item.platform_id),
+                )
+                count += 1
+            else:
+                # 跳过写入（manual_lock / 已存在 / 缺标记）：不得标记 done，记录原因
+                conn.execute(
+                    "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (f"跳过写入: {write_result}", _now(), platform, item.platform_id),
+                )
         except ProviderRateLimitError as e:
             # 限流：Provider 层已退避重试，仍失败则只标记该条，不丢整批
             conn.execute(

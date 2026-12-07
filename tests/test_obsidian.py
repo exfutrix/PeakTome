@@ -80,3 +80,22 @@ def test_ai_zone_empty_content(tmp_path):
     text = p.read_text(encoding="utf-8")
     m = re.search(r"<!-- AI-SYNC-START -->(.*?)<!-- AI-SYNC-END -->", text, re.DOTALL)
     assert m.group(1).strip() == ""
+
+
+def test_parse_frontmatter_identity():
+    from videokb.knowledge import parse_frontmatter_identity
+    assert parse_frontmatter_identity("---\nplatform: youtube\nplatform_id: abc\n---\n") == ("youtube", "abc")
+    assert parse_frontmatter_identity('---\ndouyin_id: "123"\n---\n') == ("douyin", "123")
+    assert parse_frontmatter_identity("---\ntitle: x\n---\n") == ("", "")
+    assert parse_frontmatter_identity("无 frontmatter") == ("", "")
+
+
+def test_build_identity_map(tmp_path):
+    from videokb.knowledge import build_identity_map
+    (tmp_path / "a.md").write_text("---\nplatform: youtube\nplatform_id: v1\n---\n", encoding="utf-8")
+    (tmp_path / "b.md").write_text("---\nplatform: youtube\nplatform_id: v2\n---\n", encoding="utf-8")
+    (tmp_path / "c.md").write_text("无 frontmatter", encoding="utf-8")
+    m = build_identity_map(tmp_path)
+    assert len(m) == 2
+    assert len(m[("youtube", "v1")]) == 1
+    assert ("youtube", "v2") in m
