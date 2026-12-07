@@ -59,3 +59,90 @@ tags:
     (tmp_path / "a.md").write_text(content, encoding="utf-8")
     notes = collect_topic_notes(tmp_path, "rag", min_notes=1)
     assert len(notes) == 1
+
+
+def test_note_tags_valid_yaml():
+    from videokb.ai.moc import _note_tags
+
+    block_yaml = """---
+title: 正常笔记
+tags:
+  - RAG
+  - "#Agent"
+  - Python
+---
+正文
+"""
+    assert _note_tags(block_yaml) == {"rag", "agent", "python"}
+
+    flow_yaml = """---
+title: 行内列表
+tags: [LLM, '#VectorDB']
+---
+正文
+"""
+    assert _note_tags(flow_yaml) == {"llm", "vectordb"}
+
+    empty_tags = """---
+title: 空标签
+tags: []
+---
+正文
+"""
+    assert _note_tags(empty_tags) == set()
+
+    no_tags_with_multiline_title = """---
+title: |
+  tags:
+  - fake
+---
+正文
+"""
+    assert _note_tags(no_tags_with_multiline_title) == set()
+
+
+def test_note_tags_broken_yaml_fallback():
+    from videokb.ai.moc import _note_tags
+    from videokb.knowledge import parse_frontmatter
+
+    # 旧笔记因手工拼接含未转义引号导致 YAML 解析失败，应走正则兜底
+    broken_quotes = """---
+title: "他说"你好""
+tags:
+  - RAG
+  - #Agent
+manual_lock: false
+---
+正文
+"""
+    assert parse_frontmatter(broken_quotes) == {}
+    assert _note_tags(broken_quotes) == {"rag", "agent"}
+
+    broken_colon = """---
+title: bad: colon: unquoted
+tags:
+  - DeepSeek
+---
+正文
+"""
+    assert parse_frontmatter(broken_colon) == {}
+    assert _note_tags(broken_colon) == {"deepseek"}
+
+
+def test_collect_topic_notes_matches_tags_with_broken_yaml(tmp_path):
+    from videokb.knowledge import parse_frontmatter
+
+    # YAML 损坏且标题/正文均不含主题词，仅靠正则兜底命中 tags
+    content = """---
+title: "未闭合引号
+tags:
+  - RAG
+---
+# 知识管理
+一些无关正文
+"""
+    assert parse_frontmatter(content) == {}
+    (tmp_path / "broken.md").write_text(content, encoding="utf-8")
+    notes = collect_topic_notes(tmp_path, "rag", min_notes=1)
+    assert len(notes) == 1
+    assert notes[0][0] == "broken"

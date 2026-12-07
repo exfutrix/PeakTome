@@ -12,9 +12,11 @@ def _note_tags(text: str) -> set[str]:
     from videokb.knowledge import parse_frontmatter
 
     fm = parse_frontmatter(text)
-    tags = fm.get("tags", [])
-    if isinstance(tags, list):
-        return {str(t).strip().lstrip("#").lower() for t in tags}
+    if fm:
+        tags = fm.get("tags")
+        if isinstance(tags, list):
+            return {str(t).strip().lstrip("#").lower() for t in tags}
+        return set()
     # 正则兜底（应对 yaml 解析失败的旧笔记）
     m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.DOTALL)
     result: set[str] = set()
