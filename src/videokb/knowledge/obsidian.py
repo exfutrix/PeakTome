@@ -11,6 +11,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 AI_START = "<!-- AI-SYNC-START -->"
 AI_END = "<!-- AI-SYNC-END -->"
 
@@ -22,16 +24,36 @@ def sanitize_filename(text: str, max_len: int = 55) -> str:
     return (cleaned[:max_len].rstrip(" .")) or "未命名视频笔记"
 
 
+def parse_frontmatter(md_text: str) -> dict[str, Any]:
+    """解析 frontmatter 为 dict（yaml.safe_load）。解析失败或非 dict 返回 {}。"""
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n", md_text, flags=re.DOTALL)
+    if not m:
+        return {}
+    try:
+        data = yaml.safe_load(m.group(1))
+    except yaml.YAMLError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def has_manual_lock(md_text: str) -> bool:
-    """检测 YAML Frontmatter 中是否存在 manual_lock: true。"""
+    """检测 YAML Frontmatter 中是否存在 manual_lock: true（优先 yaml 解析，正则兜底）。"""
+    fm = parse_frontmatter(md_text)
+    if "manual_lock" in fm:
+        v = fm["manual_lock"]
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return v.strip().lower() == "true"
+        return bool(v)
     fm_match = re.match(r"^---\s*\n(.*?)\n---\s*\n", md_text, flags=re.DOTALL)
     if not fm_match:
         return False
     return bool(re.search(r"^\s*manual_lock\s*:\s*true\s*$", fm_match.group(1), flags=re.MULTILINE | re.IGNORECASE))
 
 
-def parse_frontmatter_identity(md_text: str) -> tuple[str, str]:
-    """从 frontmatter 提取 (platform, platform_id)；兼容旧 douyin_id 格式。缺失则为空字符串。"""
+def _identity_from_regex(md_text: str) -> tuple[str, str]:
+    """正则兜底提取 (platform, platform_id)（应对 yaml 解析失败的旧笔记）。"""
     fm_match = re.match(r"^---\s*\n(.*?)\n---\s*\n", md_text, flags=re.DOTALL)
     if not fm_match:
         return "", ""
@@ -45,12 +67,24 @@ def parse_frontmatter_identity(md_text: str) -> tuple[str, str]:
     if m:
         platform_id = m.group(1).strip()
     if not platform and not platform_id:
-        # 兼容旧格式 douyin_id
         m = re.search(r"^\s*douyin_id\s*:\s*['\"]?([^'\"\n]+)['\"]?\s*$", fm, flags=re.MULTILINE)
         if m:
-            platform = "douyin"
-            platform_id = m.group(1).strip()
+            return "douyin", m.group(1).strip()
     return platform, platform_id
+
+
+def parse_frontmatter_identity(md_text: str) -> tuple[str, str]:
+    """从 frontmatter 提取 (platform, platform_id)；兼容旧 douyin_id 格式。缺失则为空字符串。"""
+    fm = parse_frontmatter(md_text)
+    platform = str(fm.get("platform") or "").strip()
+    platform_id = str(fm.get("platform_id") or "").strip()
+    if not platform and not platform_id:
+        douyin_id = str(fm.get("douyin_id") or "").strip()
+        if douyin_id:
+            return "douyin", douyin_id
+    if platform and platform_id:
+        return platform, platform_id
+    return _identity_from_regex(md_text)
 
 
 def build_identity_map(vault_dir: Path) -> dict[tuple[str, str], list[Path]]:
@@ -110,28 +144,28 @@ def write_note_safely(
             return "updated_ai_zone"
         return "skipped_no_markers"
 
-    tags_yaml = "\n".join(f"  - {t}" for t in frontmatter.get("tags", []))
-    fm_lines = [
-        "---",
-        f'platform: "{frontmatter["platform"]}"',
-        f'platform_id: "{frontmatter["platform_id"]}"',
-        f'title: "{frontmatter["title"].replace(chr(34), chr(39))}"',
-        f'author: "{frontmatter.get("author", "")}"',
-        f'source_type: "{frontmatter.get("source_type", "favorite")}"',
-        f'collection: "{frontmatter.get("collection", "")}"',
-        f'source_url: "{frontmatter.get("source_url", "")}"',
-        f'publish_time: "{frontmatter.get("publish_time", "")}"',
-        f'category: "{frontmatter.get("category", "其他学习资料")}"',
-        f'needs_visual: {"true" if frontmatter.get("needs_visual") else "false"}',
-        "manual_lock: false",
-        "tags:",
-        tags_yaml if tags_yaml else "  - 视频知识库",
-        f'synced_at: "{dt.date.today().isoformat()}"',
-        "---",
-    ]
+    frontmatter_dict = {
+        "platform": frontmatter["platform"],
+        "platform_id": frontmatter["platform_id"],
+        "title": frontmatter["title"],
+        "author": frontmatter.get("author", ""),
+        "source_type": frontmatter.get("source_type", "favorite"),
+        "collection": frontmatter.get("collection", ""),
+        "source_url": frontmatter.get("source_url", ""),
+        "publish_time": frontmatter.get("publish_time", ""),
+        "category": frontmatter.get("category", "其他学习资料"),
+        "needs_visual": bool(frontmatter.get("needs_visual")),
+        "manual_lock": False,
+        "tags": list(frontmatter.get("tags", []) or ["视频知识库"]),
+        "synced_at": dt.date.today().isoformat(),
+    }
+    fm_yaml = yaml.safe_dump(
+        frontmatter_dict, allow_unicode=True, sort_keys=False, default_flow_style=False
+    )
     full_content = (
-        "\n".join(fm_lines)
-        + "\n\n"
+        "---\n"
+        + fm_yaml
+        + "---\n\n"
         + f"# {frontmatter['title']}\n\n"
         + f"> 原视频链接：{frontmatter.get('source_url', '无')}  \n"
         + f"> 作者：{frontmatter.get('author', '未知')} | 来源：{frontmatter.get('source_type', 'favorite')} | "

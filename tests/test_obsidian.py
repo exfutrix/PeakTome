@@ -29,8 +29,8 @@ def test_write_created_then_lock(tmp_path):
     p = tmp_path / "note.md"
     assert write_note_safely(p, FM, "AI 正文") == "created"
     text = p.read_text(encoding="utf-8")
-    assert 'platform: "youtube"' in text
-    assert 'platform_id: "abc"' in text
+    assert "platform: youtube" in text
+    assert "platform_id: abc" in text
     assert "AI 正文" in text
     assert "manual_lock: false" in text
 
@@ -99,3 +99,117 @@ def test_build_identity_map(tmp_path):
     assert len(m) == 2
     assert len(m[("youtube", "v1")]) == 1
     assert ("youtube", "v2") in m
+
+
+# ---- Batch 3-B：YAML 安全序列化（写入—读取闭环）----
+
+def _write_note(tmp_path, title, tags, **extra):
+    from videokb.knowledge import write_note_safely
+    p = tmp_path / "n.md"
+    fm = {"platform": "youtube", "platform_id": "abc", "title": title, "tags": tags}
+    fm.update(extra)
+    write_note_safely(p, fm, "AI 内容")
+    return p
+
+
+def test_fm_chinese_title_roundtrip(tmp_path):
+    from videokb.knowledge import parse_frontmatter
+    p = _write_note(tmp_path, "学习笔记", ["RAG"])
+    fm = parse_frontmatter(p.read_text(encoding="utf-8"))
+    assert fm["title"] == "学习笔记"
+    assert "学习笔记" in p.read_text(encoding="utf-8")  # allow_unicode，中文未转义
+
+
+def test_fm_title_with_quotes(tmp_path):
+    from videokb.knowledge import parse_frontmatter
+    title = "他说\"你好\"和'世界'"
+    p = _write_note(tmp_path, title, [])
+    assert parse_frontmatter(p.read_text(encoding="utf-8"))["title"] == title
+
+
+def test_fm_title_with_backslash_and_path(tmp_path):
+    from videokb.knowledge import parse_frontmatter
+    BS = chr(92)  # 反斜杠
+    title = f"路径 D:{BS}Projects{BS}VideoKB"
+    p = _write_note(tmp_path, title, [])
+    assert parse_frontmatter(p.read_text(encoding="utf-8"))["title"] == title
+
+
+def test_fm_title_with_newline(tmp_path):
+    from videokb.knowledge import parse_frontmatter
+    title = "第一行\n第二行"
+    p = _write_note(tmp_path, title, [])
+    text = p.read_text(encoding="utf-8")
+    assert parse_frontmatter(text)["title"] == title
+    # Frontmatter 边界完整：只有一个开头的 --- 和一个结尾的 ---
+    assert text.startswith("---\n")
+    body = text.split("---\n", 1)[1]
+    assert "\n---\n\n" in body
+
+
+def test_fm_title_with_special_chars(tmp_path):
+    from videokb.knowledge import parse_frontmatter
+    title = "标题: 含冒号 #含井号 &含and *星号 @at"
+    p = _write_note(tmp_path, title, [])
+    assert parse_frontmatter(p.read_text(encoding="utf-8"))["title"] == title
+
+
+def test_fm_tags_numeric_strings(tmp_path):
+    from videokb.knowledge import parse_frontmatter
+    p = _write_note(tmp_path, "T", ["123", "456"])
+    tags = parse_frontmatter(p.read_text(encoding="utf-8"))["tags"]
+    assert tags == ["123", "456"]
+    assert all(isinstance(x, str) for x in tags)
+
+
+def test_fm_tags_bool_null_strings(tmp_path):
+    from videokb.knowledge import parse_frontmatter
+    p = _write_note(tmp_path, "T", ["true", "false", "null"])
+    tags = parse_frontmatter(p.read_text(encoding="utf-8"))["tags"]
+    assert tags == ["true", "false", "null"]
+    assert all(isinstance(x, str) for x in tags)
+
+
+def test_fm_platform_identity_new_format(tmp_path):
+    from videokb.knowledge import parse_frontmatter_identity
+    p = _write_note(tmp_path, "T", [])
+    assert parse_frontmatter_identity(p.read_text(encoding="utf-8")) == ("youtube", "abc")
+
+
+def test_fm_manual_lock_new_format(tmp_path):
+    from videokb.knowledge import has_manual_lock
+    p = _write_note(tmp_path, "T", [])
+    text = p.read_text(encoding="utf-8")
+    assert has_manual_lock(text) is False
+    locked = text.replace("manual_lock: false", "manual_lock: true")
+    assert has_manual_lock(locked) is True
+
+
+def test_fm_legacy_douyin_id(tmp_path):
+    from videokb.knowledge import parse_frontmatter_identity
+    text = '---\ndouyin_id: "7714466815681875241"\ntitle: "T"\nmanual_lock: false\n---\n'
+    assert parse_frontmatter_identity(text) == ("douyin", "7714466815681875241")
+
+
+def test_fm_ai_zone_update_preserves_frontmatter(tmp_path):
+    from videokb.knowledge import parse_frontmatter, write_note_safely
+    p = tmp_path / "n.md"
+    fm = {"platform": "youtube", "platform_id": "abc", "title": "原始标题", "tags": ["RAG"]}
+    assert write_note_safely(p, fm, "第一版") == "created"
+    assert write_note_safely(p, fm, "第二版", allow_update_ai_zone=True) == "updated_ai_zone"
+    fm2 = parse_frontmatter(p.read_text(encoding="utf-8"))
+    assert fm2["title"] == "原始标题"
+    assert fm2["platform"] == "youtube"
+    assert fm2["platform_id"] == "abc"
+
+
+def test_fm_user_content_not_overwritten(tmp_path):
+    from videokb.knowledge import write_note_safely
+    p = tmp_path / "n.md"
+    fm = {"platform": "youtube", "platform_id": "abc", "title": "T", "tags": []}
+    write_note_safely(p, fm, "第一版")
+    text = p.read_text(encoding="utf-8")
+    text = text.replace("## 我的批注与实践记录", "## 我的批注与实践记录\n\n用户自己的笔记内容")
+    p.write_text(text, encoding="utf-8")
+    write_note_safely(p, fm, "第二版", allow_update_ai_zone=True)
+    assert "用户自己的笔记内容" in p.read_text(encoding="utf-8")

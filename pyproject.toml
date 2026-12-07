@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "VideoKB Contributors" }]
-dependencies = ["openai>=1.0", "json-repair>=0.9"]
+dependencies = ["openai>=1.0", "json-repair>=0.9", "PyYAML>=6.0"]
 
 [project.optional-dependencies]
 asr = ["videocaptioner>=1.4", "httpx"]

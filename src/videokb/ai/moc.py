@@ -8,11 +8,18 @@ from .prompts import MOC_SYNTHESIS_SYSTEM_PROMPT
 
 
 def _note_tags(text: str) -> set[str]:
-    """提取 frontmatter 的 tags（"  - tag" 行）。"""
+    """提取 frontmatter 的 tags（优先 yaml 解析，正则兜底）。"""
+    from videokb.knowledge import parse_frontmatter
+
+    fm = parse_frontmatter(text)
+    tags = fm.get("tags", [])
+    if isinstance(tags, list):
+        return {str(t).strip().lstrip("#").lower() for t in tags}
+    # 正则兜底（应对 yaml 解析失败的旧笔记）
     m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.DOTALL)
-    tags: set[str] = set()
+    result: set[str] = set()
     if not m:
-        return tags
+        return result
     in_tags = False
     for line in m.group(1).splitlines():
         s = line.strip()
@@ -21,10 +28,10 @@ def _note_tags(text: str) -> set[str]:
             continue
         if in_tags:
             if s.startswith("- "):
-                tags.add(s[2:].strip().lstrip("#").lower())
+                result.add(s[2:].strip().lstrip("#").lower())
             elif s and not s.startswith("-"):
                 break
-    return tags
+    return result
 
 
 def collect_topic_notes(vault_dir: Path, topic: str, *, min_notes: int = 3, max_notes: int = 35) -> list[tuple[str, str]]:
