@@ -96,6 +96,8 @@ class Config:
     llm_model: str = "deepseek-chat"
     moc_llm_model: str = ""
     asr_engine: str = "jianying"
+    ytdlp_cookies_from_browser: str = ""
+    ytdlp_cookiefile: str = ""
     category_dirs: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CATEGORY_DIRS))
     note_direct_max_chars: int = 12000
     note_chunk_max_chars: int = 8000
@@ -136,6 +138,8 @@ def load_config(env_path: Path | None = None, *, load_dotenv: bool = True) -> Co
         llm_model=llm_model,
         moc_llm_model=os.environ.get("MOC_LLM_MODEL", llm_model),
         asr_engine=os.environ.get("ASR_ENGINE", "jianying"),
+        ytdlp_cookies_from_browser=os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip(),
+        ytdlp_cookiefile=os.environ.get("YTDLP_COOKIEFILE", "").strip(),
         category_dirs=load_category_dirs(data_dir),
         note_direct_max_chars=_env_int("NOTE_DIRECT_MAX_CHARS", 12000),
         note_chunk_max_chars=_env_int("NOTE_CHUNK_MAX_CHARS", 8000),

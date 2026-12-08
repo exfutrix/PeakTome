@@ -1,10 +1,82 @@
 """yt-dlp 封装：统一 YouTube / Bilibili 的元数据提取、下载与字幕获取。"""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
 from videokb.utils.paths import ensure_within_dir, platform_scoped_dir, safe_identity_stem
+
+SUPPORTED_COOKIE_BROWSERS: frozenset[str] = frozenset(
+    {"brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale"}
+)
+
+
+def parse_cookies_from_browser(spec: str) -> tuple[str, ...]:
+    """解析并校验 yt-dlp 的 BROWSER[+KEYRING][:PROFILE][::CONTAINER] 规范。"""
+    raw = (spec or "").strip()
+    if not raw:
+        raise ValueError("YTDLP_COOKIES_FROM_BROWSER 不能为空。")
+
+    container: str | None = None
+    if "::" in raw:
+        raw, container_part = raw.split("::", 1)
+        container = container_part.strip() or None
+
+    profile: str | None = None
+    if ":" in raw:
+        raw, profile_part = raw.split(":", 1)
+        profile = profile_part.strip() or None
+
+    keyring: str | None = None
+    if "+" in raw:
+        raw, keyring_part = raw.split("+", 1)
+        keyring = keyring_part.strip() or None
+
+    browser = raw.strip().lower()
+    if not browser or browser not in SUPPORTED_COOKIE_BROWSERS:
+        supported = ", ".join(sorted(SUPPORTED_COOKIE_BROWSERS))
+        raise ValueError(
+            f"不支持的浏览器 Cookie 来源：{browser or '(空)'}（支持：{supported}）"
+        )
+
+    if profile is None and keyring is None and container is None:
+        return (browser,)
+    return (browser, profile, keyring, container)
+
+
+def resolve_ytdlp_cookie_options(
+    *,
+    cookies_from_browser: str | None = None,
+    cookiefile: str | None = None,
+) -> dict[str, Any]:
+    """解析并校验可选 yt-dlp Cookie 配置（默认关闭；两者互斥；绝不读取或泄露 Cookie 内容/敏感路径）。"""
+    if cookies_from_browser is None and cookiefile is None:
+        browser_val = os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip()
+        file_val = os.environ.get("YTDLP_COOKIEFILE", "").strip()
+    else:
+        browser_val = (cookies_from_browser or "").strip()
+        file_val = (cookiefile or "").strip()
+
+    if not browser_val and not file_val:
+        return {}
+
+    if browser_val and file_val:
+        raise ValueError(
+            "不能同时配置 YTDLP_COOKIES_FROM_BROWSER 与 YTDLP_COOKIEFILE，请仅保留其一以避免隐式覆盖。"
+        )
+
+    if browser_val:
+        return {"cookiesfrombrowser": parse_cookies_from_browser(browser_val)}
+
+    cookie_path = Path(file_val).expanduser()
+    if not cookie_path.exists():
+        raise ValueError("YTDLP_COOKIEFILE 指定的 Cookie 文件不存在，请检查路径配置。")
+    if not cookie_path.is_file():
+        raise ValueError("YTDLP_COOKIEFILE 必须指向常规文件，不能是目录。")
+    if not os.access(cookie_path, os.R_OK):
+        raise ValueError("YTDLP_COOKIEFILE 指定的 Cookie 文件不可读，请检查文件权限。")
+    return {"cookiefile": str(cookie_path)}
 
 
 class MissingOptionalDependencyError(RuntimeError):
@@ -23,7 +95,13 @@ def _ytdlp():
     return yt_dlp
 
 
-def extract_info(url: str, *, flat: bool = False) -> dict:
+def extract_info(
+    url: str,
+    *,
+    flat: bool = False,
+    cookies_from_browser: str | None = None,
+    cookiefile: str | None = None,
+) -> dict:
     """提取单条/列表元数据（不下载）。flat=True 仅枚举列表条目（快）。"""
     opts: dict[str, Any] = {
         "quiet": True,
@@ -32,6 +110,12 @@ def extract_info(url: str, *, flat: bool = False) -> dict:
         "extract_flat": flat,
         "noprogress": True,
     }
+    opts.update(
+        resolve_ytdlp_cookie_options(
+            cookies_from_browser=cookies_from_browser,
+            cookiefile=cookiefile,
+        )
+    )
     with _ytdlp().YoutubeDL(opts) as ydl:
         return ydl.extract_info(url, download=False)
 
@@ -43,6 +127,8 @@ def download_media(
     audio_only: bool = True,
     platform: str | None = None,
     platform_id: str | None = None,
+    cookies_from_browser: str | None = None,
+    cookiefile: str | None = None,
 ) -> Path:
     """下载媒体到平台隔离目录，返回文件路径（默认只取音频，供 ASR）。
 
@@ -66,6 +152,12 @@ def download_media(
         "noplaylist": True,
         "noprogress": True,
     }
+    opts.update(
+        resolve_ytdlp_cookie_options(
+            cookies_from_browser=cookies_from_browser,
+            cookiefile=cookiefile,
+        )
+    )
     with _ytdlp().YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         out_path = Path(ydl.prepare_filename(info))
@@ -153,6 +245,8 @@ def download_subtitles(
     platform_id: str,
     platform: str | None = None,
     langs: list[str] | None = None,
+    cookies_from_browser: str | None = None,
+    cookiefile: str | None = None,
 ) -> Path | None:
     """下载官方字幕（含自动字幕）到平台隔离目录，返回最佳有效 .srt/.vtt 路径或 None。
 
@@ -176,6 +270,12 @@ def download_subtitles(
         "outtmpl": outtmpl,
         "noprogress": True,
     }
+    opts.update(
+        resolve_ytdlp_cookie_options(
+            cookies_from_browser=cookies_from_browser,
+            cookiefile=cookiefile,
+        )
+    )
     with _ytdlp().YoutubeDL(opts) as ydl:
         ydl.extract_info(url, download=False)
     return select_best_subtitle(target_dir, stem, effective_langs)

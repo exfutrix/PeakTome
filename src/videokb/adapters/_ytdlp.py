@@ -29,6 +29,26 @@ def _safe_duration(value: object) -> int:
 class YtDlpAdapterBase(PlatformAdapter):
     """子类需实现 extract_id / _video_url / collect；其余已通用。"""
 
+    def __init__(
+        self,
+        *,
+        cookies_from_browser: str | None = None,
+        cookiefile: str | None = None,
+    ) -> None:
+        self.cookies_from_browser = cookies_from_browser
+        self.cookiefile = cookiefile
+
+    def _cookie_kwargs(self) -> dict[str, str]:
+        kwargs: dict[str, str] = {}
+        if self.cookies_from_browser:
+            kwargs["cookies_from_browser"] = self.cookies_from_browser
+        if self.cookiefile:
+            kwargs["cookiefile"] = self.cookiefile
+        return kwargs
+
+    def _extract_info(self, url: str, *, flat: bool = False) -> dict:
+        return ytdlp.extract_info(url, flat=flat, **self._cookie_kwargs())
+
     def _info_to_record(self, info: dict, source_type: SourceType = SourceType.MANUAL) -> VideoRecord:
         pid = str(info.get("id") or "").strip()
         ud = info.get("upload_date") or ""
@@ -61,6 +81,7 @@ class YtDlpAdapterBase(PlatformAdapter):
                 audio_only=audio_only,
                 platform=self.platform.value,
                 platform_id=item.platform_id,
+                **self._cookie_kwargs(),
             )
         )
         if audio_only:
@@ -76,6 +97,7 @@ class YtDlpAdapterBase(PlatformAdapter):
             dest_dir,
             platform=self.platform.value,
             platform_id=item.platform_id,
+            **self._cookie_kwargs(),
         )
 
     def _video_url(self, platform_id: str) -> str:

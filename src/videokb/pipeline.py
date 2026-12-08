@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from videokb.adapters import get_adapter
+from videokb.adapters._ytdlp import YtDlpAdapterBase
 from videokb.ai.checkpoint import checkpoint_path, clear_checkpoint
 from videokb.ai.moc import collect_topic_notes, synthesize_moc
 from videokb.ai.notes import (
@@ -121,6 +122,15 @@ def _make_provider(cfg: Config, provider=None):
         cfg.ai_provider, base_url=cfg.llm_base_url, api_key=cfg.llm_api_key,
         model=cfg.llm_model, moc_model=cfg.moc_llm_model,
     )
+
+
+def _configure_adapter(adapter, cfg: Config):
+    if isinstance(adapter, YtDlpAdapterBase):
+        if cfg.ytdlp_cookies_from_browser and not adapter.cookies_from_browser:
+            adapter.cookies_from_browser = cfg.ytdlp_cookies_from_browser
+        if cfg.ytdlp_cookiefile and not adapter.cookiefile:
+            adapter.cookiefile = cfg.ytdlp_cookiefile
+    return adapter
 
 
 def _build_long_video_config(cfg: Config) -> LongVideoConfig:
@@ -520,7 +530,7 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
         if scoped_ids is not None and not scoped_ids:
             # only_ids=[] 明确表示处理零条记录，绝不退化为全队列扫描或产生任何副作用
             return stats
-        adapter = adapter or get_adapter(platform)
+        adapter = _configure_adapter(adapter or get_adapter(platform), cfg)
         transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
         provider = _make_provider(cfg, provider)
         conn = init_db(cfg.db_path)
@@ -617,7 +627,7 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
 
 def run_import(cfg: Config, platform: str, url: str) -> int:
     """手动导入视频/列表链接（YouTube/Bilibili 用）。返回新增条数。"""
-    adapter = get_adapter(platform)
+    adapter = _configure_adapter(get_adapter(platform), cfg)
     added = 0
     with DatabaseMaintenanceLock(cfg.db_path, operation="import", mode="shared"):
         conn = init_db(cfg.db_path)
@@ -649,7 +659,7 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
     if _outcome is not None:
         _outcome.update({"asr_failed": 0, "note_failed": 0, "aborted": False})
     platform = detect_platform(url)
-    adapter = get_adapter(platform)
+    adapter = _configure_adapter(get_adapter(platform), cfg)
     newly_added = 0
     target_ids: list[str] = []
     seen_ids: set[str] = set()

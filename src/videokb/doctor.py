@@ -495,7 +495,103 @@ def _check_config(cfg: Config, env_file: Path | None) -> list[DoctorCheck]:
             )
         )
 
-    # 8. 路径配置合法性
+    # 8. 可选 yt-dlp Cookie 配置（严格只读，绝不读取或输出 Cookie 内容与敏感路径）
+    cookie_browser = (cfg.ytdlp_cookies_from_browser or "").strip()
+    cookie_file = (cfg.ytdlp_cookiefile or "").strip()
+    if not cookie_browser and not cookie_file:
+        checks.append(
+            DoctorCheck(
+                id="config.ytdlp_cookies",
+                category="config",
+                name="yt-dlp 可选 Cookie 配置",
+                status="PASS",
+                message="未启用 yt-dlp Cookie（默认关闭，不自动读取浏览器资料）",
+            )
+        )
+    elif cookie_browser and cookie_file:
+        checks.append(
+            DoctorCheck(
+                id="config.ytdlp_cookies",
+                category="config",
+                name="yt-dlp 可选 Cookie 配置",
+                status="FAIL",
+                message="同时配置了 YTDLP_COOKIES_FROM_BROWSER 与 YTDLP_COOKIEFILE（冲突）",
+                suggestion="两者互斥，请在 .env 或环境变量中仅保留其一。",
+            )
+        )
+    elif cookie_browser:
+        from videokb.media.ytdlp import parse_cookies_from_browser
+
+        try:
+            parsed_browser = parse_cookies_from_browser(cookie_browser)
+        except ValueError as e:
+            checks.append(
+                DoctorCheck(
+                    id="config.ytdlp_cookies",
+                    category="config",
+                    name="yt-dlp 可选 Cookie 配置",
+                    status="FAIL",
+                    message=f"浏览器 Cookie 配置无效：{e}",
+                    suggestion="请将 YTDLP_COOKIES_FROM_BROWSER 设为支持的浏览器名（如 chrome / edge / firefox）。",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    id="config.ytdlp_cookies",
+                    category="config",
+                    name="yt-dlp 可选 Cookie 配置",
+                    status="PASS",
+                    message=f"已启用浏览器 Cookie（类型：{parsed_browser[0]}；只读检查，未读取浏览器资料）",
+                )
+            )
+    else:
+        cpath = Path(cookie_file).expanduser()
+        if not cpath.exists():
+            checks.append(
+                DoctorCheck(
+                    id="config.ytdlp_cookies",
+                    category="config",
+                    name="yt-dlp 可选 Cookie 配置",
+                    status="FAIL",
+                    message="已配置 YTDLP_COOKIEFILE，但目标文件不存在",
+                    suggestion="请检查 YTDLP_COOKIEFILE 路径是否指向有效的 Netscape Cookie 文件。",
+                )
+            )
+        elif not cpath.is_file():
+            checks.append(
+                DoctorCheck(
+                    id="config.ytdlp_cookies",
+                    category="config",
+                    name="yt-dlp 可选 Cookie 配置",
+                    status="FAIL",
+                    message="已配置 YTDLP_COOKIEFILE，但目标路径不是常规文件",
+                    suggestion="请确保 YTDLP_COOKIEFILE 指向常规文本文件而非目录。",
+                )
+            )
+        elif not os.access(cpath, os.R_OK):
+            checks.append(
+                DoctorCheck(
+                    id="config.ytdlp_cookies",
+                    category="config",
+                    name="yt-dlp 可选 Cookie 配置",
+                    status="FAIL",
+                    message="已配置 YTDLP_COOKIEFILE，但目标文件不可读",
+                    suggestion="请检查 Cookie 文件的读取权限。",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    id="config.ytdlp_cookies",
+                    category="config",
+                    name="yt-dlp 可选 Cookie 配置",
+                    status="PASS",
+                    message="已启用 Cookie 文件（文件存在且可读；只读检查，未读取或输出文件内容）",
+                )
+            )
+
+    # 9. 路径配置合法性
     configured_paths = {
         "VIDEOKB_DATA_DIR": cfg.data_dir,
         "VIDEOKB_ARCHIVE_DIR": cfg.archive_dir,

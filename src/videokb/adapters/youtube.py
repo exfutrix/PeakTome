@@ -29,13 +29,13 @@ class YouTubeAdapter(YtDlpAdapterBase):
         return f"https://www.youtube.com/watch?v={platform_id}"
 
     def fetch_metadata(self, platform_id: str) -> VideoRecord:
-        return self._info_to_record(ytdlp.extract_info(self._video_url(platform_id)))
+        return self._info_to_record(self._extract_info(self._video_url(platform_id)))
 
     def collect(self, source: str, source_type: str = "manual") -> list[VideoRecord]:
         if not source:
             return []
         st = _coerce_source_type(source_type, SourceType.CHANNEL)
-        info = ytdlp.extract_info(source, flat=True)
+        info = self._extract_info(source, flat=True)
         if not isinstance(info, dict):
             return []
         entries = info.get("entries")

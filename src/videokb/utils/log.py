@@ -11,6 +11,8 @@ _SENSITIVE_KEYS = (
     "access_token",
     "refresh_token",
     "token",
+    "set-cookie",
+    "cookiefile",
     "cookie",
     "client_secret",
     "secret",
