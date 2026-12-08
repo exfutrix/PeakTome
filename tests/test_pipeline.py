@@ -708,3 +708,122 @@ def test_f06_final_write_still_protects_against_toctou_lock_during_llm(tmp_path)
     conn.close()
     assert row[0] == "failed"
     assert "skipped_locked" in row[1]
+
+
+# ---- Batch 2.2-D：F-03 ASR 期间不持 SQLite 写锁 & F-19 游标物化 ----
+
+
+def test_f03_sqlite_write_lock_released_before_asr_allows_concurrent_writer(tmp_path):
+    """F-03: adapter.download() 更新路径后必须立即 commit，确保长时间 ASR 期间其他连接可立即写入 SQLite。"""
+    import sqlite3
+    from pathlib import Path
+    from videokb.pipeline import run_incremental
+
+    cfg = _cfg(tmp_path)
+    conn = init_db(cfg.db_path)
+    upsert_item(conn, {"platform": "youtube", "platform_id": "yt_lock_test", "title": "并发写锁测试", "asr_status": "pending", "note_status": "pending"})
+    conn.close()
+
+    concurrent_write_ok = {"ok": False}
+
+    class _DownloadAdapter:
+        def collect(self, source, source_type="favorite"):
+            return []
+
+        def download(self, item, dest_dir: Path):
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            audio = dest_dir / f"{item.platform_id}.audio.m4a"
+            audio.write_bytes(b"fake-audio")
+            item.audio_path = str(audio)
+            return item
+
+        def fetch_subtitles(self, item, dest_dir):
+            return None
+
+    class _AsrConcurrencyCheckTranscriber:
+        def transcribe(self, media_path: Path, *, language: str = "auto", out_dir: Path) -> Path:
+            # 在 ASR 执行期间，使用独立连接 + 短超时执行 BEGIN IMMEDIATE 写事务；
+            # 若主流程仍持有未提交写事务，此处必然抛 OperationalError: database is locked。
+            other = sqlite3.connect(str(cfg.db_path), timeout=0.3)
+            try:
+                other.execute("PRAGMA busy_timeout=300;")
+                other.execute("BEGIN IMMEDIATE")
+                other.execute(
+                    "INSERT INTO items (platform, platform_id, title) VALUES (?, ?, ?)",
+                    ("bilibili", "concurrent_peer", "并发入库"),
+                )
+                other.commit()
+                # 同时确认主流程下载写入的 audio_path 已经对外可见（已提交）
+                ap = other.execute("SELECT audio_path FROM items WHERE platform_id='yt_lock_test'").fetchone()[0]
+                assert ap.endswith("yt_lock_test.audio.m4a")
+                concurrent_write_ok["ok"] = True
+            finally:
+                other.close()
+
+            srt = out_dir / "yt_lock_test.srt"
+            srt.write_text("1\n00:00:01,000 --> 00:00:02,000\n正常转写文本\n", encoding="utf-8")
+            return srt
+
+    stats = run_incremental(
+        cfg,
+        platform="youtube",
+        source=None,
+        adapter=_DownloadAdapter(),
+        transcriber=_AsrConcurrencyCheckTranscriber(),
+        provider=_mock_provider(),
+        limit=5,
+    )
+    assert concurrent_write_ok["ok"] is True
+    assert stats["transcribed"] == 1
+    assert stats["notes"] == 1
+
+
+def test_f19_materialized_cursors_clean_across_commits_rollbacks_and_wal_checkpoint(tmp_path):
+    """F-19: 物化游标后跨 commit/rollback 多条批量处理保持一致，且完成后 WAL 可顺利 TRUNCATE checkpoint。"""
+    import sqlite3
+    from videokb.pipeline import run_incremental
+
+    cfg = _cfg(tmp_path)
+    for pid in ("c1", "c2", "c3"):
+        _seed_pending(cfg, pid, f"物化游标_{pid}")
+
+    class _FailMiddleProvider:
+        name = "mock"
+
+        def __init__(self):
+            self.n = 0
+
+        def structured_json(self, messages, *, temperature=0.2):
+            self.n += 1
+            if self.n == 2:
+                raise RuntimeError("模拟中间项失败触发 rollback")
+            return {
+                "category": "AI与大模型",
+                "tags": ["RAG"],
+                "one_line_takeaway": "ok",
+                "core_points": ["p"],
+                "actionable_steps_or_code": "c",
+                "structured_notes": "n",
+                "further_study": ["q"],
+            }
+
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            return "MOC"
+
+    stats = run_incremental(
+        cfg,
+        platform="youtube",
+        source=None,
+        adapter=_noop_adapter(),
+        provider=_FailMiddleProvider(),
+        transcriber=None,
+        limit=10,
+    )
+    assert stats["notes"] == 2
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    rows = {r[0]: r[1] for r in conn.execute("SELECT platform_id, note_status FROM items").fetchall()}
+    busy, _log_frames, _ckpt_frames = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+    conn.close()
+    assert rows == {"c1": "done", "c2": "failed", "c3": "done"}
+    assert busy == 0

@@ -317,7 +317,8 @@ def _analyze_pending(
         q += " ORDER BY rowid"
     q += " LIMIT ?"
     params.append(limit)
-    for row in conn.execute(q, params):
+    rows = conn.execute(q, params).fetchall()
+    for row in rows:
         item = _row_to_record(row)
         cp_file = checkpoint_path(cache_dir, item.platform.value, item.platform_id)
         try:
@@ -508,7 +509,8 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                 params += list(priority_ids)
             q += " LIMIT ?"
             params.append(limit)
-            for row in conn.execute(q, params):
+            asr_rows = conn.execute(q, params).fetchall()
+            for row in asr_rows:
                 item = _row_to_record(row)
                 try:
                     has_local_media = (
@@ -518,22 +520,29 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                     if not has_local_media:
                         item = adapter.download(item, media_dir)
                         conn.execute(
-                            "UPDATE items SET video_path=?, audio_path=? WHERE platform=? AND platform_id=?",
-                            (item.video_path, item.audio_path, platform, item.platform_id),
+                            "UPDATE items SET video_path=?, audio_path=?, updated_at=? WHERE platform=? AND platform_id=?",
+                            (item.video_path, item.audio_path, _now(), platform, item.platform_id),
                         )
+                        # 下载路径落盘后立即提交释放 SQLite 写锁，避免跨越耗时的字幕拉取/ASR 子进程持锁
+                        conn.commit()
                     tp = obtain_transcript(item, adapter=adapter, transcriber=transcriber, out_dir=transcript_dir)
                     nv = int(_check_transcript_density(tp.read_text(encoding="utf-8", errors="ignore")))
                     conn.execute(
                         "UPDATE items SET subtitle_path=?, transcript_path=?, asr_status='done', needs_visual=?, updated_at=? WHERE platform=? AND platform_id=?",
                         (item.subtitle_path, str(tp), nv, _now(), platform, item.platform_id),
                     )
+                    conn.commit()
                     stats["transcribed"] += 1
                 except Exception as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                     conn.execute(
                         "UPDATE items SET asr_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
                         (redact_secrets(str(e))[:200], _now(), platform, item.platform_id),
                     )
-                conn.commit()
+                    conn.commit()
 
             # 3) AI 笔记
             stats["notes"] = _analyze_pending(
