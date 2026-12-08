@@ -7,15 +7,28 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Install
-        run: pip install -e ".[test]"
-      - name: Run tests
-        run: pytest -q
-      - name: Secret scan
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -e ".[test]"
+      - name: Run pytest
+        # Windows 无符号链接权限环境下 test_h12 会按预期跳过（由 test_h12b 提供单元测试覆盖），-ra 如实呈现跳过原因
+        run: python -m pytest -ra
+      - name: Run selftest
+        run: python -m videokb selftest
+      - name: Run secret scan
         run: python scripts/secret_scan.py

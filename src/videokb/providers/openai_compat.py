@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from openai import (
@@ -29,6 +30,66 @@ from .base import (
 )
 
 DEFAULT_JSON_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
+
+_LEADING_OPEN_THINK_TOKEN_RE = re.compile(r"<think(?=$|[\s/>])", re.IGNORECASE)
+_LEADING_CLOSE_THINK_TOKEN_RE = re.compile(r"</think(?=$|[\s/>])", re.IGNORECASE)
+_EXACT_OPEN_THINK_RE = re.compile(r"<think>", re.IGNORECASE)
+_EXACT_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+
+
+def strip_leading_think_block(text: str) -> str:
+    """严格清理明确位于输出开头的前导 <think>...</think> 推理块。
+
+    规则：
+    - 若输出（忽略前导 UTF-8 BOM 与空白字符后）不以 <think / </think 标签开头，原样返回，
+      绝不全局删除正文 Markdown / JSON 中出现的 <think> 文本。
+    - 仅接受明确且唯一的精确前导 <think>...</think> 块。
+    - 未闭合、畸形标签（如 <think attr> / <think/> / <think）、前导孤立 </think>、
+      块内嵌套 <think>、紧随其后的重复 <think> 或孤立 </think>、以及清理后正文为空，
+      一律 fail-closed 抛出 ProviderSchemaError，绝不猜测或伪造输出。
+    """
+    if not text:
+        return text
+
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if not stripped:
+        return text
+
+    # 前导孤立闭合标签 -> fail-closed
+    if _LEADING_CLOSE_THINK_TOKEN_RE.match(stripped):
+        raise ProviderSchemaError("模型输出开头存在孤立或畸形的 </think> 闭合标签")
+
+    # 非前导 <think> 标签 -> 原样保留，绝不触碰正文
+    if not _LEADING_OPEN_THINK_TOKEN_RE.match(stripped):
+        return text
+
+    # 必须是精确的 <think> 起始标签（拒绝 <think attr>、<think >、<think/>、截断的 <think 等）
+    open_match = _EXACT_OPEN_THINK_RE.match(stripped)
+    if open_match is None:
+        raise ProviderSchemaError("模型输出开头存在畸形 <think> 起始标签")
+
+    after_open = stripped[open_match.end():]
+    close_match = _EXACT_CLOSE_THINK_RE.search(after_open)
+    if close_match is None:
+        raise ProviderSchemaError("模型输出包含未闭合的前导 <think> 推理块")
+
+    inner = after_open[:close_match.start()]
+    if _LEADING_OPEN_THINK_TOKEN_RE.search(inner) or _LEADING_CLOSE_THINK_TOKEN_RE.search(inner):
+        raise ProviderSchemaError("模型输出的前导 <think> 推理块包含嵌套或畸形 think 标签")
+
+    remainder = after_open[close_match.end():]
+    if not remainder.strip():
+        raise ProviderSchemaError("模型输出仅包含前导 <think> 推理块，缺少有效正文")
+
+    # 检查紧随闭合标签后的正文开头是否存在重复 <think> 或孤立 </think>
+    rem_stripped = remainder.lstrip(" \t\r\n")
+    if _LEADING_OPEN_THINK_TOKEN_RE.match(rem_stripped) or _LEADING_CLOSE_THINK_TOKEN_RE.match(rem_stripped):
+        raise ProviderSchemaError("模型输出在前导 <think> 块后仍存在重复或孤立的 think 标签")
+
+    # 仅移除紧随 </think> 的前导空行或同行水平空白，保留正文首行原有缩进（如代码块）
+    if re.match(r"^[ \t]*\r?\n", remainder):
+        return re.sub(r"^(?:[ \t]*\r?\n)+", "", remainder)
+    return remainder.lstrip(" \t")
 
 
 def _extract_retry_after(exc: Exception) -> float | None:
@@ -86,10 +147,13 @@ class OpenAICompatProvider(AIProvider):
             raise ProviderRequestError(str(e)) from e
         except Exception as e:
             raise ProviderRequestError(str(e)) from e
-        return resp.choices[0].message.content or ""
+        content = resp.choices[0].message.content or ""
+        return strip_leading_think_block(content)
 
     def structured_json(self, messages, *, temperature=0.2) -> dict:
         raw = self.chat(messages, temperature=temperature, response_format=DEFAULT_JSON_RESPONSE_FORMAT)
+        if not raw.strip():
+            raise ProviderSchemaError("结构化 JSON 解析失败: 模型返回空响应")
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as e:

@@ -8,9 +8,21 @@ from .obsidian import (
     sanitize_filename,
     write_note_safely,
 )
+from .validator import (
+    KNOWN_PLATFORMS,
+    NoteValidationIssue,
+    NoteValidationResult,
+    VaultValidationReport,
+    validate_note_file,
+    validate_note_text,
+    validate_vault,
+)
 
 __all__ = [
     "AI_START", "AI_END", "build_identity_map", "has_manual_lock",
     "parse_frontmatter", "parse_frontmatter_identity", "sanitize_filename",
     "write_note_safely",
+    "KNOWN_PLATFORMS", "NoteValidationIssue", "NoteValidationResult",
+    "VaultValidationReport", "validate_note_file", "validate_note_text",
+    "validate_vault",
 ]
