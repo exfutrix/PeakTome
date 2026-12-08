@@ -12,6 +12,7 @@ from videokb.knowledge.obsidian import (
     AI_START,
     _atomic_write,
     build_identity_map,
+    check_note_write_eligibility,
     has_manual_lock,
     parse_frontmatter,
     parse_frontmatter_identity,
@@ -558,3 +559,152 @@ def test_fsync_dir_posix_closes_dir_fd_on_fsync_failure(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="dir fsync boom"):
         obs._fsync_dir(tmp_path)
     assert closed == [98765]
+
+
+# ---- Batch 2.2-A：F-01 临时文件 .md.tmp 后缀与 F-05 已有笔记身份核验 ----
+
+
+def test_f01_atomic_write_uses_md_tmp_suffix_and_crash_leftover_ignored_by_vault_scans(tmp_path, monkeypatch):
+    """F-01: _atomic_write 使用 .md.tmp 后缀；模拟崩溃残留后不被扫描、身份映射、MOC 或 Validator 误认。"""
+    import tempfile as _tf
+    from videokb.ai.moc import collect_topic_notes
+    from videokb.knowledge.validator import validate_vault
+    from videokb.knowledge.vault_scan import iter_vault_markdown_files
+
+    vault = tmp_path / "vault"
+    note = vault / "01-AI与大模型" / "rag_vid1.md"
+    seen_tmp_names: list[str] = []
+    real_mkstemp = _tf.mkstemp
+
+    def _spy_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        seen_tmp_names.append(Path(name).name)
+        return fd, name
+
+    monkeypatch.setattr(_tf, "mkstemp", _spy_mkstemp)
+    assert write_note_safely(note, FM, "正常 AI 内容", vault_dir=vault) == "created"
+    assert len(seen_tmp_names) == 1
+    assert seen_tmp_names[0].startswith(".videokb_tmp_")
+    assert seen_tmp_names[0].endswith(".md.tmp")
+    assert not seen_tmp_names[0].endswith(".md")
+
+    # 模拟进程在 os.replace 前被硬杀后残留的同目录 .md.tmp 临时文件（含完整同身份 Frontmatter）
+    leftover = note.parent / ".videokb_tmp_crash_leftover.md.tmp"
+    leftover.write_text(note.read_text(encoding="utf-8"), encoding="utf-8")
+
+    assert iter_vault_markdown_files(vault) == [note]
+    imap = build_identity_map(vault)
+    assert imap == {("youtube", "vid_bom_01"): [note]}
+    assert len(collect_topic_notes(vault, "RAG", min_notes=1)) == 1
+    report = validate_vault(vault)
+    assert report.ok is True
+    assert report.identity_conflicts == ()
+
+
+def test_f05_write_note_safely_rejects_identity_mismatch_and_invalid_identity(tmp_path):
+    """F-05: 刷新 AI Zone 前必须严格验证已有笔记 Frontmatter 身份，拒绝跨视频覆盖、缺失、损坏与冲突。"""
+    vault = tmp_path / "vault"
+    note = vault / "01-AI与大模型" / "collision.md"
+
+    # 1. 创建视频 A 的笔记
+    fm_a = {**FM, "platform": "youtube", "platform_id": "vid_A_123456"}
+    assert write_note_safely(note, fm_a, "视频 A 正文", vault_dir=vault) == "created"
+    bytes_a = note.read_bytes()
+
+    # 同平台不同 ID 试图刷新 -> skipped_identity_mismatch，原文件字节不变
+    fm_b = {**FM, "platform": "youtube", "platform_id": "vid_B_123456"}
+    assert (
+        check_note_write_eligibility(
+            note,
+            vault_dir=vault,
+            expected_platform="youtube",
+            expected_platform_id="vid_B_123456",
+            allow_update_ai_zone=True,
+        )
+        == "skipped_identity_mismatch"
+    )
+    assert write_note_safely(note, fm_b, "视频 B 覆盖", allow_update_ai_zone=True, vault_dir=vault) == "skipped_identity_mismatch"
+    assert note.read_bytes() == bytes_a
+
+    # 不同平台同 ID 试图刷新 -> skipped_identity_mismatch
+    fm_other_plat = {**FM, "platform": "bilibili", "platform_id": "vid_A_123456"}
+    assert write_note_safely(note, fm_other_plat, "B站覆盖", allow_update_ai_zone=True, vault_dir=vault) == "skipped_identity_mismatch"
+    assert note.read_bytes() == bytes_a
+
+    # 相同身份正常更新
+    assert write_note_safely(note, fm_a, "视频 A 二版", allow_update_ai_zone=True, vault_dir=vault) == "updated_ai_zone"
+    assert "视频 A 二版" in note.read_text(encoding="utf-8")
+
+    # 2. 合法历史 douyin_id 兼容：仅当目标为 douyin + 同 ID 时放行，否则拒绝
+    legacy_note = vault / "01-AI与大模型" / "legacy_douyin.md"
+    legacy_raw = (
+        "---\n"
+        'douyin_id: "7000000000000000002"\n'
+        "title: 历史抖音笔记\n"
+        "manual_lock: false\n"
+        "---\n\n"
+        f"{AI_START}\n旧抖音摘要\n{AI_END}\n\n人工记录\n"
+    )
+    legacy_note.write_text(legacy_raw, encoding="utf-8")
+
+    fm_wrong_dy = {**FM, "platform": "douyin", "platform_id": "7000000000000000009"}
+    assert write_note_safely(legacy_note, fm_wrong_dy, "错抖音", allow_update_ai_zone=True, vault_dir=vault) == "skipped_identity_mismatch"
+    assert legacy_note.read_text(encoding="utf-8") == legacy_raw
+
+    fm_wrong_plat = {**FM, "platform": "youtube", "platform_id": "7000000000000000002"}
+    assert write_note_safely(legacy_note, fm_wrong_plat, "错平台", allow_update_ai_zone=True, vault_dir=vault) == "skipped_identity_mismatch"
+    assert legacy_note.read_text(encoding="utf-8") == legacy_raw
+
+    fm_ok_dy = {**FM, "platform": "douyin", "platform_id": "7000000000000000002"}
+    assert write_note_safely(legacy_note, fm_ok_dy, "新抖音摘要", allow_update_ai_zone=True, vault_dir=vault) == "updated_ai_zone"
+    updated_legacy = legacy_note.read_text(encoding="utf-8")
+    assert "新抖音摘要" in updated_legacy
+    assert "人工记录" in updated_legacy
+
+
+@pytest.mark.parametrize(
+    "case_name,raw_content",
+    [
+        ("no_frontmatter", f"# 纯手工笔记\n{AI_START}\n旧\n{AI_END}\n"),
+        ("broken_yaml", f'---\ntitle: "未闭合引号\nplatform: youtube\nplatform_id: vid_bom_01\n---\n{AI_START}\n旧\n{AI_END}\n'),
+        ("missing_identity", f"---\ntitle: 无身份\nmanual_lock: false\n---\n{AI_START}\n旧\n{AI_END}\n"),
+        ("partial_identity_only_platform", f"---\nplatform: youtube\n---\n{AI_START}\n旧\n{AI_END}\n"),
+        ("invalid_type_list", f"---\nplatform: youtube\nplatform_id: \n  - vid_bom_01\n---\n{AI_START}\n旧\n{AI_END}\n"),
+        ("invalid_type_bool", f"---\nplatform: true\nplatform_id: vid_bom_01\n---\n{AI_START}\n旧\n{AI_END}\n"),
+        (
+            "conflicting_modern_and_douyin_id",
+            f'---\nplatform: youtube\nplatform_id: vid_bom_01\ndouyin_id: "7000000000000000002"\n---\n{AI_START}\n旧\n{AI_END}\n',
+        ),
+    ],
+)
+def test_f05_invalid_or_unparseable_identity_fails_closed(tmp_path, case_name, raw_content):
+    """F-05: 缺少 Frontmatter、YAML 损坏、字段类型非法或新旧身份冲突均必须 fail-closed 拒绝覆写。"""
+    vault = tmp_path / "vault"
+    p = vault / "01-AI与大模型" / f"{case_name}.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(raw_content, encoding="utf-8")
+    before = p.read_bytes()
+
+    assert (
+        check_note_write_eligibility(
+            p,
+            vault_dir=vault,
+            expected_platform=FM["platform"],
+            expected_platform_id=FM["platform_id"],
+            allow_update_ai_zone=True,
+        )
+        == "skipped_invalid_identity"
+    )
+    assert write_note_safely(p, FM, "试图覆盖", allow_update_ai_zone=True, vault_dir=vault) == "skipped_invalid_identity"
+    assert p.read_bytes() == before
+
+
+def test_f05_manual_lock_precedes_identity_and_marker_checks(tmp_path):
+    """manual_lock: true 即使目标身份不匹配也必须优先返回 skipped_locked 且原文件不变。"""
+    vault = tmp_path / "vault"
+    p = vault / "locked_other.md"
+    vault.mkdir(parents=True)
+    raw = f"---\nplatform: youtube\nplatform_id: other_vid\nmanual_lock: true\n---\n{AI_START}\n旧\n{AI_END}\n"
+    p.write_text(raw, encoding="utf-8")
+    assert write_note_safely(p, FM, "试图覆盖", allow_update_ai_zone=True, vault_dir=vault) == "skipped_locked"
+    assert p.read_text(encoding="utf-8") == raw

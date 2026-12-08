@@ -164,6 +164,10 @@ def _skip_write_error_message(write_result: str) -> str:
         return "跳过写入(skipped_invalid_markers): 笔记 AI-SYNC 标记异常（缺失单侧、重复、倒序或畸形），未覆盖人工正文"
     if write_result == "skipped_unsafe_path":
         return "跳过写入(skipped_unsafe_path): 目标笔记路径位于隐藏目录、符号链接或 Vault 根目录之外，已安全拒绝写入"
+    if write_result == "skipped_identity_mismatch":
+        return "跳过写入(skipped_identity_mismatch): 目标路径已有其他视频的笔记（platform/platform_id 不匹配），已安全拒绝覆盖"
+    if write_result == "skipped_invalid_identity":
+        return "跳过写入(skipped_invalid_identity): 目标笔记缺少合法 Frontmatter 身份或身份存在冲突/损坏，已安全拒绝覆盖"
     return f"跳过写入: {write_result}"
 
 

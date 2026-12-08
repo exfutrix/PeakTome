@@ -136,7 +136,7 @@ def _atomic_write(path: Path, text: str) -> None:
     - 替换后失败（os.replace 已成功，仅后续 POSIX 父目录 _fsync_dir 失败）：
       新内容已原子替换成为目标文件，但目录项断电持久化未获确认，异常仍向上抛出通知调用方。
     """
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".videokb_tmp_", suffix=".md")
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".videokb_tmp_", suffix=".md.tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = -1
@@ -178,6 +178,128 @@ def _validate_ai_sync_markers(existing: str) -> tuple[str, int, int]:
     return "ok", start_idx, end_idx
 
 
+def _valid_identity_scalar(value: Any) -> str | None:
+    """校验 Frontmatter 身份字段必须为非空标量（拒绝 bool/list/dict/空串）。"""
+    if value is None or isinstance(value, (bool, list, dict, set, tuple)):
+        return None
+    if not isinstance(value, (str, int, float)):
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _verify_existing_note_identity(
+    existing_text: str,
+    expected_platform: str,
+    expected_platform_id: str,
+) -> str:
+    """严格校验已有笔记 Frontmatter 身份是否与目标匹配（fail-closed，不做损坏 YAML 正则兜底覆写）。
+
+    返回：
+    - 'ok'：合法 Frontmatter 且 (platform, platform_id) 或合法历史 douyin_id 与目标完全一致。
+    - 'skipped_invalid_identity'：缺少 Frontmatter、YAML 损坏、字段类型非法、身份缺失或新旧身份冲突。
+    - 'skipped_identity_mismatch'：已有笔记身份合法但属于其他视频/条目。
+    """
+    exp_p = _valid_identity_scalar(expected_platform)
+    exp_id = _valid_identity_scalar(expected_platform_id)
+    if exp_p is None or exp_id is None:
+        return "skipped_invalid_identity"
+
+    fm_match = _FRONTMATTER_RE.match(existing_text)
+    if not fm_match:
+        return "skipped_invalid_identity"
+    try:
+        data = yaml.safe_load(fm_match.group(1))
+    except yaml.YAMLError:
+        return "skipped_invalid_identity"
+    if not isinstance(data, dict):
+        return "skipped_invalid_identity"
+
+    has_platform = "platform" in data and data["platform"] is not None
+    has_pid = "platform_id" in data and data["platform_id"] is not None
+    has_douyin = "douyin_id" in data and data["douyin_id"] is not None
+
+    modern_identity: tuple[str, str] | None = None
+    if has_platform or has_pid:
+        if not (has_platform and has_pid):
+            return "skipped_invalid_identity"
+        cur_p = _valid_identity_scalar(data["platform"])
+        cur_id = _valid_identity_scalar(data["platform_id"])
+        if cur_p is None or cur_id is None:
+            return "skipped_invalid_identity"
+        modern_identity = (cur_p, cur_id)
+
+    legacy_identity: tuple[str, str] | None = None
+    if has_douyin:
+        leg_id = _valid_identity_scalar(data["douyin_id"])
+        if leg_id is None:
+            return "skipped_invalid_identity"
+        legacy_identity = ("douyin", leg_id)
+
+    if modern_identity is not None and legacy_identity is not None:
+        if modern_identity != legacy_identity:
+            return "skipped_invalid_identity"
+
+    resolved_identity = modern_identity or legacy_identity
+    if resolved_identity is None:
+        return "skipped_invalid_identity"
+
+    if resolved_identity != (exp_p, exp_id):
+        return "skipped_identity_mismatch"
+    return "ok"
+
+
+def check_note_write_eligibility(
+    note_path: Path,
+    *,
+    vault_dir: Path,
+    expected_platform: str,
+    expected_platform_id: str,
+    allow_update_ai_zone: bool = False,
+) -> str:
+    """只读预检目标笔记路径的写入资格（与 write_note_safely 共享同一安全与身份契约）。
+
+    返回 'ok' 或具体跳过码：
+    - 'skipped_unsafe_path' / 'skipped_locked' / 'skipped_exists'
+    - 'skipped_identity_mismatch' / 'skipped_invalid_identity'
+    - 'skipped_no_markers' / 'skipped_invalid_markers'
+    """
+    if vault_dir is None:
+        raise TypeError("check_note_write_eligibility() requires a non-None 'vault_dir' path")
+    if isinstance(vault_dir, str) and not vault_dir.strip():
+        raise ValueError("check_note_write_eligibility() requires a non-empty 'vault_dir' path")
+    vault_root = Path(vault_dir)
+
+    ok, _ = validate_vault_note_target(vault_root, note_path)
+    if not ok:
+        return "skipped_unsafe_path"
+
+    p = Path(note_path)
+    if not p.exists():
+        return "ok"
+    if not p.is_file():
+        return "skipped_unsafe_path"
+
+    try:
+        existing = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return "skipped_invalid_identity"
+
+    if has_manual_lock(existing):
+        return "skipped_locked"
+    if not allow_update_ai_zone:
+        return "skipped_exists"
+
+    id_status = _verify_existing_note_identity(existing, expected_platform, expected_platform_id)
+    if id_status != "ok":
+        return id_status
+
+    marker_status, _, _ = _validate_ai_sync_markers(existing)
+    if marker_status != "ok":
+        return marker_status
+    return "ok"
+
+
 def write_note_safely(
     note_path: Path,
     frontmatter: dict[str, Any],
@@ -195,7 +317,9 @@ def write_note_safely(
     - 文件不存在：创建完整文档（YAML + AI-SYNC 区块 + 独立人工批注区）。
     - 存在且 manual_lock: true：绝对跳过，返回 'skipped_locked'。
     - 存在且未开 allow_update_ai_zone：跳过，返回 'skipped_exists'。
-    - 开 allow_update_ai_zone 且未加锁：仅在恰好存在 1 对顺序合法的 AI-SYNC 标记时替换该区块，
+    - 开 allow_update_ai_zone 且未加锁：先严格校验已有笔记 Frontmatter 身份（支持合法历史 `douyin_id`）
+      与目标 `(platform, platform_id)` 一致，缺失/损坏/类型非法/冲突返回 'skipped_invalid_identity'，
+      不匹配返回 'skipped_identity_mismatch'；再仅在恰好存在 1 对顺序合法的 AI-SYNC 标记时替换该区块，
       返回 'updated_ai_zone'；缺失标记返回 'skipped_no_markers'，重复/倒序/畸形标记返回 'skipped_invalid_markers'。
     """
     if vault_dir is None:
@@ -209,14 +333,24 @@ def write_note_safely(
         return "skipped_unsafe_path"
 
     note_path = Path(note_path)
-    note_path.parent.mkdir(parents=True, exist_ok=True)
-
     if note_path.exists():
-        existing = note_path.read_text(encoding="utf-8")
+        if not note_path.is_file():
+            return "skipped_unsafe_path"
+        try:
+            existing = note_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return "skipped_invalid_identity"
         if has_manual_lock(existing):
             return "skipped_locked"
         if not allow_update_ai_zone:
             return "skipped_exists"
+        id_status = _verify_existing_note_identity(
+            existing,
+            frontmatter.get("platform", ""),
+            frontmatter.get("platform_id", ""),
+        )
+        if id_status != "ok":
+            return id_status
         status, start_idx, end_idx = _validate_ai_sync_markers(existing)
         if status != "ok":
             return status
@@ -227,6 +361,8 @@ def write_note_safely(
         )
         _atomic_write(note_path, replaced)
         return "updated_ai_zone"
+
+    note_path.parent.mkdir(parents=True, exist_ok=True)
 
     frontmatter_dict = {
         "platform": frontmatter["platform"],
