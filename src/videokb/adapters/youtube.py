@@ -36,11 +36,21 @@ class YouTubeAdapter(YtDlpAdapterBase):
             return []
         st = _coerce_source_type(source_type, SourceType.CHANNEL)
         info = ytdlp.extract_info(source, flat=True)
+        if not isinstance(info, dict):
+            return []
         entries = info.get("entries")
-        if entries:
-            return [self._info_to_record(e, st) for e in entries if e]
+        if entries is not None:
+            records: list[VideoRecord] = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                rec = self._info_to_record(e, st)
+                if rec.platform_id:
+                    records.append(rec)
+            return records
         # 单条视频链接
-        return [self._info_to_record(info, SourceType.MANUAL)]
+        rec = self._info_to_record(info, SourceType.MANUAL)
+        return [rec] if rec.platform_id else []
 
     def download(self, item: VideoRecord, dest_dir: Path, *, audio_only: bool = True) -> VideoRecord:
         return super().download(item, dest_dir, audio_only=audio_only)

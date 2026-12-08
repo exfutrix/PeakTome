@@ -81,17 +81,42 @@ def _run_python(code: str, *args: str, timeout: float = 20.0) -> subprocess.Comp
     )
 
 
-def _wait_ready_and_kill(proc: subprocess.Popen[str], expected_prefix: str = "READY") -> str:
+def _readline_with_timeout(proc: subprocess.Popen[str], timeout: float = 15.0) -> str:
+    """跨平台带超时的子进程单行同步信号读取，避免子进程异常时无限阻塞。"""
     assert proc.stdout is not None
-    line = proc.stdout.readline().strip()
-    if not line.startswith(expected_prefix):
-        stderr = proc.stderr.read() if proc.stderr else ""
+    result: list[str] = []
+    errors: list[BaseException] = []
+
+    def _reader() -> None:
+        try:
+            result.append(proc.stdout.readline())
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
         proc.kill()
         proc.wait(timeout=5)
-        raise AssertionError(f"子进程未按预期到达同步点({expected_prefix})，实际={line!r}，stderr={stderr}")
-    proc.kill()
-    proc.wait(timeout=10)
-    return line
+        raise TimeoutError(f"子进程在 {timeout}s 内未输出预期同步信号")
+    if errors:
+        raise errors[0]
+    return result[0].strip() if result else ""
+
+
+def _wait_ready_and_kill(proc: subprocess.Popen[str], expected_prefix: str = "READY", timeout: float = 15.0) -> str:
+    assert proc.stdout is not None
+    try:
+        line = _readline_with_timeout(proc, timeout=timeout)
+        if not line.startswith(expected_prefix):
+            stderr = proc.stderr.read() if proc.stderr else ""
+            raise AssertionError(f"子进程未按预期到达同步点({expected_prefix})，实际={line!r}，stderr={stderr}")
+        return line
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
 
 
 def _seed_items(db_path: Path, ids: list[str]) -> None:
@@ -578,16 +603,16 @@ print("READY_READER", flush=True)
 time.sleep(60)
 """
     proc = _spawn_python(reader_code, str(db_path))
-    assert proc.stdout is not None
-    assert proc.stdout.readline().strip() == "READY_READER"
     try:
+        assert _readline_with_timeout(proc, timeout=15.0) == "READY_READER"
         with pytest.raises(RestoreLockError, match="占用"):
             restore_database(bak.backup_path, db_path, confirm=True)
         # 原库毫发无损，无残留 Journal
         assert _read_ids(db_path) == ["r1", "r2"]
         assert not restore_journal_path(db_path).exists()
     finally:
-        proc.kill()
+        if proc.poll() is None:
+            proc.kill()
         proc.wait(timeout=10)
 
     # 外部只读进程结束后，恢复立即成功
@@ -619,13 +644,13 @@ with DatabaseMaintenanceLock(db_path, operation=op, mode=mode):
 """
     # (a) 子进程持有共享普通操作锁 (incremental) -> 恢复独占锁必须拒绝；被强杀后无需删锁文件立即释放
     p_inc = _spawn_python(holder_code, str(db_path), "incremental", "shared")
-    assert p_inc.stdout is not None
-    assert p_inc.stdout.readline().strip() == "LOCK_HELD"
     try:
+        assert _readline_with_timeout(p_inc, timeout=15.0) == "LOCK_HELD"
         with pytest.raises(RestoreLockError, match="incremental"):
             restore_database(bak.backup_path, db_path, confirm=True)
     finally:
-        p_inc.kill()
+        if p_inc.poll() is None:
+            p_inc.kill()
         p_inc.wait(timeout=10)
 
     # 不删除锁文件，直接恢复必须成功
@@ -635,8 +660,6 @@ with DatabaseMaintenanceLock(db_path, operation=op, mode=mode):
 
     # (b) 子进程 1 持有独占维护锁 -> 子进程 2 尝试获取独占锁和共享锁均失败；强杀子进程 1 后子进程 2 立即成功
     p1 = _spawn_python(holder_code, str(db_path), "restore", "exclusive")
-    assert p1.stdout is not None
-    assert p1.stdout.readline().strip() == "LOCK_HELD"
 
     try_lock_code = """
 import sys
@@ -654,6 +677,7 @@ except RestoreLockError as e:
     sys.exit(2)
 """
     try:
+        assert _readline_with_timeout(p1, timeout=15.0) == "LOCK_HELD"
         r_ex = _run_python(try_lock_code, str(db_path), "exclusive")
         assert r_ex.returncode == 2 and "BLOCKED:" in r_ex.stdout
 
@@ -664,7 +688,8 @@ except RestoreLockError as e:
         with pytest.raises(RestoreLockError):
             migrate_old_videos(db_path, db_path)
     finally:
-        p1.kill()
+        if p1.poll() is None:
+            p1.kill()
         p1.wait(timeout=10)
 
     # 不手工删除锁文件，子进程 2 立即获取独占锁成功
@@ -747,6 +772,7 @@ def test_h10_online_backup_concurrent_short_writes_consistent(tmp_path):
     _seed_items(db_path, [f"init_{i:03d}" for i in range(40)])
 
     stop_evt = threading.Event()
+    started_evt = threading.Event()
     write_errors: list[Exception] = []
     written = {"n": 0}
 
@@ -758,16 +784,19 @@ def test_h10_online_backup_concurrent_short_writes_consistent(tmp_path):
             while not stop_evt.is_set() and idx < 40:
                 upsert_item(c, {"platform": "youtube", "platform_id": f"w_{idx:03d}", "title": f"并发写_{idx}"})
                 written["n"] += 1
+                started_evt.set()
                 idx += 1
                 time.sleep(0.002)
         except Exception as e:
             write_errors.append(e)
+            started_evt.set()
         finally:
             c.close()
 
     t = threading.Thread(target=_writer, daemon=True)
     t.start()
     try:
+        assert started_evt.wait(timeout=5.0), "并发写线程未在预期时间内启动"
         res = backup_database(db_path, pages_per_step=1, sleep_secs=0.003)
     finally:
         stop_evt.set()
@@ -1036,14 +1065,14 @@ with DatabaseMaintenanceLock(Path(sys.argv[1]), operation="list", mode="shared")
     time.sleep(60)
 """
     holder = _spawn_python(holder_code, str(cfg.db_path))
-    assert holder.stdout is not None
-    assert holder.stdout.readline().strip() == "LOCK_HELD"
     try:
+        assert _readline_with_timeout(holder, timeout=15.0) == "LOCK_HELD"
         assert cli_main(["recover-restore"]) == 1
         assert "回滚中止" in capsys.readouterr().err
         assert jpath.exists()
     finally:
-        holder.kill()
+        if holder.poll() is None:
+            holder.kill()
         holder.wait(timeout=10)
 
     # (d) 锁释放后执行 recover-restore：成功回滚到原状态 ["v1", "v2"] 并清理 Journal
@@ -1675,7 +1704,6 @@ print(f"A_DONE:{res.sha256}", flush=True)
         env=_subproc_env(),
     )
     assert proc_a.stdout is not None and proc_a.stdin is not None
-    assert proc_a.stdout.readline().strip() == "A_IN_OVERWRITE"
 
     # 进程 B 同时对同一目标执行 overwrite=True -> 必须被独占内核锁立即拒绝
     proc_b_code = """
@@ -1692,13 +1720,22 @@ except RestoreLockError as e:
     sys.exit(2)
 """
     try:
+        assert _readline_with_timeout(proc_a, timeout=15.0) == "A_IN_OVERWRITE"
         res_b = _run_python(proc_b_code, str(db_path), str(target_bak))
         assert res_b.returncode == 2
         assert "B_LOCKED:" in res_b.stdout
     finally:
-        proc_a.stdin.write("go\n")
-        proc_a.stdin.flush()
-        out_a, err_a = proc_a.communicate(timeout=15)
+        if proc_a.poll() is None:
+            try:
+                proc_a.stdin.write("go\n")
+                proc_a.stdin.flush()
+            except OSError:
+                pass
+        try:
+            out_a, err_a = proc_a.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc_a.kill()
+            out_a, err_a = proc_a.communicate(timeout=5)
 
     assert proc_a.returncode == 0, f"进程 A 失败: stdout={out_a} stderr={err_a}"
     a_sha = [line.split(":", 1)[1] for line in out_a.splitlines() if line.startswith("A_DONE:")][0]
@@ -1714,30 +1751,6 @@ except RestoreLockError as e:
 # =============================================================================
 # 29. Batch 4.1.2 T6: 独立子进程 backup（原子提交后持共享锁）与 cleanup_stale_backup_temps 并发测试
 # =============================================================================
-def _readline_with_timeout(proc: subprocess.Popen[str], timeout: float) -> str:
-    """跨平台带超时的子进程单行同步信号读取，避免子进程异常时无限阻塞。"""
-    assert proc.stdout is not None
-    result: list[str] = []
-    errors: list[BaseException] = []
-
-    def _reader() -> None:
-        try:
-            result.append(proc.stdout.readline())
-        except BaseException as exc:  # pragma: no cover
-            errors.append(exc)
-
-    reader = threading.Thread(target=_reader, daemon=True)
-    reader.start()
-    reader.join(timeout)
-    if reader.is_alive():
-        proc.kill()
-        proc.wait(timeout=5)
-        raise TimeoutError(f"子进程在 {timeout}s 内未输出预期同步信号")
-    if errors:
-        raise errors[0]
-    return result[0].strip() if result else ""
-
-
 def test_h25_t6_cleanup_concurrent_with_real_slow_backup_subprocess(tmp_path):
     db_path = tmp_path / "archive" / "sync_state.db"
     bdir = tmp_path / "archive" / "backups"

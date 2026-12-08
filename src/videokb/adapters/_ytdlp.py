@@ -15,22 +15,40 @@ def _coerce_source_type(value: str, default: SourceType) -> SourceType:
         return default
 
 
+def _safe_duration(value: object) -> int:
+    """安全解析视频时长为非负整数秒；空值、布尔、非法字符串或负值统一归零。"""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        secs = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return secs if secs >= 0 else 0
+
+
 class YtDlpAdapterBase(PlatformAdapter):
     """子类需实现 extract_id / _video_url / collect；其余已通用。"""
 
     def _info_to_record(self, info: dict, source_type: SourceType = SourceType.MANUAL) -> VideoRecord:
+        pid = str(info.get("id") or "").strip()
         ud = info.get("upload_date") or ""
         publish = f"{ud[0:4]}-{ud[4:6]}-{ud[6:8]}" if isinstance(ud, str) and len(ud) == 8 else ""
+        raw_url = info.get("webpage_url") or info.get("original_url") or info.get("url") or ""
+        raw_url = raw_url.strip() if isinstance(raw_url, str) else ""
+        if raw_url and raw_url.lower().startswith(("http://", "https://")):
+            resolved_url = raw_url
+        else:
+            resolved_url = self._video_url(pid) if pid else ""
         return VideoRecord(
             platform=self.platform,
-            platform_id=str(info.get("id") or ""),
-            title=info.get("title") or "",
-            author=info.get("uploader") or info.get("uploader_id") or "",
-            channel=info.get("channel") or info.get("channel_id") or "",
-            description=info.get("description") or "",
-            url=info.get("webpage_url") or info.get("original_url") or "",
+            platform_id=pid,
+            title=str(info.get("title") or ""),
+            author=str(info.get("uploader") or info.get("uploader_id") or ""),
+            channel=str(info.get("channel") or info.get("channel_id") or ""),
+            description=str(info.get("description") or ""),
+            url=resolved_url,
             publish_time=publish,
-            duration=int(info.get("duration") or 0),
+            duration=_safe_duration(info.get("duration")),
             source_type=source_type,
         )
 

@@ -274,7 +274,9 @@ def main(argv=None) -> int:
         if args.cmd == "add":
             add_outcome: dict = {}
             result = run_add(cfg, args.url, queue_only=args.queue_only, limit=args.limit, _outcome=add_outcome)
-            print(f"已导入 {result['imported']} 条（平台 {result['platform']}）；生成笔记 {result.get('notes', 0)} 篇")
+            matched = result.get("matched", result["imported"])
+            dup_note = f"（已存在 {matched - result['imported']} 条）" if matched > result["imported"] else ""
+            print(f"已导入 {result['imported']} 条{dup_note}（平台 {result['platform']}）；生成笔记 {result.get('notes', 0)} 篇")
             if add_outcome.get("asr_failed", 0) > 0 or add_outcome.get("note_failed", 0) > 0 or add_outcome.get("aborted"):
                 print(
                     f"警告：导入处理存在失败任务（转写失败 {add_outcome.get('asr_failed', 0)}，笔记失败 {add_outcome.get('note_failed', 0)}），请运行 videokb failures 查看详情。",

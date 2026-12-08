@@ -321,3 +321,25 @@ def test_wave0b_cli_broken_env_selftest_doctor_and_normal_commands(tmp_path, mon
     assert leaked_token not in out_red.err
     assert "***" in out_red.err
 
+
+def test_wave0e_cli_add_iesdouyin_and_duplicate_message(tmp_path, monkeypatch, capsys):
+    cfg = _make_cfg(tmp_path)
+    monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+
+    # 1) iesdouyin.com 短链/分享链被正确识别为抖音并输出中文拒绝提示
+    rc_ies = cli_mod.main(["add", "https://www.iesdouyin.com/share/video/7000000000000000001/"])
+    out_ies = capsys.readouterr()
+    assert rc_ies == 1
+    assert "Traceback" not in out_ies.err
+    assert "抖音" in out_ies.err
+
+    # 2) 重复 URL 返回 imported=0, matched=1 时准确提示“已存在 1 条”
+    monkeypatch.setattr(
+        cli_mod,
+        "run_add",
+        lambda *a, **k: {"platform": "youtube", "imported": 0, "matched": 1, "collected": 0, "transcribed": 0, "notes": 0},
+    )
+    rc_dup = cli_mod.main(["add", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+    out_dup = capsys.readouterr()
+    assert rc_dup == 0
+    assert "已导入 0 条（已存在 1 条）" in out_dup.out

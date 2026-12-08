@@ -117,6 +117,7 @@ def test_03_concurrent_reads_during_backup(tmp_path):
     _seed_items(db_path, [f"v{i:03d}" for i in range(60)])
 
     stop_evt = threading.Event()
+    started_evt = threading.Event()
     read_errors: list[Exception] = []
     read_count = {"n": 0}
 
@@ -128,15 +129,18 @@ def test_03_concurrent_reads_during_backup(tmp_path):
                 cnt = c.execute("SELECT COUNT(*) FROM items").fetchone()[0]
                 assert cnt == 60
                 read_count["n"] += 1
+                started_evt.set()
                 time.sleep(0.002)
         except Exception as e:
             read_errors.append(e)
+            started_evt.set()
         finally:
             c.close()
 
     t = threading.Thread(target=_reader, daemon=True)
     t.start()
     try:
+        assert started_evt.wait(timeout=5.0), "并发读线程未在预期时间内启动"
         # 故意使用较小 pages_per_step 制造多步并发窗口
         res = backup_database(db_path, pages_per_step=1, sleep_secs=0.005)
         assert res.item_count == 60

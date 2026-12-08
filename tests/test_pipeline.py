@@ -913,3 +913,178 @@ def test_wave0c_empty_asr_never_marked_done_and_retry_asr_recovers(tmp_path):
     conn.close()
     assert row2 == ("done", "done", "")
 
+
+def test_wave0e_only_ids_empty_and_single_add_strict_isolation(tmp_path, monkeypatch):
+    """Wave 0-E (NEW-P1-04): only_ids=[] 严格 0 处理；run_add 严格隔离历史队列；重复 URL 不误计导入数；iesdouyin 识别。"""
+    import sqlite3
+    from pathlib import Path
+    import videokb.pipeline as pl
+    from videokb.models import Platform, VideoRecord
+    from videokb.pipeline import detect_platform, run_add, run_incremental
+
+    # 1) iesdouyin.com 识别为 douyin，并在 run_add 中拒绝 URL 导入
+    assert detect_platform("https://www.iesdouyin.com/share/video/7000000000000000001/") == "douyin"
+    cfg = _cfg(tmp_path)
+    with pytest.raises(ValueError, match="抖音|URL"):
+        run_add(cfg, "https://www.iesdouyin.com/share/video/7000000000000000001/")
+
+    # 2) 预置 5 条历史 pending（3 条待 ASR + 2 条待 Note）
+    conn = init_db(cfg.db_path)
+    for idx in range(1, 4):
+        upsert_item(conn, {
+            "platform": "youtube",
+            "platform_id": f"old_asr_{idx}",
+            "title": f"历史待转写_{idx}",
+            "asr_status": "pending",
+            "note_status": "pending",
+        })
+    for idx in range(1, 3):
+        srt_old = cfg.archive_dir / "transcripts" / f"old_note_{idx}.srt"
+        srt_old.parent.mkdir(parents=True, exist_ok=True)
+        srt_old.write_text("1\n00:00:00,000 --> 00:00:02,000\n历史待分析字幕内容\n", encoding="utf-8")
+        upsert_item(conn, {
+            "platform": "youtube",
+            "platform_id": f"old_note_{idx}",
+            "title": f"历史待笔记_{idx}",
+            "asr_status": "done",
+            "note_status": "pending",
+            "transcript_path": str(srt_old),
+        })
+    conn.close()
+
+    # 3) only_ids=[] 必须处理 0 条，绝不退化为全队列，也不需要 LLM_API_KEY
+    class _ForbiddenAdapter:
+        def collect(self, source, source_type="favorite"):
+            raise AssertionError("only_ids=[] 时不应调用 collect")
+
+        def download(self, item, dest_dir):
+            raise AssertionError("only_ids=[] 时不应调用 download")
+
+        def fetch_subtitles(self, item, dest_dir):
+            raise AssertionError("only_ids=[] 时不应调用 fetch_subtitles")
+
+    class _ForbiddenProvider:
+        name = "forbidden"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            raise AssertionError("only_ids=[] 时不应调用 LLM")
+
+    zero_stats = run_incremental(
+        cfg,
+        platform="youtube",
+        source=None,
+        limit=10,
+        only_ids=[],
+        adapter=_ForbiddenAdapter(),
+        provider=_ForbiddenProvider(),
+    )
+    assert zero_stats == {"collected": 0, "transcribed": 0, "notes": 0}
+
+    # 4) 单条 run_add(limit=10) 仅处理新导入的 1 条，历史 5 条 100% 不被触碰
+    downloaded_ids: list[str] = []
+    llm_titles: list[str] = []
+
+    class _ScopedYTAdapter:
+        def collect(self, source, source_type="manual"):
+            if not source:
+                return []
+            if "playlist" in source:
+                return [
+                    VideoRecord(platform=Platform.YOUTUBE, platform_id=f"pl_vid_{i}", title=f"列表视频{i}", url=f"https://www.youtube.com/watch?v=pl_vid_{i}")
+                    for i in range(1, 6)
+                ]
+            return [
+                VideoRecord(platform=Platform.YOUTUBE, platform_id="single_new_1", title="单条新视频", url=source)
+            ]
+
+        def fetch_subtitles(self, item, dest_dir: Path):
+            p = dest_dir / "youtube" / f"{item.platform_id}.zh-CN.srt"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"1\n00:00:01,000 --> 00:00:03,000\n视频 {item.platform_id} 的官方字幕正文内容\n", encoding="utf-8")
+            return p
+
+        def download(self, item, dest_dir: Path):
+            downloaded_ids.append(item.platform_id)
+            return item
+
+    class _TrackingProvider:
+        name = "mock"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            llm_titles.append(messages[-1]["content"])
+            return {
+                "category": "AI与大模型",
+                "tags": ["RAG"],
+                "one_line_takeaway": "ok",
+                "core_points": ["p1"],
+                "actionable_steps_or_code": "steps",
+                "structured_notes": "notes",
+                "further_study": ["q1"],
+            }
+
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            return "MOC"
+
+    monkeypatch.setattr(pl, "get_adapter", lambda _p: _ScopedYTAdapter())
+    res_single = run_add(
+        cfg,
+        "https://www.youtube.com/watch?v=single_new_1",
+        limit=10,
+        provider=_TrackingProvider(),
+    )
+    assert res_single["platform"] == "youtube"
+    assert res_single["imported"] == 1
+    assert res_single["matched"] == 1
+    assert res_single["transcribed"] == 1
+    assert res_single["notes"] == 1
+    assert downloaded_ids == []
+    assert len(llm_titles) == 1 and "单条新视频" in llm_titles[0]
+
+    # 验证历史 5 条状态 100% 保持 pending
+    c = sqlite3.connect(str(cfg.db_path))
+    hist_rows = {
+        r[0]: (r[1], r[2])
+        for r in c.execute("SELECT platform_id, asr_status, note_status FROM items WHERE platform_id LIKE 'old_%'").fetchall()
+    }
+    c.close()
+    assert hist_rows == {
+        "old_asr_1": ("pending", "pending"),
+        "old_asr_2": ("pending", "pending"),
+        "old_asr_3": ("pending", "pending"),
+        "old_note_1": ("done", "pending"),
+        "old_note_2": ("done", "pending"),
+    }
+
+    # 5) 重复 URL run_add：imported 必须为 0，matched 为 1，且 0 次触碰其他历史队列项
+    res_dup = run_add(
+        cfg,
+        "https://www.youtube.com/watch?v=single_new_1",
+        limit=10,
+        provider=_TrackingProvider(),
+    )
+    assert res_dup["imported"] == 0
+    assert res_dup["matched"] == 1
+    assert res_dup["transcribed"] == 0
+    assert res_dup["notes"] == 0
+    assert len(llm_titles) == 1  # 未增加任何 LLM 调用
+
+    # 6) 播放列表 run_add(limit=2)：仅处理列表内 2 条，历史 5 条仍 0 触碰
+    res_pl = run_add(
+        cfg,
+        "https://www.youtube.com/playlist?list=PL_TEST_123",
+        limit=2,
+        provider=_TrackingProvider(),
+    )
+    assert res_pl["imported"] == 5
+    assert res_pl["matched"] == 5
+    assert res_pl["transcribed"] == 2
+    assert res_pl["notes"] == 2
+    assert len(llm_titles) == 3  # 原 1 + 新 2
+
+    c = sqlite3.connect(str(cfg.db_path))
+    hist_after_pl = {
+        r[0]: (r[1], r[2])
+        for r in c.execute("SELECT platform_id, asr_status, note_status FROM items WHERE platform_id LIKE 'old_%'").fetchall()
+    }
+    c.close()
+    assert hist_after_pl == hist_rows

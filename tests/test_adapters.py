@@ -106,3 +106,43 @@ def test_douyin_collect_empty_input(monkeypatch, tmp_path):
     from videokb.adapters.douyin import DouyinAdapter
     monkeypatch.setenv("TIKTOK_DOWNLOAD_DIR", str(tmp_path / "empty"))
     assert DouyinAdapter().collect(None) == []
+
+
+def test_wave0e_f21_playlist_flat_metadata_url_empty_id_and_duration(monkeypatch):
+    """Wave 0-E (F-21): flat=True 播放列表 URL 兜底、空 ID 过滤及异常 duration 安全解析。"""
+    from videokb.media import ytdlp
+
+    yt_payload = {
+        "entries": [
+            None,
+            {"id": None, "title": "[Deleted video]"},
+            {"id": "   ", "title": "[Private video]"},
+            {"id": "dQw4w9WgXcQ", "title": "仅有 url 字段", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "duration": "invalid"},
+            {"id": "AbC_dEfGhIJ", "title": "裸 ID url 与浮点时长", "url": "AbC_dEfGhIJ", "duration": 12.7},
+            {"id": "XyZ12345678", "title": "无 url 与负时长", "duration": -5},
+            {"id": "BoolDur0001", "title": "布尔时长", "duration": True},
+        ]
+    }
+    monkeypatch.setattr(ytdlp, "extract_info", lambda url, flat=False: yt_payload)
+    yt_recs = YouTubeAdapter().collect("https://www.youtube.com/playlist?list=PL123")
+    assert [r.platform_id for r in yt_recs] == ["dQw4w9WgXcQ", "AbC_dEfGhIJ", "XyZ12345678", "BoolDur0001"]
+    assert yt_recs[0].url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert yt_recs[0].duration == 0
+    assert yt_recs[1].url == "https://www.youtube.com/watch?v=AbC_dEfGhIJ"
+    assert yt_recs[1].duration == 12
+    assert yt_recs[2].url == "https://www.youtube.com/watch?v=XyZ12345678"
+    assert yt_recs[2].duration == 0
+    assert yt_recs[3].duration == 0
+
+    bl_payload = {
+        "entries": [
+            {"id": "", "title": "已失效视频"},
+            {"id": "BV1xx411c7mD", "title": "B站列表视频", "duration": None},
+        ]
+    }
+    monkeypatch.setattr(ytdlp, "extract_info", lambda url, flat=False: bl_payload)
+    bl_recs = BilibiliAdapter().collect("https://space.bilibili.com/123/favlist")
+    assert len(bl_recs) == 1
+    assert bl_recs[0].platform_id == "BV1xx411c7mD"
+    assert bl_recs[0].url == "https://www.bilibili.com/video/BV1xx411c7mD"
+    assert bl_recs[0].duration == 0

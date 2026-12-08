@@ -501,6 +501,7 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                     limit: int = 15, allow_update: bool = False,
                     provider=None, transcriber=None, adapter=None,
                     priority_ids: list[str] | None = None,
+                    only_ids: list[str] | None = None,
                     glossary=None,
                     _outcome: dict | None = None) -> dict:
     transcript_dir = cfg.archive_dir / "transcripts"
@@ -510,28 +511,48 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
     if _outcome is not None:
         _outcome.update({"asr_failed": 0, "note_failed": 0, "aborted": False})
 
+    scoped_ids: list[str] | None = None
+    if only_ids is not None:
+        scoped_ids = [pid for pid in dict.fromkeys(only_ids) if pid]
+
     with DatabaseMaintenanceLock(cfg.db_path, operation="incremental", mode="shared"):
         assert_no_incomplete_restore(cfg.db_path)
+        if scoped_ids is not None and not scoped_ids:
+            # only_ids=[] 明确表示处理零条记录，绝不退化为全队列扫描或产生任何副作用
+            return stats
         adapter = adapter or get_adapter(platform)
         transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
         provider = _make_provider(cfg, provider)
         conn = init_db(cfg.db_path)
         try:
-            # 1) 采集 + 入库（幂等去重）；source 始终传给 Adapter，由各 Adapter 自行处理 None
-            for r in adapter.collect(source):
-                if upsert_item(conn, _record_to_item(r)):
-                    stats["collected"] += 1
+            # 1) 采集 + 入库（幂等去重）；传入 only_ids 且无显式 source 时跳过全量采集避免引入无关队列项
+            if scoped_ids is None or source is not None:
+                scoped_set = set(scoped_ids) if scoped_ids is not None else None
+                for r in adapter.collect(source):
+                    if scoped_set is not None and r.platform_id not in scoped_set:
+                        continue
+                    if upsert_item(conn, _record_to_item(r)):
+                        stats["collected"] += 1
 
-            # 2) 下载 + 转写待处理项（逐条提交；priority_ids 优先）
-            q = "SELECT * FROM items WHERE platform=? AND asr_status='pending'"
-            params: list = [platform]
-            if priority_ids:
-                ph = ",".join("?" for _ in priority_ids)
-                q += f" ORDER BY CASE WHEN platform_id IN ({ph}) THEN 0 ELSE 1 END, rowid"
-                params += list(priority_ids)
-            q += " LIMIT ?"
-            params.append(limit)
-            asr_rows = conn.execute(q, params).fetchall()
+            # 2) 下载 + 转写待处理项（逐条提交；only_ids 严格隔离，priority_ids 优先）
+            if limit <= 0:
+                asr_rows = []
+            else:
+                q = "SELECT * FROM items WHERE platform=? AND asr_status='pending'"
+                params: list = [platform]
+                if scoped_ids is not None:
+                    ph_only = ",".join("?" for _ in scoped_ids)
+                    q += f" AND platform_id IN ({ph_only})"
+                    params += scoped_ids
+                if priority_ids:
+                    ph = ",".join("?" for _ in priority_ids)
+                    q += f" ORDER BY CASE WHEN platform_id IN ({ph}) THEN 0 ELSE 1 END, rowid"
+                    params += list(priority_ids)
+                else:
+                    q += " ORDER BY rowid"
+                q += " LIMIT ?"
+                params.append(limit)
+                asr_rows = conn.execute(q, params).fetchall()
             for row in asr_rows:
                 item = _row_to_record(row)
                 try:
@@ -580,7 +601,7 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
             note_outcome: dict = {}
             stats["notes"] = _analyze_pending(
                 conn, cfg, platform, limit, allow_update, provider,
-                priority_ids=priority_ids, glossary=glossary, _outcome=note_outcome,
+                priority_ids=priority_ids, only_ids=scoped_ids, glossary=glossary, _outcome=note_outcome,
             )
             if _outcome is not None:
                 _outcome.update({
@@ -616,7 +637,7 @@ def detect_platform(url: str) -> str:
         return "youtube"
     if "bilibili.com" in u or "b23.tv" in u:
         return "bilibili"
-    if "douyin.com" in u:
+    if "douyin.com" in u or "iesdouyin.com" in u:
         return "douyin"
     raise ValueError(f"无法识别链接的平台: {url}")
 
@@ -624,27 +645,53 @@ def detect_platform(url: str) -> str:
 def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
             provider=None, transcriber=None, glossary=None,
             _outcome: dict | None = None) -> dict:
-    """一键导入：按域名自动识别平台，导入后立即处理（优先刚导入的 id）。"""
+    """一键导入：按域名自动识别平台，仅严格处理本次 URL 命中的条目，绝不触碰历史队列。"""
     if _outcome is not None:
         _outcome.update({"asr_failed": 0, "note_failed": 0, "aborted": False})
     platform = detect_platform(url)
     adapter = get_adapter(platform)
-    imported: list[str] = []
+    newly_added = 0
+    target_ids: list[str] = []
+    seen_ids: set[str] = set()
     with DatabaseMaintenanceLock(cfg.db_path, operation="add", mode="shared"):
         conn = init_db(cfg.db_path)
         try:
             for r in adapter.collect(url):
-                upsert_item(conn, _record_to_item(r))
-                imported.append(r.platform_id)
+                pid = (r.platform_id or "").strip()
+                if not pid:
+                    continue
+                if upsert_item(conn, _record_to_item(r)):
+                    newly_added += 1
+                if pid not in seen_ids:
+                    seen_ids.add(pid)
+                    target_ids.append(pid)
             conn.commit()
         finally:
             conn.close()
-    if queue_only or not imported:
-        return {"platform": platform, "imported": len(imported), "collected": 0, "transcribed": 0, "notes": 0}
-    stats = run_incremental(cfg, platform=platform, source=None, limit=limit,
-                            priority_ids=imported, provider=provider, transcriber=transcriber,
-                            adapter=adapter, glossary=glossary, _outcome=_outcome)
-    return {"platform": platform, "imported": len(imported), **stats}
+    if queue_only or not target_ids or limit <= 0:
+        return {
+            "platform": platform,
+            "imported": newly_added,
+            "matched": len(target_ids),
+            "collected": 0,
+            "transcribed": 0,
+            "notes": 0,
+        }
+    effective_limit = min(limit, len(target_ids))
+    stats = run_incremental(
+        cfg,
+        platform=platform,
+        source=None,
+        limit=effective_limit,
+        only_ids=target_ids,
+        priority_ids=target_ids,
+        provider=provider,
+        transcriber=transcriber,
+        adapter=adapter,
+        glossary=glossary,
+        _outcome=_outcome,
+    )
+    return {"platform": platform, "imported": newly_added, "matched": len(target_ids), **stats}
 
 
 def run_topics(cfg: Config, min_notes: int = 3) -> list[tuple[str, int]]:
