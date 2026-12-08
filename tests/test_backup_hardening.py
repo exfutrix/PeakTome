@@ -1712,12 +1712,35 @@ except RestoreLockError as e:
 
 
 # =============================================================================
-# 29. Batch 4.1.2 T6: 独立子进程真实慢速 backup 与 cleanup_stale_backup_temps 并发测试
+# 29. Batch 4.1.2 T6: 独立子进程 backup（原子提交后持共享锁）与 cleanup_stale_backup_temps 并发测试
 # =============================================================================
+def _readline_with_timeout(proc: subprocess.Popen[str], timeout: float) -> str:
+    """跨平台带超时的子进程单行同步信号读取，避免子进程异常时无限阻塞。"""
+    assert proc.stdout is not None
+    result: list[str] = []
+    errors: list[BaseException] = []
+
+    def _reader() -> None:
+        try:
+            result.append(proc.stdout.readline())
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        proc.kill()
+        proc.wait(timeout=5)
+        raise TimeoutError(f"子进程在 {timeout}s 内未输出预期同步信号")
+    if errors:
+        raise errors[0]
+    return result[0].strip() if result else ""
+
+
 def test_h25_t6_cleanup_concurrent_with_real_slow_backup_subprocess(tmp_path):
     db_path = tmp_path / "archive" / "sync_state.db"
     bdir = tmp_path / "archive" / "backups"
-    # 写入约 200 页数据，使 pages_per_step=1, sleep_secs=0.02 真实持续约 4 秒
     conn = init_db(db_path)
     try:
         pad = "知识内容填充_" * 320
@@ -1727,7 +1750,7 @@ def test_h25_t6_cleanup_concurrent_with_real_slow_backup_subprocess(tmp_path):
     finally:
         conn.close()
 
-    # 预热进程 B（完成 Python 启动与模块导入后阻塞等待指令），消除 Windows 子进程启动耗时造成的竞态
+    # 预热进程 B（完成 Python 启动与模块导入后阻塞等待指令）
     cleanup_code = """
 import sys
 from pathlib import Path
@@ -1743,88 +1766,101 @@ except RestoreLockError as e:
     print(f"CLEANUP_BLOCKED:{e}", flush=True)
     sys.exit(2)
 """
-    proc_b = subprocess.Popen(
-        [sys.executable, "-c", cleanup_code, str(db_path), str(bdir)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        env=_subproc_env(),
-    )
-    assert proc_b.stdout is not None and proc_b.stdin is not None
-    assert proc_b.stdout.readline().strip() == "B_READY"
 
-    # 持有短暂 SQLite 写事务使进程 A 的 Online Backup (pages_per_step=1, sleep_secs=0.02) 真实处于分页等待备份中
-    writer_conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
-    writer_conn.execute("BEGIN IMMEDIATE;")
-
-    slow_backup_code = """
+    # 进程 A 通过 backup_database(..., _sync_hook=...) 在正式 .db 完成原子替换后确定性暂停：
+    # 此时正式备份文件已落盘，临时 .tmp.db 已原子重命名，但进程 A 仍在 backup_database() 内持有共享维护锁。
+    backup_code = """
 import json, sys
 from pathlib import Path
 from videokb.storage import backup_database
 
+def _hook(stage: str) -> None:
+    if stage == "after_replace_backup_db":
+        print("A_PAUSED_AFTER_REPLACE", flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            raise RuntimeError("父进程在释放进程 A 前关闭了 stdin")
+
 res = backup_database(
     Path(sys.argv[1]),
     backups_dir=Path(sys.argv[2]),
-    pages_per_step=1,
-    sleep_secs=0.02,
+    _sync_hook=_hook,
 )
-print(json.dumps({"backup_path": str(res.backup_path), "sha256": res.sha256, "count": res.item_count}))
+print(json.dumps({"backup_path": str(res.backup_path), "sha256": res.sha256, "count": res.item_count}), flush=True)
 """
-    proc_a = _spawn_python(slow_backup_code, str(db_path), str(bdir))
-    writer_released = False
-    try:
-        # 等待进程 A 真实在磁盘上创建活跃的 .videokb_bak_*.tmp.db
-        deadline = time.time() + 15.0
-        active_tmps: list[Path] = []
-        while time.time() < deadline:
-            if proc_a.poll() is not None:
-                break
-            if bdir.exists():
-                active_tmps = list(bdir.glob(".videokb_bak_*.tmp.db"))
-                if active_tmps:
-                    break
-            time.sleep(0.01)
-        assert active_tmps, "未观察到慢速备份子进程产生的真实活跃临时备份文件"
 
-        # 触发已就绪的进程 B 立即执行 cleanup_stale_backup_temps(min_age_seconds=0.0)
+    proc_b: subprocess.Popen[str] | None = None
+    proc_a: subprocess.Popen[str] | None = None
+    try:
+        proc_b = subprocess.Popen(
+            [sys.executable, "-c", cleanup_code, str(db_path), str(bdir)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=_subproc_env(),
+        )
+        assert proc_b.stdout is not None and proc_b.stdin is not None
+        ready_b = _readline_with_timeout(proc_b, timeout=15.0)
+        assert ready_b == "B_READY", f"进程 B 未正常就绪: got={ready_b!r}"
+
+        proc_a = subprocess.Popen(
+            [sys.executable, "-c", backup_code, str(db_path), str(bdir)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=_subproc_env(),
+        )
+        assert proc_a.stdout is not None and proc_a.stdin is not None
+        paused_a = _readline_with_timeout(proc_a, timeout=20.0)
+        assert paused_a == "A_PAUSED_AFTER_REPLACE", f"进程 A 未到达原子提交后暂停点: got={paused_a!r}"
+
+        # 确认进程 A 仍停留在 backup_database() 内部持有共享维护锁，且正式 .db 已完成原子提交
+        assert proc_a.poll() is None
+        committed_dbs = [p for p in bdir.glob("sync_state_*.db") if p.is_file()]
+        assert len(committed_dbs) == 1, f"应存在 1 个已原子提交的正式备份文件，实际: {committed_dbs}"
+        committed_db = committed_dbs[0]
+        assert committed_db.stat().st_size > 0
+        # 临时备份文件已完成原子重命名，不再存在
+        assert list(bdir.glob(".videokb_bak_*.tmp.db")) == []
+
+        # 在进程 A 持有共享维护锁的确定性窗口内触发进程 B 执行 cleanup_stale_backup_temps
         proc_b.stdin.write("go\n")
         proc_b.stdin.flush()
-        out_b, err_b = proc_b.communicate(timeout=10)
-        assert proc_b.returncode == 2, f"进程 B 未按预期被锁阻止: stdout={out_b} stderr={err_b}"
+        out_b, err_b = proc_b.communicate(timeout=15)
+        assert proc_b.returncode == 2, f"进程 B 未按预期被独占维护锁阻止: stdout={out_b} stderr={err_b}"
         assert "CLEANUP_BLOCKED:" in out_b
-        # 确认进程 B 被拒绝时进程 A 仍在备份中，且进程 A 的活跃临时文件完好留在磁盘上未被误删
+
+        # 进程 B 被拒绝后，进程 A 仍处于暂停点且正式备份文件未被误删
         assert proc_a.poll() is None
-        assert active_tmps[0].exists()
+        assert committed_db.is_file()
 
-        # 释放写事务，让进程 A 完成 Online Backup 与元数据提交
-        writer_conn.execute("ROLLBACK;")
-        writer_conn.close()
-        writer_released = True
-
-        out_a, err_a = proc_a.communicate(timeout=25)
-        assert proc_a.returncode == 0, f"慢速备份进程 A 失败: stdout={out_a} stderr={err_a}"
+        # 释放进程 A 完成后续目录同步、.meta.json 提交并正常退出
+        proc_a.stdin.write("resume\n")
+        proc_a.stdin.flush()
+        out_a, err_a = proc_a.communicate(timeout=20)
+        assert proc_a.returncode == 0, f"备份进程 A 异常退出: stdout={out_a} stderr={err_a}"
     finally:
-        if not writer_released:
-            try:
-                writer_conn.execute("ROLLBACK;")
-            except Exception:
-                pass
-            writer_conn.close()
         for p in (proc_a, proc_b):
-            if p.poll() is None:
+            if p is not None and p.poll() is None:
                 p.kill()
                 p.wait(timeout=5)
 
     info_a = json.loads(out_a.strip())
     bak_file = Path(info_a["backup_path"])
+    assert bak_file == committed_db
     assert bak_file.is_file()
+    assert list(bdir.glob(".videokb_bak_*.tmp.db")) == []
     assert list(bdir.glob(".videokb_bak_*")) == []
     ver = verify_backup(bak_file)
     assert ver.integrity_ok is True
     assert ver.metadata_verified is True
     assert ver.item_count == 200
+    assert info_a["count"] == 200
+    assert ver.sha256 == info_a["sha256"]
 
 
 # =============================================================================
