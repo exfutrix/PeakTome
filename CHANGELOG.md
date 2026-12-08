@@ -21,6 +21,8 @@
 - **MOC 专题汇总可靠性**：修复损坏 YAML 笔记的标签正则兜底解析；移除静默的 2500/3200 字截断限制，改为无损读取完整笔记并在超出 Token 预算时自动分批层级汇总。
 - **路径隔离与媒体字段分离**：按稳定平台身份隔离媒体与逐字稿归档路径；分离 `audio_path` 与 `video_path` 写入并补充只读审计辅助函数。
 - **公开发布准备与安全加固**：扩展 `.gitignore`（覆盖 SQLite WAL/SHM/Journal、备份/恢复锁与临时产物、`analysis_cache/`、更多音频格式及常见 Cookie 文件），增强 `scripts/secret_scan.py`（新增 `github_pat_`、PEM 私钥头等检测），替换测试与文档中的公开抖音样例为纯合成占位符，并同步中英文文档与第三方许可证说明（核实 `videocaptioner` 为 GPL-3.0 外部 CLI 可选依赖）。
+- **Stage 1 Early C.4 — Linux CI 备份并发测试竞态修复（`041d8bb`）**：使用 `backup_database(..., _sync_hook=...)` 在 `after_replace_backup_db` 建立确定性暂停点与跨平台管道握手，消除 `test_h25_t6_cleanup_concurrent_with_real_slow_backup_subprocess` 在高速磁盘下的时序竞态，实现 `ubuntu-latest` + `windows-latest` × Python `3.11` / `3.12` 四组双平台 CI 全绿。
+- **KnowReel 品牌迁移与文档收口**：对外品牌、仓库链接与克隆说明统一迁移为 **KnowReel**（`exfutrix/KnowReel`），明确保留 `videokb` Python 包名、CLI 命令与环境变量向后兼容，并明示 Note Validator 与 SRT Glossary 当前为 Python API 入口。
 
 ## [0.1.0] - 2026-12-07
 ### Added

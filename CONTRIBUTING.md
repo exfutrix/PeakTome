@@ -1,12 +1,12 @@
-# 贡献指南
+# KnowReel 贡献指南
 
-感谢你的贡献！以下是参与本项目的方式。
+感谢你参与 KnowReel 项目的贡献！为保持向后兼容，项目内部 Python 包名与 CLI 命令保留为 `videokb`。以下是参与本项目的方式。
 
 ## 开发环境
 
 ```bash
-git clone <repo-url>
-cd videokb
+git clone https://github.com/exfutrix/KnowReel.git
+cd KnowReel
 python -m venv .venv
 # Windows
 .venv\Scripts\activate
@@ -20,8 +20,8 @@ pip install -e ".[test,download,asr]"
 1. Fork 本仓库并 clone。
 2. 从 `main` 创建功能分支：`git checkout -b feature/xxx`。
 3. 编写代码与测试。
-4. 提交前运行：`pytest -q`。
-5. 推送分支并发起 Pull Request（需 CI 全绿）。
+4. 提交前运行：`pytest -ra`、`python -m videokb selftest` 与 `python scripts/secret_scan.py`。
+5. 推送分支并发起 Pull Request（需双平台 CI 全绿）。
 
 ## 代码风格
 
@@ -32,8 +32,9 @@ pip install -e ".[test,download,asr]"
 ## 测试
 
 ```bash
-pytest -q
+pytest -ra
 python -m videokb selftest
+python scripts/secret_scan.py
 ```
 
 ## 添加新平台适配器

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "videokb"
 version = "0.1.0"
-description = "多平台 AI 视频知识库：采集多平台优质视频，AI 提取知识生成 Obsidian 笔记"
+description = "KnowReel — Local-First Video Knowledge Engine that transforms videos into structured, searchable, evidence-linked Obsidian knowledge notes"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -19,6 +19,11 @@ test = ["pytest>=7"]
 
 [project.scripts]
 videokb = "videokb.ui.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/exfutrix/KnowReel"
+Repository = "https://github.com/exfutrix/KnowReel"
+Issues = "https://github.com/exfutrix/KnowReel/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

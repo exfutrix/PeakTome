@@ -1,6 +1,6 @@
-# VideoKB 开源发布准备与合规清单
+# KnowReel 开源发布准备与合规清单
 
-> **适用范围**：首次公开 GitHub 仓库前的合规基线、安全门禁与版本路线图说明。
+> **适用范围**：KnowReel（GitHub：`exfutrix/KnowReel`，Python 包与 CLI 保留 `videokb`）公开仓库的合规基线、安全门禁与版本路线图说明。
 > **配套文档**：[README.md](../README.md) · [README_EN.md](../README_EN.md) · [user-guide.md](user-guide.md) · [architecture.md](architecture.md) · [SECURITY.md](../SECURITY.md)
 > **发布红线**：未经项目负责人明确授权，不得自动创建远程仓库、配置 Remote、推送代码或发布正式 Release。
 
@@ -44,7 +44,7 @@ docs/                             # user-guide.md / architecture.md / release-pl
 
 | 组件 | 声明位置 | 已核实许可证 | 分发与调用边界 |
 |---|---|---|---|
-| VideoKB 核心代码（`src/videokb`） | 仓库源码 | **MIT** | 本仓库原创代码 |
+| KnowReel 核心代码（`src/videokb`） | 仓库源码 | **MIT** | 本仓库原创代码 |
 | `openai` | `pyproject.toml` 核心依赖 | **Apache-2.0** | 运行时直接依赖，与 MIT 兼容 |
 | `json-repair` | `pyproject.toml` 核心依赖 | **MIT** | 运行时直接依赖，与 MIT 兼容 |
 | `PyYAML` | `pyproject.toml` 核心依赖 | **MIT** | 运行时直接依赖，与 MIT 兼容 |
@@ -110,7 +110,7 @@ docs/                             # user-guide.md / architecture.md / release-pl
 | **Stage 0 可靠性收口** | ✅ 已完成 | 采集与 Provider 修复、PyYAML 安全 Frontmatter、长视频分段 Map-Reduce 与断点恢复、SQLite Online Backup 与 Restore Journal 安全恢复、无损预算分批 MOC、路径隔离与音视频字段分离、端到端可靠性验证套件 |
 | **Stage 1 Early A / A.1** | ✅ 已完成 | Obsidian 原子写入与故障保护、完整 Windows 保留设备名防护（含上标 `COM¹`–`COM³`/`LPT¹`–`LPT³`）、MOC 身份处理 |
 | **Stage 1 Early B / B.1** | ✅ 已完成 | Provider 前导 `<think>` fail-closed 解析、只读确定性 Note Validator（适配真实混合 Obsidian Vault、隐藏目录排除、符号链接与越界防护）、双平台 CI |
-| **Stage 1 Early C.1 / C.2 / C.3** | ✅ 已完成 | 只读 `videokb doctor` 诊断、基于真实字幕区间核验的视频时间戳深链接、确定性纯内存 SRT Glossary 术语纠偏 |
+| **Stage 1 Early C.1 / C.2 / C.3 / C.4** | ✅ 已完成 | 只读 `videokb doctor` 诊断、基于真实字幕区间核验的视频时间戳深链接、确定性纯内存 SRT Glossary 术语纠偏（Python API）、Linux CI 备份并发测试确定性修复（`041d8bb`，双平台 4/4 CI 全绿） |
 
 ### 5.2 后续规划（暂未实现，按验收排期推进）
 

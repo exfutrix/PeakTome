@@ -1,6 +1,8 @@
-# VideoKB · Multi-platform AI Video Knowledge Base
+# KnowReel · Local-First Video Knowledge Engine
 
-Turn quality videos from Douyin / YouTube / Bilibili into structured Obsidian study notes and systematic topic guides, automatically.
+A Local-First Video Knowledge Engine that transforms videos from Douyin / YouTube / Bilibili into structured, searchable, evidence-linked Obsidian knowledge notes and systematic topic guides.
+
+> **Naming & compatibility note**: The product brand and GitHub repository are **KnowReel**. For backward compatibility, the Python package name, import path, environment variable prefix (`VIDEOKB_*`), and CLI command remain **`videokb`** (`python -m videokb` / `videokb`).
 
 [中文](README.md)
 
@@ -9,10 +11,10 @@ Turn quality videos from Douyin / YouTube / Bilibili into structured Obsidian st
 - **Multi-platform**: Douyin, YouTube, and Bilibili behind one unified pipeline; extensible via abstract interfaces.
 - **Automatic knowledge extraction**: video → transcript → AI structured note (one-line takeaway / key points / practical steps & code / follow-up questions), with chunked Map-Reduce and resumable Checkpoints for long videos.
 - **Verified timestamp deep links**: verifies timestamps strictly against parsed SRT/VTT cue intervals and generates clickable Obsidian-safe links for YouTube and Bilibili; unverified timestamps and unsupported platforms (such as Douyin or MOC) stay plain text, and raw `.srt` files are never modified.
-- **In-memory SRT Glossary**: deterministic, non-fuzzy, single-pass longest-match-first terminology correction applied in memory before LLM prompt construction; preserves UTF-8 BOM, line endings, timestamps, and VTT metadata byte-for-byte without touching raw `.srt` files, and integrates into Checkpoint fingerprints.
+- **In-memory SRT Glossary**: deterministic, non-fuzzy, single-pass longest-match-first terminology correction applied in memory before LLM prompt construction (currently passed via Python API `glossary` parameter; no `--glossary` CLI flag or persistent config/file loader yet); preserves UTF-8 BOM, line endings, timestamps, and VTT metadata byte-for-byte without touching raw `.srt` files, and integrates into Checkpoint fingerprints.
 - **Topic synthesis (MOC)**: reads full matching notes without silent truncation and uses token-budgeted hierarchical batch synthesis when inputs exceed context limits, with strict per-claim `[[note]]` source links.
 - **Local-first**: videos, transcripts, notes, and SQLite database **files** stay on your machine; under default settings, audio is sent to JianYing Cloud for ASR and transcripts are sent to the configured LLM API (see "Data boundary & privacy" below).
-- **Non-destructive writes & read-only validation**: `manual_lock` + `<!-- AI-SYNC-START/END -->` block isolation + Windows reserved filename protection never overwrite your manual edits; ships with a deterministic read-only Note Validator (`videokb.knowledge.validator`) and read-only environment diagnostics (`videokb doctor`).
+- **Non-destructive writes & read-only validation**: `manual_lock` + `<!-- AI-SYNC-START/END -->` block isolation + Windows reserved filename protection never overwrite your manual edits; ships with a deterministic read-only Note Validator (Python API: `videokb.knowledge.validator`; no `videokb validate` CLI subcommand yet) and read-only environment diagnostics (`videokb doctor`).
 - **Model-agnostic**: works with any OpenAI-compatible provider (DeepSeek / Gemini / Claude / Ollama / Moonshot…), with strict fail-closed handling for leading `<think>...</think>` reasoning blocks.
 
 ## Supported platforms & collection boundaries
@@ -51,8 +53,8 @@ Obsidian Vault (non-destructive write + read-only Note Validator)
 ### 2. Install
 
 ```bash
-git clone <repo-url>
-cd videokb
+git clone https://github.com/exfutrix/KnowReel.git
+cd KnowReel
 python -m venv .venv
 # Windows
 .venv\Scripts\activate
@@ -118,7 +120,7 @@ python -m videokb failures
 
 ## SQLite backup & safe restore
 
-VideoKB stores sync state in SQLite (WAL mode) and provides built-in backup and recovery commands (old backups are never silently rotated or deleted):
+KnowReel stores sync state in SQLite (WAL mode) and provides built-in backup and recovery commands (old backups are never silently rotated or deleted):
 
 ```bash
 # 1. Create a consistent online backup (defaults to archive/backups/ with .meta.json)
@@ -139,7 +141,7 @@ python -m videokb recover-restore
 
 **Operational notes & platform durability differences:**
 
-- **Close external SQLite tools before restoring**: stop other VideoKB processes and close DB Browser for SQLite, VS Code SQLite extensions, or any tool holding handles on `sync_state.db` before running `restore --yes` or `recover-restore`.
+- **Close external SQLite tools before restoring**: stop other KnowReel (`videokb`) processes and close DB Browser for SQLite, VS Code SQLite extensions, or any tool holding handles on `sync_state.db` before running `restore --yes` or `recover-restore`.
 - **Cross-platform persistence guarantees**:
   - Both Windows and POSIX use OS kernel file locks (`LockFileEx` on Windows / `flock` on POSIX), SQLite Online Backup API, Restore Journal, pre-restore safety backups, and post-rollback integrity checks.
   - **POSIX (Linux / macOS)**: calls `os.fsync(dir_fd)` on the parent directory after file replacement and metadata commits.
@@ -147,24 +149,25 @@ python -m videokb recover-restore
 
 ## Verified timestamp links, SRT Glossary & Note Validator
 
-- **Verified timestamp deep links (`videokb.ai.timestamps`)**: parses `.srt`/`.vtt` cues and verifies timestamps against actual cue intervals `[start_sec, end_sec]` (plus duration bounds) before converting `[MM:SS]` / `[HH:MM:SS]` markers into Obsidian-safe links (`[01:25](url)`) for YouTube (`?v=<id>&t=<sec>s`) and Bilibili (`/video/<id>?t=<sec>`). Skips code blocks, inline code, existing links, wikilinks, and HTML comments; idempotent and never modifies `.srt` files.
-- **In-memory SRT Glossary (`videokb.transcription.glossary`)**: optional `SrtGlossary` / `apply_srt_glossary()` applies deterministic `exact`, `word`, or `literal` rules (single-pass longest-match-first, non-overlapping, idempotent) strictly to cue body lines in memory before sending transcripts to the LLM. Original `.srt`/`.vtt` files and C.2 cue timelines remain untouched; enabled glossary rules are hashed into long-video Checkpoint fingerprints.
-- **Deterministic read-only Note Validator (`videokb.knowledge.validator`)**: `validate_note_text()`, `validate_note_file()`, and `validate_vault()` audit YAML frontmatter, platform identity conflicts, and AI-SYNC markers without modifying any files. `validate_vault()` defaults to `managed_only` mode for mixed real-world Obsidian vaults, excludes dot-prefixed hidden directories (`.obsidian`, `.trash`, `.git`), downgrades missing AI-SYNC markers on `manual_lock: true` managed notes to warnings, and refuses symlinks or vault-escaping paths.
+- **Verified timestamp deep links (`videokb.ai.timestamps`)**: enabled automatically during single-video note generation. Parses `.srt`/`.vtt` cues and verifies timestamps against actual cue intervals `[start_sec, end_sec]` (plus duration bounds) before converting `[MM:SS]` / `[HH:MM:SS]` markers into Obsidian-safe links (`[01:25](url)`) for YouTube (`?v=<id>&t=<sec>s`) and Bilibili (`/video/<id>?t=<sec>`). Skips code blocks, inline code, existing links, wikilinks, and HTML comments; idempotent and never modifies `.srt` files. Douyin, MOC, unknown platforms, and unverified timestamps stay plain text.
+- **In-memory SRT Glossary (`videokb.transcription.glossary`)**: optional `SrtGlossary` / `apply_srt_glossary()` applies deterministic `exact`, `word`, or `literal` rules (single-pass longest-match-first, non-overlapping, idempotent) strictly to cue body lines in memory before sending transcripts to the LLM. Original `.srt`/`.vtt` files and C.2 cue timelines remain untouched; enabled glossary rules are hashed into long-video Checkpoint fingerprints. **Current boundary**: passed via Python API (`glossary` parameter on `generate_note` / `run_incremental` / `run_add` / `run_reanalyze`); **there is no `--glossary` CLI flag, persistent configuration, or glossary file loader yet**.
+- **Deterministic read-only Note Validator (`videokb.knowledge.validator`)**: `validate_note_text()`, `validate_note_file()`, and `validate_vault()` audit YAML frontmatter, platform identity conflicts, and AI-SYNC markers without modifying any files. `validate_vault()` defaults to `managed_only` mode for mixed real-world Obsidian vaults, excludes dot-prefixed hidden directories (`.obsidian`, `.trash`, `.git`), downgrades missing AI-SYNC markers on `manual_lock: true` managed notes to warnings, and refuses symlinks or vault-escaping paths. **Current boundary**: exposed via Python API only; **there is no `videokb validate` CLI subcommand yet**.
 
 ## Directory structure
 
 ```text
-videokb/
-├── src/videokb/          # Core package
-│   ├── adapters/         # Platform adapters (douyin / youtube / bilibili)
-│   ├── providers/        # AI providers (openai_compat, etc.)
-│   ├── transcription/    # Official subtitles → ASR + in-memory SRT Glossary
-│   ├── ai/               # Note generation + Map-Reduce + timestamp links + MOC
-│   ├── knowledge/        # Non-destructive Obsidian writer + read-only Note Validator
-│   ├── storage/          # SQLite persistence + online backup/restore + migration
-│   ├── doctor.py         # Read-only diagnostics (videokb doctor)
-│   ├── models/           # Unified data models
-│   └── ui/               # CLI (18 subcommands)
+KnowReel/
+├── src/
+│   └── videokb/          # Core Python package (videokb name & CLI kept for compatibility)
+│       ├── adapters/     # Platform adapters (douyin / youtube / bilibili)
+│       ├── providers/    # AI providers (openai_compat, etc.)
+│       ├── transcription/# Official subtitles → ASR + in-memory SRT Glossary
+│       ├── ai/           # Note generation + Map-Reduce + timestamp links + MOC
+│       ├── knowledge/    # Non-destructive Obsidian writer + read-only Note Validator
+│       ├── storage/      # SQLite persistence + online backup/restore + migration
+│       ├── doctor.py     # Read-only diagnostics (videokb doctor)
+│       ├── models/       # Unified data models
+│       └── ui/           # CLI (18 subcommands)
 ├── tests/                # pytest suite (dual-platform CI: Linux + Windows)
 ├── docs/                 # User guide, architecture, and release checklist
 └── scripts/              # secret_scan.py pre-release secret scanner
@@ -219,8 +222,8 @@ python scripts/secret_scan.py
 ```
 
 Common issues:
-- **Incomplete restore transaction detected**: a prior restore was interrupted; VideoKB blocks DB reads/writes to protect data. Close other processes and run `python -m videokb recover-restore`.
-- **Database maintenance lock conflict**: stop other VideoKB processes and close external SQLite tools holding `sync_state.db`.
+- **Incomplete restore transaction detected**: a prior restore was interrupted; KnowReel blocks DB reads/writes to protect data. Close other processes and run `python -m videokb recover-restore`.
+- **Database maintenance lock conflict**: stop other KnowReel (`videokb`) processes and close external SQLite tools holding `sync_state.db`.
 - **Douyin URL import error**: direct Douyin URL import is unsupported; download locally via TikTokDownloader and run `python -m videokb incremental --platform douyin`.
 - **Single-item ASR or note failure**: inspect redacted errors with `python -m videokb failures`, fix the cause, then run `python -m videokb retry` and `incremental`.
 
@@ -250,7 +253,7 @@ Common issues:
 - Third-party & external tools:
   - `openai` (Apache-2.0), `json-repair` (MIT), `PyYAML` (MIT): core runtime dependencies.
   - `yt-dlp` (Unlicense): optional download dependency (`[download]`).
-  - `videocaptioner` (**GPL-3.0**): optional ASR dependency (`[asr]`). **No source code or binaries of `videocaptioner` are bundled or redistributed in this repository**; VideoKB never imports it in-process and only invokes it as a separate external CLI subprocess (`subprocess.run`). Users who opt to install it do so under GPL-3.0 terms.
+  - `videocaptioner` (**GPL-3.0**): optional ASR dependency (`[asr]`). **No source code or binaries of `videocaptioner` are bundled or redistributed in this repository**; KnowReel never imports it in-process and only invokes it as a separate external CLI subprocess (`subprocess.run`). Users who opt to install it do so under GPL-3.0 terms.
   - `TikTokDownloader` (GPL-3.0): external tool, not bundled; user-installed for Douyin only.
   - `ffmpeg` (LGPL/GPL): external binary, not bundled; user-installed.
 

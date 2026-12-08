@@ -1,4 +1,4 @@
-"""VideoKB 只读诊断工具（videokb doctor）。
+"""KnowReel 只读诊断工具（videokb doctor）。
 
 严格只读安全边界：
 - 绝不创建、修改或删除任何文件、目录、数据库、锁文件、WAL/SHM 或 Restore Journal。
@@ -229,12 +229,12 @@ def _check_environment() -> list[DoctorCheck]:
             )
         )
 
-    # 2. VideoKB 版本
+    # 2. KnowReel（videokb）版本
     checks.append(
         DoctorCheck(
             id="env.videokb_version",
             category="environment",
-            name="VideoKB 版本",
+            name="KnowReel 版本",
             status="PASS",
             message=f"videokb {VIDEOKB_VERSION}（SQLite 运行时 {sqlite3.sqlite_version}）",
         )
@@ -301,7 +301,7 @@ def _check_environment() -> list[DoctorCheck]:
                 name="操作系统与平台兼容性",
                 status="WARN",
                 message=f"未验证的操作系统平台：{sys_name} {sys_rel}",
-                suggestion="建议在 Windows 10/11、Linux 或 macOS 上运行 VideoKB。",
+                suggestion="建议在 Windows 10/11、Linux 或 macOS 上运行 KnowReel。",
             )
         )
 
@@ -745,7 +745,7 @@ def _check_sqlite_and_misplaced_audio(cfg: Config, *, db_boundary_ok: bool) -> l
                 name="Restore Journal 状态",
                 status="FAIL",
                 message=f"检测到未完成的 Restore Journal：{journal_path}",
-                suggestion="请先停止其他 VideoKB 进程并执行 `videokb recover-restore` 完成回滚或收尾。",
+                suggestion="请先停止其他 KnowReel（videokb）进程并执行 `videokb recover-restore` 完成回滚或收尾。",
             )
         )
     else:
@@ -902,7 +902,7 @@ def _check_sqlite_and_misplaced_audio(cfg: Config, *, db_boundary_ok: bool) -> l
 
     if wal_non_empty:
         msg = "检测到非空 WAL 日志文件；为保证绝对只读且不触发 SHM/WAL 写入，已跳过打开数据库"
-        sugg = "请先关闭其他正在访问数据库的 VideoKB 或 SQLite 工具，使 WAL 正常归档后再重跑 `videokb doctor`。"
+        sugg = "请先关闭其他正在访问数据库的 KnowReel（videokb）或 SQLite 工具，使 WAL 正常归档后再重跑 `videokb doctor`。"
         checks.append(
             DoctorCheck(
                 id="sqlite.wal_readonly_safety",
@@ -1016,7 +1016,7 @@ def _check_sqlite_and_misplaced_audio(cfg: Config, *, db_boundary_ok: bool) -> l
                         name="SQLite Schema 版本与表结构",
                         status="FAIL",
                         message=f"数据库 user_version={user_ver} 与当前支持版本 {SUPPORTED_USER_VERSION} 不匹配",
-                        suggestion="请确认 VideoKB 版本与数据库 Schema 兼容，勿强行覆盖数据库。",
+                        suggestion="请确认 KnowReel（videokb）版本与数据库 Schema 兼容，勿强行覆盖数据库。",
                     )
                 )
             elif "items" not in tables:
@@ -1394,7 +1394,7 @@ def run_doctor(cfg: Config, *, env_file: Path | None = None) -> DoctorReport:
 
 def format_doctor_text(report: DoctorReport) -> str:
     """将 DoctorReport 格式化为清晰稳定的人类可读输出。"""
-    lines: list[str] = [f"VideoKB Doctor v{report.videokb_version}（只读诊断）", ""]
+    lines: list[str] = [f"KnowReel Doctor v{report.videokb_version}（只读诊断）", ""]
     for c in report.checks:
         lines.append(f"[{c.status:<7s}] {c.id} - {c.name}: {c.message}")
         if c.suggestion:

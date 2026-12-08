@@ -1,6 +1,6 @@
-# VideoKB 架构说明
+# KnowReel 架构说明
 
-> **适用版本**：v0.1.x（反映当前已落地代码实现，并对未实现的后续规划模块做出明确标注）
+> **适用版本**：v0.1.x（反映当前已落地代码实现，并对未实现的后续规划模块做出明确标注；产品品牌为 **KnowReel**，Python 包名与 CLI 命令保留为 `videokb` 以维持向后兼容）
 > **配套文档**：[README.md](../README.md) · [user-guide.md](user-guide.md) · [release-plan.md](release-plan.md) · [SECURITY.md](../SECURITY.md)
 
 ---
@@ -76,7 +76,7 @@
 ## 4. 仓库目录结构
 
 ```text
-videokb/
+KnowReel/
 ├── README.md  README_EN.md
 ├── LICENSE  CONTRIBUTING.md  CODE_OF_CONDUCT.md  SECURITY.md  CHANGELOG.md
 ├── .gitignore  .env.example  pyproject.toml
@@ -84,7 +84,8 @@ videokb/
 │   ├── ISSUE_TEMPLATE/           # bug_report.yml / feature_request.yml
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── workflows/ci.yml          # Ubuntu + Windows × Python 3.11 / 3.12
-├── src/videokb/
+├── src/
+│   └── videokb/                  # 核心 Python 包（保留 videokb 兼容命名）
 │   ├── __main__.py
 │   ├── config.py                 # 跨平台默认目录 + .env 加载（无 platformdirs 依赖）
 │   ├── doctor.py                 # 只读诊断

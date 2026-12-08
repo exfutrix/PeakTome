@@ -1,6 +1,8 @@
-# VideoKB · 多平台 AI 视频知识库
+# KnowReel · 本地优先视频知识引擎（Local-First Video Knowledge Engine）
 
-把抖音 / YouTube / Bilibili 上的优质视频，自动转化为结构化 Obsidian 学习笔记，并整合成系统化知识体系。
+将抖音 / YouTube / Bilibili 上的优质视频，自动转化为结构化、可检索、可溯源的 Obsidian 知识笔记与系统化专题指南。
+
+> **命名与兼容说明**：产品品牌与 GitHub 仓库已统一为 **KnowReel**；为保证向后兼容，Python 包名、导入路径、环境变量前缀（`VIDEOKB_*`）与 CLI 命令仍保留为 **`videokb`**（`python -m videokb` / `videokb`）。
 
 [English](README_EN.md)
 
@@ -9,10 +11,10 @@
 - **多平台**：抖音、YouTube、Bilibili 统一采集，未来可按接口扩展新平台。
 - **自动知识提取**：视频 → 逐字稿 → AI 结构化笔记（一句话结论 / 核心观点 / 实操步骤与代码 / 延伸问题），长视频自动分段 Map-Reduce 并支持断点恢复。
 - **可校验时间戳深链接**：按真实 SRT/VTT 字幕时间区间核验时间戳，为 YouTube / Bilibili 自动生成 Obsidian 兼容的可点击跳转链接；未核验或不支持平台（如抖音、MOC）保持纯文本，原始 `.srt` 不被修改。
-- **内存态 SRT 术语表（SRT Glossary）**：支持确定性、非模糊的纯内存专业术语纠偏（仅作用于送入 LLM 前的字幕文本，字节级保留 BOM、换行符、时间轴与 VTT 元数据，自动参与分段 Checkpoint 指纹）。
+- **内存态 SRT 术语表（SRT Glossary）**：提供纯内存、确定性、非模糊的专业术语纠偏（当前通过 Python API 的 `glossary` 参数传入，尚无 `--glossary` CLI 参数与持久化配置文件；字节级保留 BOM、换行符、时间轴与 VTT 元数据，自动参与分段 Checkpoint 指纹）。
 - **专题整合（MOC）**：多条同主题视频无损读取完整笔记并在超预算时分批层级汇总，逐条附来源双链、严格溯源。
 - **本地优先**：视频、逐字稿、笔记、数据库等**文件**都保存在本地；但默认配置下，转写音频会发往剪映云、逐字稿会发往 LLM API（见下方「数据边界与隐私」）。
-- **防覆盖与只读校验**：`manual_lock` + AI-SYNC 区块隔离 + Windows 保留文件名保护，绝不覆盖你的手工批注；内置只读确定性 `Note Validator`（`videokb.knowledge.validator`）与只读环境诊断 `videokb doctor`。
+- **防覆盖与只读校验**：`manual_lock` + AI-SYNC 区块隔离 + Windows 保留文件名保护，绝不覆盖你的手工批注；内置只读确定性 `Note Validator`（Python API：`videokb.knowledge.validator`，尚无 `videokb validate` CLI 命令）与只读环境诊断 `videokb doctor`。
 - **模型可切换**：任意 OpenAI 兼容供应商（DeepSeek / Gemini / Claude / Ollama / Moonshot…），并对前导 `<think>...</think>` 推理块做严格 fail-closed 解析。
 
 ## 支持的平台与采集边界
@@ -51,8 +53,8 @@ Obsidian 知识库（防覆盖写入）
 ### 2. 安装
 
 ```bash
-git clone <repo-url>
-cd videokb
+git clone https://github.com/exfutrix/KnowReel.git
+cd KnowReel
 python -m venv .venv
 # Windows
 .venv\Scripts\activate
@@ -115,7 +117,7 @@ python -m videokb failures
 
 ## SQLite 数据库备份与恢复
 
-VideoKB 使用 SQLite WAL 模式存储同步状态，并提供内置备份与安全恢复命令（默认不自动删除或轮转旧备份）：
+KnowReel 使用 SQLite WAL 模式存储同步状态，并提供内置备份与安全恢复命令（默认不自动删除或轮转旧备份）：
 
 ```bash
 # 1. 创建一致性在线备份（默认输出到 archive/backups/ 并生成 .meta.json）
@@ -136,26 +138,33 @@ python -m videokb recover-restore
 
 **操作注意事项与平台差异：**
 
-- **恢复前必须关闭外部 SQLite 工具**：执行 `restore --yes` 或 `recover-restore` 前，请先停止其他 VideoKB 进程，并关闭 DB Browser for SQLite、VS Code SQLite 插件等所有可能持有数据库连接的外部工具。
+- **恢复前必须关闭外部 SQLite 工具**：执行 `restore --yes` 或 `recover-restore` 前，请先停止其他 KnowReel（`videokb`）进程，并关闭 DB Browser for SQLite、VS Code SQLite 插件等所有可能持有数据库连接的外部工具。
 - **跨平台持久化保证差异**：
   - Windows 与 POSIX 均使用操作系统内核文件锁（Windows `LockFileEx` / POSIX `flock`）、SQLite Online Backup API、Restore Journal、恢复前安全副本与回滚后完整性校验。
   - **POSIX（Linux / macOS）**：文件替换与元数据提交后会对父目录执行 `os.fsync(dir_fd)`，确保目录项变更落盘。
   - **Windows（NTFS）**：系统不支持目录句柄 `fsync`，且 `os.replace()` 不具备硬件级 `MOVEFILE_WRITE_THROUGH` 保证；突发物理断电时依靠 Restore Journal 与 SHA-256 校验执行 fail-closed 安全回滚。
 
+## 可校验时间戳深链接、SRT 术语表与 Note Validator
+
+- **可校验时间戳深链接（`videokb.ai.timestamps`）**：自动在单视频笔记生成流程中启用。解析 `.srt`/`.vtt` 真实字幕区间 `[start_sec, end_sec]`（并校验已知视频时长边界），仅将通过核验的 `[MM:SS]` / `[HH:MM:SS]` 时间戳转为 Obsidian 兼容链接（YouTube `?v=<id>&t=<sec>s`、Bilibili `/video/<id>?t=<sec>`）；跳过代码块、行内代码、已有链接、双链与 HTML 注释，严格幂等且不改写原始 `.srt`。抖音、MOC、未知平台与未核验时间戳一律保持纯文本。
+- **内存态 SRT 术语表（`videokb.transcription.glossary`）**：提供 `SrtGlossary` 与 `apply_srt_glossary()`，按单遍最长优先非重叠策略（`exact` / `word` / `literal`，无模糊匹配）在内存中修正字幕正文行，字节级保留 BOM、换行符、时间轴与 VTT 元数据，不改写原始 `.srt` 且自动纳入长视频 Checkpoint 指纹。**当前能力边界**：仅支持通过 Python API 的 `glossary` 参数传入（`generate_note` / `run_incremental` / `run_add` / `run_reanalyze`），**尚无 `--glossary` CLI 参数，尚无持久化配置或术语表文件加载器**。
+- **只读确定性 Note Validator（`videokb.knowledge.validator`）**：提供 `validate_note_text()`、`validate_note_file()` 与 `validate_vault()`，只读校验 YAML Frontmatter、平台身份冲突与 AI-SYNC 标记；`validate_vault()` 默认以 `managed_only` 模式适配真实混合 Obsidian Vault，排除 `.obsidian`/`.trash`/`.git` 等隐藏目录，对 `manual_lock: true` 托管笔记缺失 AI-SYNC 标记降级为 warning，拒绝符号链接与越界路径。**当前能力边界**：仅通过 Python API 使用，**尚无 `videokb validate` CLI 子命令**。
+
 ## 目录结构
 
 ```text
-videokb/
-├── src/videokb/          # 核心包
-│   ├── adapters/         # 平台适配器（douyin/youtube/bilibili）
-│   ├── providers/        # AI Provider（openai_compat 等）
-│   ├── transcription/    # 转写（官方字幕 → ASR）+ 内存 SRT Glossary
-│   ├── ai/               # 笔记生成 + 长视频 Map-Reduce + 时间戳深链接 + MOC 整合
-│   ├── knowledge/        # Obsidian 防覆盖写入 + 只读 Note Validator
-│   ├── storage/          # SQLite 持久化 + 在线备份/安全恢复 + 迁移
-│   ├── doctor.py         # 只读环境诊断（videokb doctor）
-│   ├── models/           # 统一数据模型
-│   └── ui/               # CLI（18 个子命令）
+KnowReel/
+├── src/
+│   └── videokb/          # 核心 Python 包（保持 videokb 包名与 CLI 兼容）
+│       ├── adapters/     # 平台适配器（douyin/youtube/bilibili）
+│       ├── providers/    # AI Provider（openai_compat 等）
+│       ├── transcription/# 转写（官方字幕 → ASR）+ 内存 SRT Glossary
+│       ├── ai/           # 笔记生成 + 长视频 Map-Reduce + 时间戳深链接 + MOC 整合
+│       ├── knowledge/    # Obsidian 防覆盖写入 + 只读 Note Validator
+│       ├── storage/      # SQLite 持久化 + 在线备份/安全恢复 + 迁移
+│       ├── doctor.py     # 只读环境诊断（videokb doctor）
+│       ├── models/       # 统一数据模型
+│       └── ui/           # CLI（18 个子命令）
 ├── tests/                # pytest（双平台 CI：Linux + Windows）
 ├── docs/                 # 使用指南 / 架构说明 / 发布合规清单
 └── scripts/              # secret_scan.py 等
@@ -198,7 +207,7 @@ python -m videokb doctor --json
 
 ```bash
 # 运行全部自动化测试（完全隔离在临时目录，不触碰真实个人数据）
-pytest -v
+pytest -ra
 
 # 运行内置自检（不调用外部 API）
 python -m videokb selftest
@@ -210,7 +219,7 @@ python scripts/secret_scan.py
 常见问题：
 
 - **提示“检测到未完成的恢复事务”**：说明上次数据库恢复异常中断，系统已自动阻断读写以保护数据；请先关闭其他进程后执行 `python -m videokb recover-restore`。
-- **提示“数据库维护锁冲突”或“无法获取独占访问”**：请停止其他 VideoKB 进程，并关闭所有打开 `sync_state.db` 的外部 SQLite 工具。
+- **提示“数据库维护锁冲突”或“无法获取独占访问”**：请停止其他 KnowReel（`videokb`）进程，并关闭所有打开 `sync_state.db` 的外部 SQLite 工具。
 - **抖音 URL 导入报错**：抖音不支持 URL 直接导入，请先用 TikTokDownloader 下载到本地目录后运行 `python -m videokb incremental --platform douyin`。
 - **单条任务转写或 AI 生成失败**：运行 `python -m videokb failures` 查看脱敏错误信息，修复后用 `python -m videokb retry` 重置再运行 `incremental`。
 

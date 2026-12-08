@@ -35,7 +35,7 @@ from videokb.storage import (
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="videokb", description="多平台 AI 视频知识库")
+    parser = argparse.ArgumentParser(prog="videokb", description="KnowReel · 本地优先多平台 AI 视频知识引擎")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_inc = sub.add_parser("incremental", help="增量全流程：采集 → 转写 → AI 笔记")
@@ -96,7 +96,7 @@ def main(argv=None) -> int:
 
     p_res = sub.add_parser("restore", help="从已验证备份恢复数据库（不传 --yes 仅执行预检）")
     p_res.add_argument("backup_path", help="待恢复的 .db 备份文件路径")
-    p_res.add_argument("--yes", action="store_true", help="显式确认执行正式恢复（请先停止其他 VideoKB 进程并关闭外部 SQLite 工具）")
+    p_res.add_argument("--yes", action="store_true", help="显式确认执行正式恢复（请先停止其他 KnowReel 进程并关闭外部 SQLite 工具）")
 
     sub.add_parser("recover-restore", help="仅回滚或收尾未完成的数据库恢复事务（不应用任何新备份）")
 
@@ -147,7 +147,7 @@ def main(argv=None) -> int:
             print(
                 f"恢复预检通过（未修改正式数据库）：{res.backup_path}\n"
                 f"预计恢复记录数：{res.verified_item_count} | SHA-256：{res.sha256[:16]}...\n"
-                f"确认执行恢复请追加 --yes 参数，并先停止其他正在运行的 VideoKB 进程。"
+                f"确认执行恢复请追加 --yes 参数，并先停止其他正在运行的 KnowReel 进程。"
             )
             return 0
         print(

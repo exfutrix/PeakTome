@@ -8,8 +8,10 @@
 
 ## 测试
 
-- [ ] `pytest -q` 通过
-- [ ] 相关端到端验证完成
+- [ ] `pytest -ra` 通过
+- [ ] `python -m videokb selftest` 通过
+- [ ] `python scripts/secret_scan.py` 通过
+- [ ] 相关端到端验证完成（如适用）
 
 ## 影响范围
 

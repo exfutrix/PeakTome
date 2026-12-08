@@ -1,6 +1,6 @@
-# VideoKB 使用流程详解
+# KnowReel 使用流程详解
 
-> 本文件面向用户与开发者，说明 VideoKB（Python 包名 `videokb`）的实际功能、数据边界、CLI 用法与维护方式。
+> 本文件面向用户与开发者，说明 **KnowReel**（本地优先视频知识引擎；为保持向后兼容，Python 包名、导入路径与 CLI 命令保留为 `videokb`）的实际功能、数据边界、CLI 用法与维护方式。
 > 配套文档：[README.md](../README.md) · [README_EN.md](../README_EN.md) · [architecture.md](architecture.md) · [SECURITY.md](../SECURITY.md)
 
 ---
@@ -25,7 +25,7 @@
 ## 2. 目录结构
 
 ```text
-videokb/
+KnowReel/
 ├── README.md  README_EN.md          # 中英文项目介绍
 ├── LICENSE  CONTRIBUTING.md  CODE_OF_CONDUCT.md  SECURITY.md  CHANGELOG.md
 ├── .gitignore  .env.example         # .env.example 是占位符模板
@@ -34,7 +34,8 @@ videokb/
 │   ├── ISSUE_TEMPLATE/              # bug_report.yml / feature_request.yml
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── workflows/ci.yml             # 双平台 CI（Ubuntu + Windows × Python 3.11/3.12）
-├── src/videokb/                     # 核心包
+├── src/
+│   └── videokb/                     # 核心 Python 包（保持 videokb 兼容命名）
 │   ├── __main__.py                  # python -m videokb 入口
 │   ├── config.py                    # 配置加载（跨平台默认值）
 │   ├── doctor.py                    # 只读环境/配置/数据库/Obsidian 诊断
@@ -308,7 +309,7 @@ python -m videokb migrate       # 旧库迁移（videos → items，幂等）
 
 ### 8.1 专题汇总（MOC）
 - **触发**：`moc <主题> --min-notes N`。优先匹配 Frontmatter `tags`（支持 PyYAML 解析与损坏 YAML 的正则兜底），再匹配文件名与完整笔记正文，命中数 ≥ `min_notes` 才生成。
-- **无损读取与预算分批**：读取完整笔记正文（去除 Frontmatter 与 AI-SYNC 标记，保留人工批注），**不做静默的固定字数截断**；当总输入超过估算 Token 预算（默认 48000 tokens）时，自动按预算分批提炼再层级合并，保证全部命中笔记都被纳入综合。
+- **篇数上限与无损正文汇总**：`collect_topic_notes()` 默认最多选取 `max_notes=35` 篇命中笔记（按标签 → 文件名 → 正文优先级排序）；对选中的每篇笔记均**无损读取完整正文**（去除 Frontmatter 与 AI-SYNC 标记，保留人工批注，不做固定字数截断），并在总输入超过估算 Token 预算（默认 48000 tokens）时自动分批提炼再层级合并，确保全部入选笔记均被纳入综合。
 - **输出**：`ObsidianVault/99-专题汇总-MOC/MOC-<主题>系统化学习指南.md`。
 - **五段式结构**：一、核心概念与原理 → 二、主流方案与工具对比 → 三、工程落地步骤与关键参数 → 四、常见踩坑与避坑清单 → 五、进阶研究路线图。
 - **严格溯源**：每条结论附 `[[原笔记名]]` 双链，不编造。
@@ -322,6 +323,7 @@ python -m videokb migrate       # 旧库迁移（videos → items，幂等）
 - 面向调用方/流水线提供可选 `SrtGlossary` 纠偏能力，修正 ASR 常见专业术语误识别（如 `Lang Chain` → `LangChain`）。
 - 纯内存执行、确定性匹配（支持 `exact` / `word` / `literal`，无模糊匹配，单遍最长优先非重叠替换），字节级保留原字幕 BOM、换行符、序号、时间轴与 VTT 元数据，不写回 `.srt`，且不改变时间戳核验时间线。
 - 启用有效规则时，自动将术语表指纹纳入长视频分段 Checkpoint 指纹（规则变更自动失效旧缓存）。
+- **当前入口与边界**：仅通过 Python API 的 `glossary` 参数传入（`generate_note` / `run_incremental` / `run_add` / `run_reanalyze`）；**尚无 `--glossary` CLI 参数，尚无持久化配置或术语表文件加载器**。
 
 ---
 
@@ -334,7 +336,7 @@ python -m videokb migrate       # 旧库迁移（videos → items，幂等）
   - 存在且 `manual_lock=true` → 绝对跳过；
   - 存在且未开 `--update-ai-zone` → 跳过；
   - 开 `--update-ai-zone` 且未加锁 → 仅替换 AI-SYNC 区块，保留 YAML 人工字段与批注区。
-- **只读 Note Validator**（`videokb.knowledge.validator`）：提供 `validate_note_text()`、`validate_note_file()` 与 `validate_vault()`，只读检测 Frontmatter 合法性、身份冲突与 AI-SYNC 标记完整性；`validate_vault()` 默认以 `managed_only` 模式扫描真实混合 Vault，自动跳过 `.obsidian` / `.trash` / `.git` 等隐藏目录，拒绝符号链接与越界路径。
+- **只读 Note Validator**（`videokb.knowledge.validator`）：提供 `validate_note_text()`、`validate_note_file()` 与 `validate_vault()`，只读检测 Frontmatter 合法性、身份冲突与 AI-SYNC 标记完整性；`validate_vault()` 默认以 `managed_only` 模式扫描真实混合 Vault，自动跳过 `.obsidian` / `.trash` / `.git` 等隐藏目录，拒绝符号链接与越界路径。**当前入口与边界**：仅通过 Python API 使用，**尚无 `videokb validate` CLI 子命令**。
 
 ---
 
@@ -393,7 +395,7 @@ fetch_subtitles(item, dest_dir) -> Path | None
 | `未配置 LLM_API_KEY` | `.env` 未填 `LLM_API_KEY` |
 | `抖音适配器暂不支持 URL 直接导入` | 请先用 TikTokDownloader 下载到本地目录后运行 `incremental --platform douyin` |
 | `检测到未完成的恢复事务` | 上次 `restore --yes` 异常中断；关闭其他进程后运行 `python -m videokb recover-restore` |
-| `数据库维护锁冲突` / `无法获取独占访问` | 停止其他 VideoKB 进程并关闭打开 `sync_state.db` 的外部 SQLite 工具 |
+| `数据库维护锁冲突` / `无法获取独占访问` | 停止其他 KnowReel（`videokb`）进程并关闭打开 `sync_state.db` 的外部 SQLite 工具 |
 | `转写失败` | ASR 引擎不支持该语言或上游限流；长视频可试 `jianying` 或本地 `whisper-cpp` |
 | `HTTP 412`（B 站搜索） | 搜索接口风控，改用直链 `import` / `add` |
 | 抖音作者名被截断 | 文件名中作者昵称含连字符 `-` 的已知上游格式歧义 |

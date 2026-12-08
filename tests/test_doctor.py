@@ -479,7 +479,7 @@ def test_doctor_cli_subprocess_json_schema_and_exit_codes(tmp_path):
     # 文本输出同样正常退出 0 且不泄露 API Key
     proc_txt = _run_cli_doctor(tmp_path, base_env)
     assert proc_txt.returncode == 0
-    assert "VideoKB Doctor" in proc_txt.stdout
+    assert "KnowReel Doctor" in proc_txt.stdout
     assert "LLM_API_KEY: configured" in proc_txt.stdout
     assert _fake_api_key() not in proc_txt.stdout
 
