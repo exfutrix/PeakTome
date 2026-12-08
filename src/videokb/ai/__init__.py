@@ -59,8 +59,10 @@ from .timestamps import (
     VerifiedCueSpan,
     build_platform_timestamp_url,
     build_timestamp_source_index,
+    format_display_timestamp,
     is_verified_timestamp,
     linkify_verified_timestamps,
+    normalize_timestamps,
     parse_display_timestamp,
     parse_srt_time_to_seconds,
 )
@@ -86,7 +88,7 @@ __all__ = [
     "validate_final_note_payload", "validate_intermediate_payload",
     "collect_topic_notes", "synthesize_moc",
     "SUPPORTED_DEEP_LINK_PLATFORMS", "VerifiedCueSpan", "TimestampSourceIndex",
-    "parse_srt_time_to_seconds", "parse_display_timestamp",
+    "parse_srt_time_to_seconds", "parse_display_timestamp", "format_display_timestamp",
     "build_timestamp_source_index", "is_verified_timestamp",
-    "build_platform_timestamp_url", "linkify_verified_timestamps",
+    "build_platform_timestamp_url", "normalize_timestamps", "linkify_verified_timestamps",
 ]

@@ -213,3 +213,48 @@ def test_fm_user_content_not_overwritten(tmp_path):
     p.write_text(text, encoding="utf-8")
     write_note_safely(p, fm, "第二版", allow_update_ai_zone=True, vault_dir=tmp_path)
     assert "用户自己的笔记内容" in p.read_text(encoding="utf-8")
+
+
+# ---- Goal 2 子批次 A：Obsidian YAML 标签确定性清洗 ----
+
+def test_sanitize_obsidian_tags_rules():
+    from videokb.knowledge import sanitize_obsidian_tag, sanitize_obsidian_tags
+
+    assert sanitize_obsidian_tag("Super Agent") == "Super-Agent"
+    assert sanitize_obsidian_tag("  ##AI  编程  ") == "AI-编程"
+    assert sanitize_obsidian_tag("AI/Agent 架构") == "AI/Agent-架构"
+    assert sanitize_obsidian_tag("C++ & Rust!") == "C-Rust"
+    assert sanitize_obsidian_tag("///---###") == ""
+    assert sanitize_obsidian_tag(None) == ""
+    assert sanitize_obsidian_tag(True) == ""
+
+    cleaned = sanitize_obsidian_tags(
+        [
+            "Super Agent",
+            "#Super Agent",
+            "  Router-Worker  ",
+            "AI: 工具?",
+            "AI/ML",
+            "   ",
+            "###",
+            None,
+            "MCP",
+        ]
+    )
+    assert cleaned == ["Super-Agent", "Router-Worker", "AI-工具", "AI/ML", "MCP"]
+
+
+def test_write_note_safely_sanitizes_frontmatter_tags(tmp_path):
+    from videokb.knowledge import parse_frontmatter, write_note_safely
+
+    p = tmp_path / "tags_clean.md"
+    fm = {
+        "platform": "bilibili",
+        "platform_id": "BV1kr4h6fExw",
+        "title": "标签清洗测试",
+        "tags": ["视频知识库", "Super Agent", "#AI 工具", "Super Agent", "###", ""],
+    }
+    assert write_note_safely(p, fm, "AI 正文", vault_dir=tmp_path) == "created"
+    parsed = parse_frontmatter(p.read_text(encoding="utf-8"))
+    assert parsed["tags"] == ["视频知识库", "Super-Agent", "AI-工具"]
+    assert all(" " not in t and not t.startswith("#") for t in parsed["tags"])

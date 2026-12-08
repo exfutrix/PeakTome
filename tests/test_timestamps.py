@@ -9,8 +9,10 @@ from videokb.ai.notes import LongVideoConfig, build_ai_block, generate_note
 from videokb.ai.timestamps import (
     build_platform_timestamp_url,
     build_timestamp_source_index,
+    format_display_timestamp,
     is_verified_timestamp,
     linkify_verified_timestamps,
+    normalize_timestamps,
     parse_display_timestamp,
     parse_srt_time_to_seconds,
 )
@@ -51,10 +53,10 @@ def test_verified_youtube_and_bilibili_timestamp_links():
         video_duration=4000,
     )
     assert f"[00:10](https://www.youtube.com/watch?v={YT_ID}&t=10s)" in yt_out
-    assert f"[01:25 #2](https://www.youtube.com/watch?v={YT_ID}&t=85s)" in yt_out
+    assert f"[01:25](https://www.youtube.com/watch?v={YT_ID}&t=85s)" in yt_out
     assert f"[01:28](https://www.youtube.com/watch?v={YT_ID}&t=88s)" in yt_out
-    assert f"[01:02:05 #3](https://www.youtube.com/watch?v={YT_ID}&t=3725s)" in yt_out
-    assert f"[1:02:09](https://www.youtube.com/watch?v={YT_ID}&t=3729s)" in yt_out
+    assert f"[01:02:05](https://www.youtube.com/watch?v={YT_ID}&t=3725s)" in yt_out
+    assert f"[01:02:09](https://www.youtube.com/watch?v={YT_ID}&t=3729s)" in yt_out
 
     # Bilibili BV 与分 P 保留
     bv_out = linkify_verified_timestamps(
@@ -64,7 +66,7 @@ def test_verified_youtube_and_bilibili_timestamp_links():
         transcript_text=SAMPLE_SRT,
         source_url=f"https://www.bilibili.com/video/{BV_ID}?p=3",
     )
-    assert bv_out == f"参考 [01:25 #2](https://www.bilibili.com/video/{BV_ID}?p=3&t=85)"
+    assert bv_out == f"参考 [01:25](https://www.bilibili.com/video/{BV_ID}?p=3&t=85)"
 
     # Bilibili av 号（不带分 P）
     av_out = linkify_verified_timestamps(
@@ -116,7 +118,7 @@ def test_unverified_and_hallucinated_timestamps_remain_plain_text():
     assert "[05:00](" not in out and "[05:00]" in out
     assert "[01:25 #999](" not in out and "[01:25 #999]" in out
     assert "[01:25 #1](" not in out and "[01:25 #1]" in out
-    assert f"[01:25 #2](https://www.youtube.com/watch?v={YT_ID}&t=85s)" in out
+    assert f"[01:25](https://www.youtube.com/watch?v={YT_ID}&t=85s)" in out
 
 
 # ---- 3. 超出视频时长的时间戳 ----
@@ -131,7 +133,7 @@ def test_timestamps_exceeding_video_duration_are_not_linked():
         transcript_text=SAMPLE_SRT,
         video_duration=120,
     )
-    assert f"[01:25 #2](https://www.youtube.com/watch?v={YT_ID}&t=85s)" in out
+    assert f"[01:25](https://www.youtube.com/watch?v={YT_ID}&t=85s)" in out
     assert "[01:02:05 #3](" not in out
     assert "[01:02:05 #3]" in out
 
@@ -205,7 +207,7 @@ def test_existing_markdown_links_and_special_constructs_are_not_corrupted():
     # 前 10 行全部原样保留，零改动
     assert lines[:10] == md.splitlines()[:10]
     # 仅最后一行正常时间戳被转换
-    assert lines[10] == f"正常可链：末尾 [01:25 #2](https://www.youtube.com/watch?v={YT_ID}&t=85s)"
+    assert lines[10] == f"正常可链：末尾 [01:25](https://www.youtube.com/watch?v={YT_ID}&t=85s)"
 
 
 # ---- 6. 保护围栏代码块与行内代码 ----
@@ -319,9 +321,8 @@ def test_end_to_end_note_generation_preserves_srt_bytes_and_manual_edits(tmp_pat
 
     ai_block = result["ai_block"]
     assert f"[00:10](https://www.youtube.com/watch?v={YT_ID}&t=10s)" in ai_block
-    assert f"[01:25 #2](https://www.youtube.com/watch?v={YT_ID}&t=85s)" in ai_block
     assert f"[01:25](https://www.youtube.com/watch?v={YT_ID}&t=85s)" in ai_block
-    assert f"[01:02:05 #3](https://www.youtube.com/watch?v={YT_ID}&t=3725s)" in ai_block
+    assert f"[01:02:05](https://www.youtube.com/watch?v={YT_ID}&t=3725s)" in ai_block
     assert f"[01:28](https://www.youtube.com/watch?v={YT_ID}&t=88s)" in ai_block
     # 编造时间戳与代码块内时间戳绝不被链接化
     assert "[08:00](" not in ai_block and "[08:00]" in ai_block
@@ -379,3 +380,86 @@ def test_timestamp_parsers_and_malformed_cues():
     # 无 item/transcript_text 直接调用 build_ai_block 保持向后兼容，不生成链接
     raw_block = build_ai_block({"structured_notes": "参考 [01:25]"})
     assert "[01:25](" not in raw_block and "[01:25]" in raw_block
+
+
+# ---- 10. Goal 2 子批次 A：残缺时间戳修复、连续堆叠收敛与统一格式 ----
+
+def test_format_display_timestamp():
+    assert format_display_timestamp(0) == "00:00"
+    assert format_display_timestamp(85) == "01:25"
+    assert format_display_timestamp(3599) == "59:59"
+    assert format_display_timestamp(3600) == "01:00:00"
+    assert format_display_timestamp(3725) == "01:02:05"
+
+
+def test_malformed_and_stacked_timestamps_collapse_and_linkify():
+    md = "\n".join(
+        [
+            "- 连续堆叠（紧邻）：结论见 [00:00:10 #1][00:01:25 #2][01:02:05 #3]",
+            "- 连续堆叠（分隔符）：见 [00:01:25 #2]、[01:02:05 #3], [00:00:10 #1]",
+            "- 区间字幕序号：机制说明 [00:01:25 #2-#3]",
+            "- 漏方括号残缺：门卫过滤 00:01:25 #2",
+            "- 漏右方括号残缺：总结 [00:00:10 #1。",
+            "- 漏左方括号残缺：结论 01:02:05 #3]",
+            "- 首个编造+次个合法：回退选择 [00:01:25 #999][00:01:25 #2]",
+            "- 普通时钟不误伤：会议定在 10:30 开始，区间 [00:00 - 01:30] 保留。",
+        ]
+    )
+    out = linkify_verified_timestamps(
+        md,
+        platform=Platform.BILIBILI,
+        platform_id=BV_ID,
+        transcript_text=SAMPLE_SRT,
+        video_duration=4000,
+    )
+    lines = out.splitlines()
+    assert lines[0] == f"- 连续堆叠（紧邻）：结论见 [00:10](https://www.bilibili.com/video/{BV_ID}?t=10)"
+    assert lines[1] == f"- 连续堆叠（分隔符）：见 [01:25](https://www.bilibili.com/video/{BV_ID}?t=85)"
+    assert lines[2] == f"- 区间字幕序号：机制说明 [01:25](https://www.bilibili.com/video/{BV_ID}?t=85)"
+    assert lines[3] == f"- 漏方括号残缺：门卫过滤 [01:25](https://www.bilibili.com/video/{BV_ID}?t=85)"
+    assert lines[4] == f"- 漏右方括号残缺：总结 [00:10](https://www.bilibili.com/video/{BV_ID}?t=10)。"
+    assert lines[5] == f"- 漏左方括号残缺：结论 [01:02:05](https://www.bilibili.com/video/{BV_ID}?t=3725)"
+    assert lines[6] == f"- 首个编造+次个合法：回退选择 [01:25](https://www.bilibili.com/video/{BV_ID}?t=85)"
+    assert lines[7] == "- 普通时钟不误伤：会议定在 10:30 开始，区间 [00:00 - 01:30] 保留。"
+
+    # 幂等性验证
+    assert (
+        linkify_verified_timestamps(
+            out,
+            platform=Platform.BILIBILI,
+            platform_id=BV_ID,
+            transcript_text=SAMPLE_SRT,
+            video_duration=4000,
+        )
+        == out
+    )
+
+
+def test_normalize_timestamps_without_links_and_douyin_fallback():
+    md = (
+        "- 堆叠 [00:08:34 #269][00:08:36 #270][00:08:38 #271]\n"
+        "- 残缺 00:06:00 #190 与超1小时 [1:02:05 #3]\n"
+        "- 代码保护 `[00:08:34 #269][00:08:36 #270]`\n"
+        "```\n00:06:00 #190\n```\n"
+    )
+    cleaned = normalize_timestamps(md)
+    assert "- 堆叠 [08:34]\n" in cleaned
+    assert "- 残缺 [06:00] 与超1小时 [01:02:05]\n" in cleaned
+    assert "`[00:08:34 #269][00:08:36 #270]`" in cleaned
+    assert "```\n00:06:00 #190\n```" in cleaned
+    assert "](" not in cleaned
+    # 幂等
+    assert normalize_timestamps(cleaned) == cleaned
+
+    # Douyin 平台通过 build_ai_block 也应完成时间戳清洗且不生成链接
+    dy_item = VideoRecord(platform=Platform.DOUYIN, platform_id=DY_ID, title="抖音测试")
+    block = build_ai_block(
+        {"structured_notes": "结论见 [00:08:34 #269][00:08:36 #270]，另见 00:06:00 #190"},
+        item=dy_item,
+        transcript_text=SAMPLE_SRT,
+    )
+    assert "[08:34]" in block
+    assert "[06:00]" in block
+    assert "#269" not in block
+    assert "#190" not in block
+    assert "](" not in block

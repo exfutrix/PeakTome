@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from videokb.knowledge.obsidian import sanitize_obsidian_tags
 from videokb.models import VideoRecord
 from videokb.transcription.glossary import SrtGlossary, apply_srt_glossary
 from videokb.providers.base import (
@@ -49,7 +50,12 @@ from .output_validator import (
     validate_final_note_payload,
     validate_intermediate_payload,
 )
-from .timestamps import linkify_verified_timestamps
+from .timestamps import (
+    build_platform_timestamp_url,
+    build_timestamp_source_index,
+    linkify_verified_timestamps,
+    normalize_timestamps,
+)
 
 CATEGORY_DIRS = {
     "AI与大模型": "01-AI与大模型",
@@ -552,15 +558,18 @@ def build_ai_block(
 {further_md}
 """
     if item is not None and transcript_text:
-        return linkify_verified_timestamps(
-            rendered,
-            platform=item.platform,
-            platform_id=item.platform_id,
-            transcript_text=transcript_text,
-            source_url=item.url,
-            video_duration=item.duration,
-        )
-    return rendered
+        if build_platform_timestamp_url(item.platform, item.platform_id, 0, source_url=item.url) is not None:
+            src_idx = build_timestamp_source_index(transcript_text)
+            if src_idx.has_verified_cues:
+                return linkify_verified_timestamps(
+                    rendered,
+                    platform=item.platform,
+                    platform_id=item.platform_id,
+                    source_index=src_idx,
+                    source_url=item.url,
+                    video_duration=item.duration,
+                )
+    return normalize_timestamps(rendered)
 
 
 def _format_note_result(
@@ -576,12 +585,9 @@ def _format_note_result(
     raw_tags = data.get("tags", [])
     if not isinstance(raw_tags, list):
         raw_tags = []
-    tags = list(
-        dict.fromkeys(
-            ["视频知识库", item.platform.value, category]
-            + [str(t).lstrip("#") for t in raw_tags if str(t).strip()]
-        )
-    )
+    tags = sanitize_obsidian_tags(
+        ["视频知识库", item.platform.value, category] + list(raw_tags)
+    ) or ["视频知识库"]
     return {
         "category": category,
         "folder": dirs.get(category, "00-Inbox-待复核"),

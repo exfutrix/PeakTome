@@ -333,8 +333,8 @@ def test_generate_note_short_video_with_glossary_and_timestamp_links():
     assert res["analysis_meta"]["glossary_applied"] is True
     assert res["analysis_meta"]["glossary_replacement_count"] == 2
     assert res["analysis_meta"]["glossary_fingerprint"] == glossary.fingerprint()
-    # C.2 Timestamp Deep Links 正常工作
-    assert f"[00:10 #1](https://www.youtube.com/watch?v={YT_ID}&t=10s)" in res["ai_block"]
+    # C.2 Timestamp Deep Links 正常工作（统一为 [MM:SS] 格式）
+    assert f"[00:10](https://www.youtube.com/watch?v={YT_ID}&t=10s)" in res["ai_block"]
     assert f"[00:12](https://www.youtube.com/watch?v={YT_ID}&t=12s)" in res["ai_block"]
 
     # 无 Glossary 时保持完全旧行为
@@ -417,8 +417,8 @@ def test_long_video_chunked_checkpoint_resume_invalidation_and_final_cache(tmp_p
     res = generate_note(item, long_srt, _LongProvider(), long_video_cfg=cfg, checkpoint_file=cp_file, glossary=glossary_v1)
     assert res["analysis_meta"]["mode"] == "chunked"
     assert res["analysis_meta"]["glossary_applied"] is True
-    assert f"[00:00 #1](https://www.youtube.com/watch?v={YT_ID}&t=0s)" in res["ai_block"]
-    assert f"[00:10 #2](https://www.youtube.com/watch?v={YT_ID}&t=10s)" in res["ai_block"]
+    assert f"[00:00](https://www.youtube.com/watch?v={YT_ID}&t=0s)" in res["ai_block"]
+    assert f"[00:10](https://www.youtube.com/watch?v={YT_ID}&t=10s)" in res["ai_block"]
     resumed_map_calls = calls.count("map")
     total_chunks = res["analysis_meta"]["chunk_count"]
     assert resumed_map_calls == total_chunks - 1  # map#1 被精确复用
@@ -540,4 +540,4 @@ def test_pipeline_end_to_end_retry_with_glossary_preserves_original_srt(tmp_path
     md_files = list(cfg.vault_dir.rglob("*.md"))
     assert len(md_files) == 1
     md_text = md_files[0].read_text(encoding="utf-8")
-    assert f"[00:10 #1](https://www.youtube.com/watch?v={YT_ID}&t=10s)" in md_text
+    assert f"[00:10](https://www.youtube.com/watch?v={YT_ID}&t=10s)" in md_text

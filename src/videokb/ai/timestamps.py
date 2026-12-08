@@ -30,8 +30,16 @@ _DISPLAY_TIME_RE = re.compile(
     r"^(?:(?P<h>\d{1,2}):)?(?P<m>\d{1,2}):(?P<s>\d{2})$"
 )
 _TIMESTAMP_TOKEN_RE = re.compile(
-    r"^\[(?P<clock>(?:\d{1,2}:)?\d{1,2}:\d{2})(?:\s+#(?P<cue>\d+))?\]"
+    r"^\[(?P<clock>(?:\d{1,2}:)?\d{1,2}:\d{2})(?:\s+#(?P<cue>\d+)(?:\s*[-–~]\s*#?\d+|\s*,\s*#?\d+)*)?\]"
 )
+_MALFORMED_OPEN_TS_RE = re.compile(
+    r"^\[(?P<clock>(?:\d{1,2}:)?\d{1,2}:\d{2})\s+#(?P<cue>\d+)(?:\s*[-–~]\s*#?\d+|\s*,\s*#?\d+)*(?![\d\]])"
+)
+_MALFORMED_BARE_TS_RE = re.compile(
+    r"^(?P<clock>(?:\d{1,2}:)?\d{1,2}:\d{2})\s+#(?P<cue>\d+)(?:\s*[-–~]\s*#?\d+|\s*,\s*#?\d+)*\]?"
+)
+_STACK_SEP_RE = re.compile(r"^[ \t]*[,，、]?[ \t]*")
+_BARE_TS_PREV_FORBIDDEN_RE = re.compile(r"[0-9A-Za-z_:\[\\]")
 _YOUTUBE_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
 _BILIBILI_BV_RE = re.compile(r"^BV[0-9A-Za-z]{10}$")
 _BILIBILI_AV_RE = re.compile(r"^av\d+$")
@@ -89,6 +97,17 @@ def parse_display_timestamp(clock: str) -> int | None:
     if m.group("h") is not None and minutes >= 60:
         return None
     return h * 3600 + minutes * 60 + seconds
+
+
+def format_display_timestamp(seconds: int) -> str:
+    """将非负整数秒统一格式化为 MM:SS（>= 1 小时为 HH:MM:SS）。"""
+    if seconds < 0:
+        raise ValueError(f"seconds must be >= 0, got {seconds}")
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
 
 
 def build_timestamp_source_index(transcript_text: str) -> TimestampSourceIndex:
@@ -307,7 +326,14 @@ def _try_consume_existing_markdown_link(line: str, start: int) -> int | None:
         return None
 
     # 引用链接/图片：[label][ref] 或 [label][]
+    # 注意：连续堆叠的时间戳如 [00:10 #1][00:15 #2] 不是引用链接，交由时间戳收敛逻辑处理
     if line[after] == "[":
+        if (
+            line[start] == "["
+            and _TIMESTAMP_TOKEN_RE.match(line[bracket_start:]) is not None
+            and _TIMESTAMP_TOKEN_RE.match(line[after:]) is not None
+        ):
+            return None
         close_ref = _find_matching_bracket(line, after)
         if close_ref is not None:
             return close_ref + 1
@@ -331,18 +357,105 @@ def _try_consume_wikilink(line: str, start: int) -> int | None:
     return end_idx + 2
 
 
-def _linkify_line(
+@dataclass(frozen=True)
+class _ParsedTimestampToken:
+    raw: str
+    end: int
+    clock: str
+    cue: str | None
+    seconds: int | None
+    malformed: bool
+
+
+def _match_timestamp_token(line: str, pos: int) -> _ParsedTimestampToken | None:
+    """在 line[pos:] 处匹配完整方括号时间戳或带 #序号 的残缺时间戳。"""
+    ch = line[pos]
+    if ch == "[":
+        if _is_escaped(line, pos):
+            return None
+        m = _TIMESTAMP_TOKEN_RE.match(line[pos:])
+        if m:
+            clock = m.group("clock")
+            return _ParsedTimestampToken(
+                raw=m.group(0),
+                end=pos + len(m.group(0)),
+                clock=clock,
+                cue=m.group("cue"),
+                seconds=parse_display_timestamp(clock),
+                malformed=False,
+            )
+        m_open = _MALFORMED_OPEN_TS_RE.match(line[pos:])
+        if m_open:
+            clock = m_open.group("clock")
+            return _ParsedTimestampToken(
+                raw=m_open.group(0),
+                end=pos + len(m_open.group(0)),
+                clock=clock,
+                cue=m_open.group("cue"),
+                seconds=parse_display_timestamp(clock),
+                malformed=True,
+            )
+        return None
+
+    if ch.isdigit():
+        if pos > 0 and _BARE_TS_PREV_FORBIDDEN_RE.match(line[pos - 1]):
+            return None
+        m_bare = _MALFORMED_BARE_TS_RE.match(line[pos:])
+        if m_bare:
+            clock = m_bare.group("clock")
+            return _ParsedTimestampToken(
+                raw=m_bare.group(0),
+                end=pos + len(m_bare.group(0)),
+                clock=clock,
+                cue=m_bare.group("cue"),
+                seconds=parse_display_timestamp(clock),
+                malformed=True,
+            )
+    return None
+
+
+def _collect_stacked_timestamp_tokens(
+    line: str,
+    first: _ParsedTimestampToken,
+) -> tuple[list[_ParsedTimestampToken], int]:
+    """从首个候选时间戳起，贪心收集同一位置紧邻连续堆叠的时间戳组。"""
+    group = [first]
+    cursor = first.end
+    n = len(line)
+    while cursor < n:
+        sep_m = _STACK_SEP_RE.match(line[cursor:])
+        if not sep_m:
+            break
+        next_pos = cursor + len(sep_m.group(0))
+        if next_pos >= n:
+            break
+        # 已有 Markdown 链接或双链不并入堆叠组
+        if line[next_pos] in ("!", "[") and not _is_escaped(line, next_pos):
+            if _try_consume_existing_markdown_link(line, next_pos) is not None:
+                break
+            if _try_consume_wikilink(line, next_pos) is not None:
+                break
+        nxt = _match_timestamp_token(line, next_pos)
+        if nxt is None:
+            break
+        group.append(nxt)
+        cursor = nxt.end
+    return group, cursor
+
+
+def _process_line(
     line: str,
     *,
-    platform: Platform | str,
+    platform: Platform | str | None,
     platform_id: str,
-    source_index: TimestampSourceIndex,
+    source_index: TimestampSourceIndex | None,
     source_url: str,
     video_duration: int,
 ) -> str:
     if _REF_DEF_RE.match(line):
         return line
 
+    linkify_enabled = source_index is not None and platform is not None
     n = len(line)
     out: list[str] = []
     i = 0
@@ -392,34 +505,52 @@ def _linkify_line(
                 i = wiki_end
                 continue
 
-        # 5) 独立候选时间戳 `[MM:SS]` / `[HH:MM:SS]` / `[MM:SS #N]`
-        if ch == "[" and not _is_escaped(line, i):
-            ts_m = _TIMESTAMP_TOKEN_RE.match(line[i:])
-            if ts_m:
-                raw_token = ts_m.group(0)
-                clock = ts_m.group("clock")
-                cue = ts_m.group("cue")
-                seconds = parse_display_timestamp(clock)
-                if seconds is not None and is_verified_timestamp(
-                    seconds,
-                    source_index,
-                    cue_index=cue,
-                    video_duration=video_duration,
-                ):
-                    url = build_platform_timestamp_url(
-                        platform,
-                        platform_id,
-                        seconds,
-                        source_url=source_url,
-                    )
-                    if url is not None:
-                        label = raw_token[1:-1]
-                        out.append(f"[{label}]({url})")
-                        i += len(raw_token)
+        # 5) 候选时间戳（含残缺格式与连续堆叠收敛）
+        tok = _match_timestamp_token(line, i)
+        if tok is not None:
+            group, group_end = _collect_stacked_timestamp_tokens(line, tok)
+            if linkify_enabled:
+                assert source_index is not None and platform is not None
+                chosen_verified: tuple[_ParsedTimestampToken, str] | None = None
+                for cand in group:
+                    if cand.seconds is None:
                         continue
-                out.append(raw_token)
-                i += len(raw_token)
-                continue
+                    if is_verified_timestamp(
+                        cand.seconds,
+                        source_index,
+                        cue_index=cand.cue,
+                        video_duration=video_duration,
+                    ):
+                        url = build_platform_timestamp_url(
+                            platform,
+                            platform_id,
+                            cand.seconds,
+                            source_url=source_url,
+                        )
+                        if url is not None:
+                            chosen_verified = (cand, url)
+                            break
+                if chosen_verified is not None:
+                    cand, url = chosen_verified
+                    assert cand.seconds is not None
+                    label = format_display_timestamp(cand.seconds)
+                    out.append(f"[{label}]({url})")
+                else:
+                    # 全部未通过验证：保留首个原样（含未验证 #cue，防止二次调用误通过并维持幂等）
+                    first = group[0]
+                    if first.malformed and first.seconds is not None and first.cue is not None:
+                        out.append(f"[{format_display_timestamp(first.seconds)} #{first.cue}]")
+                    else:
+                        out.append(first.raw)
+            else:
+                # 纯清洗模式：收敛堆叠、修复残缺、统一 [MM:SS] / [HH:MM:SS]，不生成链接
+                first_valid = next((c for c in group if c.seconds is not None), None)
+                if first_valid is not None and first_valid.seconds is not None:
+                    out.append(f"[{format_display_timestamp(first_valid.seconds)}]")
+                else:
+                    out.append(group[0].raw)
+            i = group_end
+            continue
 
         out.append(ch)
         i += 1
@@ -427,31 +558,15 @@ def _linkify_line(
     return "".join(out)
 
 
-def linkify_verified_timestamps(
+def _transform_markdown_outside_fences(
     markdown: str,
     *,
-    platform: Platform | str,
+    platform: Platform | str | None,
     platform_id: str,
-    transcript_text: str | None = None,
-    source_index: TimestampSourceIndex | None = None,
-    source_url: str = "",
-    video_duration: int = 0,
+    source_index: TimestampSourceIndex | None,
+    source_url: str,
+    video_duration: int,
 ) -> str:
-    """将 Markdown 中经过原始字幕来源验证的时间戳转换为平台跳转链接（幂等、纯函数）。
-
-    若平台不支持、视频 ID 非法、或缺少可验证字幕时间轴，则原样返回 markdown。
-    """
-    if not markdown:
-        return markdown
-
-    # 平台与视频 ID 前置快速校验：不支持平台或非法 ID 绝不改动任何文本
-    if build_platform_timestamp_url(platform, platform_id, 0, source_url=source_url) is None:
-        return markdown
-
-    idx = source_index if source_index is not None else build_timestamp_source_index(transcript_text or "")
-    if not idx.has_verified_cues:
-        return markdown
-
     result_lines: list[str] = []
     in_fence: tuple[str, int] | None = None
 
@@ -475,14 +590,70 @@ def linkify_verified_timestamps(
                 continue
 
         result_lines.append(
-            _linkify_line(
+            _process_line(
                 line,
                 platform=platform,
                 platform_id=platform_id,
-                source_index=idx,
+                source_index=source_index,
                 source_url=source_url,
                 video_duration=video_duration,
             )
         )
 
     return "".join(result_lines)
+
+
+def normalize_timestamps(markdown: str) -> str:
+    """确定性清洗 Markdown 中的时间戳：修复残缺格式、收敛连续堆叠并统一为 [MM:SS]/[HH:MM:SS]。
+
+    不生成任何跳转链接；严格保护代码块、行内代码、已有链接、双链与 HTML 注释，完全幂等。
+    """
+    if not markdown:
+        return markdown
+    return _transform_markdown_outside_fences(
+        markdown,
+        platform=None,
+        platform_id="",
+        source_index=None,
+        source_url="",
+        video_duration=0,
+    )
+
+
+def linkify_verified_timestamps(
+    markdown: str,
+    *,
+    platform: Platform | str,
+    platform_id: str,
+    transcript_text: str | None = None,
+    source_index: TimestampSourceIndex | None = None,
+    source_url: str = "",
+    video_duration: int = 0,
+) -> str:
+    """将 Markdown 中经过原始字幕来源验证的时间戳清洗收敛并转换为平台跳转链接（幂等、纯函数）。
+
+    行为：
+    - 修复残缺时间戳格式（如漏方括号的 `00:06:00 #190`）；
+    - 收敛同一位置连续堆叠的多个时间戳（仅保留首个关键时间点）；
+    - 统一格式为 `[MM:SS]`（>= 1 小时为 `[HH:MM:SS]`）并转为对应平台可点击链接；
+    - 若平台不支持、视频 ID 非法、或缺少可验证字幕时间轴，则原样返回 markdown。
+    """
+    if not markdown:
+        return markdown
+
+    # 平台与视频 ID 前置快速校验：不支持平台或非法 ID 绝不改动任何文本
+    if build_platform_timestamp_url(platform, platform_id, 0, source_url=source_url) is None:
+        return markdown
+
+    idx = source_index if source_index is not None else build_timestamp_source_index(transcript_text or "")
+    if not idx.has_verified_cues:
+        return markdown
+
+    return _transform_markdown_outside_fences(
+        markdown,
+        platform=platform,
+        platform_id=platform_id,
+        source_index=idx,
+        source_url=source_url,
+        video_duration=video_duration,
+    )

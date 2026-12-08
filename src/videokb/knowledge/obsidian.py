@@ -8,6 +8,7 @@ import datetime as dt
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,46 @@ AI_START = "<!-- AI-SYNC-START -->"
 AI_END = "<!-- AI-SYNC-END -->"
 _FRONTMATTER_RE = re.compile(r"^\ufeff?---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", flags=re.DOTALL)
 _AI_SYNC_TOKEN_RE = re.compile(r"<!--\s*AI-SYNC-(?:START|END)\b")
+_OBSIDIAN_TAG_INVALID_CHARS_RE = re.compile(r"[^\w\-/]", flags=re.UNICODE)
+
+
+def sanitize_obsidian_tag(raw: Any) -> str:
+    """将单个标签清洗为 Obsidian YAML Frontmatter 合法格式。
+
+    规则：
+    - 剥离前导 '#' 与首尾空白；
+    - 内部连续空白替换为 '-'（如 'Super Agent' -> 'Super-Agent'）；
+    - 移除 Obsidian 不允许的标点与特殊字符，保留字母/数字/中文/下划线/'-'/'/'；
+    - 合并连续 '-' 与 '/'，清理首尾 '-' 与 '/'。
+    """
+    if raw is None or isinstance(raw, (bool, dict, list, tuple, set)):
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    text = text.lstrip("# \t\r\n")
+    if not text:
+        return ""
+    text = re.sub(r"\s+", "-", text)
+    text = _OBSIDIAN_TAG_INVALID_CHARS_RE.sub("", text)
+    text = re.sub(r"-{2,}", "-", text)
+    text = re.sub(r"/{2,}", "/", text)
+    text = re.sub(r"-*/-*", "/", text)
+    return text.strip("-/")
+
+
+def sanitize_obsidian_tags(raw_tags: Iterable[Any] | None) -> list[str]:
+    """批量清洗并去重（保持首次出现顺序）Obsidian YAML 标签列表，过滤空标签。"""
+    if raw_tags is None or isinstance(raw_tags, (str, bytes)):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_tags:
+        cleaned = sanitize_obsidian_tag(item)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
 
 
 def sanitize_filename(text: str, max_len: int = 55) -> str:
@@ -377,7 +418,7 @@ def write_note_safely(
         "category": frontmatter.get("category", "其他学习资料"),
         "needs_visual": bool(frontmatter.get("needs_visual")),
         "manual_lock": False,
-        "tags": list(frontmatter.get("tags", []) or ["视频知识库"]),
+        "tags": sanitize_obsidian_tags(frontmatter.get("tags", [])) or ["视频知识库"],
         "synced_at": dt.date.today().isoformat(),
     }
     fm_yaml = yaml.safe_dump(
