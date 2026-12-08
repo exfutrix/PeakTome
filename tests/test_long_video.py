@@ -1060,3 +1060,74 @@ def test_26_wave0a_map_reduce_and_checkpoint_validation(tmp_path):
         generate_note(_item(), srt, p_resume_bad_chunk, long_video_cfg=cfg_r0, checkpoint_file=cp_file, sleep_fn=lambda _: None)
     assert len(p_resume_bad_chunk.calls) == 0
 
+
+# 27. Wave 0-D (F-12)：VTT 元数据过滤、密度判断、长视频分块与可验证时间戳深链接
+def test_27_wave0d_vtt_metadata_filtering_density_chunking_and_deeplinks():
+    from videokb.pipeline import _check_transcript_density
+
+    # 1) 含多行 WEBVTT 头、NOTE、STYLE、REGION、行内时间戳与 <c> 标签的短 VTT：
+    #    元数据绝不能拉高口播字数导致误判为高密度（needs_visual 必须为 True）
+    short_vtt = (
+        "\ufeffWEBVTT\n"
+        "Kind: captions\n"
+        "Language: zh-CN\n"
+        "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n"
+        "NOTE 这是一段很长的 VTT 注释元数据，重复很多字不应该被算作口播正文。" * 4 + "\n\n"
+        "STYLE\n::cue { color: yellow; background: black; font-size: 16px; }\n\n"
+        "REGION\nid:top\nwidth:80%\n\n"
+        "cue-1\n"
+        "00:00:01.000 --> 00:00:04.000 align:start position:0%\n"
+        "<00:00:01.200><c>简短演示</c>\n"
+    )
+    assert _check_transcript_density(short_vtt) is True
+    blocks_short = parse_srt_blocks(short_vtt)
+    assert len(blocks_short) == 1
+    assert blocks_short[0].start_time == "00:00:01.000"
+    assert blocks_short[0].end_time == "00:00:04.000"
+    assert blocks_short[0].text == "简短演示"
+    assert "WEBVTT" not in blocks_short[0].raw
+    assert "NOTE" not in blocks_short[0].raw
+    assert "STYLE" not in blocks_short[0].raw
+    assert "REGION" not in blocks_short[0].raw
+    assert "<c>" not in blocks_short[0].raw
+
+    # 非 VTT 纯文本以 NOTE 开头时绝不被误删
+    plain_note = "NOTE: 这是普通纯文本的第一段。\n\n第二段正文内容。"
+    plain_blocks = parse_srt_blocks(plain_note)
+    assert any("NOTE:" in b.text for b in plain_blocks)
+
+    # 2) 长 VTT 走完整 Map-Reduce 分块 + 可验证 YouTube 时间戳深链接
+    vtt_cues = [
+        "WEBVTT\nKind: captions\nLanguage: zh-CN",
+        "NOTE 头部注释块\n第二行注释",
+    ]
+    for i in range(1, 13):
+        vtt_cues.append(
+            f"00:{i:02d}:00.000 --> 00:{i:02d}:30.000\n"
+            f"<00:{i:02d}:01.000><c>第{i}段 VTT 知识点标记VM{i:02d}：详细讲解向量检索与重排参数配置工程实践。</c>"
+        )
+    long_vtt = "\n\n".join(vtt_cues)
+    assert _check_transcript_density(long_vtt) is False
+
+    cfg = LongVideoConfig(direct_max_chars=300, chunk_max_chars=480, max_input_tokens=12000, overlap_blocks=1)
+    yt_item = VideoRecord(
+        platform=Platform.YOUTUBE,
+        platform_id="dQw4w9WgXcQ",
+        title="VTT 长视频测试",
+        author="Author",
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        duration=1200,
+    )
+
+    def _vtt_handler(rec):
+        if rec["kind"] == "map":
+            assert "WEBVTT" not in rec["user"]
+            assert "头部注释块" not in rec["user"]
+            assert "<c>" not in rec["user"]
+            return _chunk_json(rec["index"] + 1)
+        return _final_note_json(notes="详见 [02:10] 的检索参数讲解")
+
+    provider = _RecordingProvider(_vtt_handler)
+    res = generate_note(yt_item, long_vtt, provider, long_video_cfg=cfg, sleep_fn=lambda _: None)
+    assert res["analysis_meta"]["mode"] == "chunked"
+    assert "[02:10](https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=130s)" in res["ai_block"]

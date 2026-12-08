@@ -131,25 +131,24 @@ def test_stage0_full_end_to_end_workflow(tmp_path, monkeypatch):
         }
 
     def _fake_download_subtitles(url, dest_dir, *, platform_id, platform=None, langs=None):
+        # 双分支验证 F-11：ytLong00002 有官方字幕（跳过音频下载）；ytShort0001 无官方字幕（按需下载音频 + ASR）
+        if platform_id == "ytShort0001":
+            return None
         pdir = dest_dir / (platform or "youtube")
         pdir.mkdir(parents=True, exist_ok=True)
         srt = pdir / f"{platform_id}.zh-CN.srt"
-        if platform_id == "ytShort0001":
-            srt.write_text(
-                "1\n00:00:01,000 --> 00:00:04,000\n"
-                "短视频官方字幕内容，讲解 RAG 基础检索链路与向量索引构建方法，内容完整清晰。\n",
-                encoding="utf-8",
-            )
-        else:
-            # 构造触发长视频 Map-Reduce 的多段 SRT
-            blocks = [
-                f"{i}\n00:{i:02d}:00,000 --> 00:{i:02d}:30,000\n第 {i} 段长视频课程讲解 RAG 召回、重排与评估体系，包含大量工程细节。\n"
-                for i in range(1, 20)
-            ]
-            srt.write_text("\n".join(blocks), encoding="utf-8")
+        # 构造触发长视频 Map-Reduce 的多段 SRT
+        blocks = [
+            f"{i}\n00:{i:02d}:00,000 --> 00:{i:02d}:30,000\n第 {i} 段长视频课程讲解 RAG 召回、重排与评估体系，包含大量工程细节。\n"
+            for i in range(1, 20)
+        ]
+        srt.write_text("\n".join(blocks), encoding="utf-8")
         return srt
 
+    downloaded_ids: list[str] = []
+
     def _fake_download_media(url, dest_dir, *, audio_only=True, platform=None, platform_id=None):
+        downloaded_ids.append(str(platform_id))
         pdir = dest_dir / (platform or "youtube")
         pdir.mkdir(parents=True, exist_ok=True)
         p = pdir / f"{platform_id}.audio.m4a"
@@ -183,13 +182,16 @@ def test_stage0_full_end_to_end_workflow(tmp_path, monkeypatch):
     assert stats_yt2["notes"] == 1
     assert run_failures(cfg) == []
 
-    # 确认音频写入 audio_path 而非 video_path
+    # 确认 F-11 双分支：无官方字幕的 ytShort0001 按需下载到 audio_path；有官方字幕的 ytLong00002 跳过音频下载
     conn = sqlite3.connect(str(cfg.db_path))
     conn.row_factory = sqlite3.Row
     yt_rows = {r["platform_id"]: dict(r) for r in conn.execute("SELECT * FROM items WHERE platform='youtube'")}
     conn.close()
+    assert downloaded_ids == ["ytShort0001"]
     assert yt_rows["ytShort0001"]["video_path"] == ""
     assert yt_rows["ytShort0001"]["audio_path"].endswith("ytShort0001.audio.m4a")
+    assert yt_rows["ytLong00002"]["video_path"] == ""
+    assert yt_rows["ytLong00002"]["audio_path"] == ""
     long_note_path = Path(yt_rows["ytLong00002"]["note_path"])
     assert long_note_path.exists()
     assert "[!info]" in long_note_path.read_text(encoding="utf-8")

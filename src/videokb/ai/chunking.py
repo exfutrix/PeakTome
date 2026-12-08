@@ -18,6 +18,10 @@ MIN_VIABLE_PAYLOAD_TOKENS = 256
 _TS_RE = re.compile(
     r"^((?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3})(?:\s+.*)?$"
 )
+_VTT_HEADER_RE = re.compile(r"^WEBVTT(?:\s+.*)?$", re.IGNORECASE)
+_VTT_META_BLOCK_RE = re.compile(r"^(?:NOTE(?:\s+.*)?|STYLE|REGION)$")
+_VTT_INLINE_TS_RE = re.compile(r"<(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}>")
+_VTT_CUE_TAG_RE = re.compile(r"</?(?:c|v|b|i|u|lang|ruby|rt)(?:[\s.][^>]*)?>", re.IGNORECASE)
 _SENTENCE_RE = re.compile(r"[^。！？.!?;；\n]+[。！？.!?;；\n]*")
 _WORD_RE = re.compile(r"\S+\s*")
 
@@ -76,6 +80,16 @@ def _normalize_text(text: str) -> str:
     return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _clean_vtt_cue_lines(lines: list[str]) -> str:
+    cleaned_lines: list[str] = []
+    for ln in lines:
+        s = _VTT_INLINE_TS_RE.sub("", ln)
+        s = _VTT_CUE_TAG_RE.sub("", s).strip()
+        if s:
+            cleaned_lines.append(s)
+    return "\n".join(cleaned_lines)
+
+
 def parse_srt_blocks(transcript_text: str) -> list[SrtBlock]:
     """解析 SRT/VTT 字幕块；无时间戳的纯文本自动降级为段落/行分块，绝不丢弃内容。"""
     norm = _normalize_text(transcript_text).strip()
@@ -85,43 +99,72 @@ def parse_srt_blocks(transcript_text: str) -> list[SrtBlock]:
     raw_chunks = re.split(r"\n{2,}", norm)
     parsed: list[SrtBlock] = []
     has_timestamp = False
+    is_vtt = False
+    checked_first_chunk = False
 
     for chunk in raw_chunks:
         lines = [ln for ln in chunk.split("\n") if ln.strip() != ""]
         if not lines:
             continue
 
-        # 跳过纯 WEBVTT 头行（仅在包含字幕时间轴的场景下忽略）
-        if len(lines) == 1 and lines[0].strip().upper().startswith("WEBVTT"):
+        if not checked_first_chunk:
+            checked_first_chunk = True
+            if _VTT_HEADER_RE.match(lines[0].strip()):
+                is_vtt = True
+                # 跳过首块 WEBVTT 元数据头（含 Kind:/Language:/X-TIMESTAMP-MAP 等多行头）
+                continue
+
+        if is_vtt and _VTT_META_BLOCK_RE.match(lines[0].strip()):
+            # 跳过 VTT 注释、样式与区域定义块（NOTE / STYLE / REGION）
             continue
 
-        # 标准 SRT：第 1 行序号 + 第 2 行时间戳 + 正文
+        # 标准 SRT 或带序号的 VTT：第 1 行序号 + 第 2 行时间戳 + 正文
         if len(lines) >= 2 and lines[0].strip().isdigit():
             m = _TS_RE.match(lines[1].strip())
             if m:
                 has_timestamp = True
                 idx = lines[0].strip()
                 st, et = m.group(1), m.group(2)
-                body = "\n".join(lines[2:])
+                body = _clean_vtt_cue_lines(lines[2:]) if is_vtt else "\n".join(lines[2:])
+                if is_vtt and not body:
+                    continue
                 raw = "\n".join([idx, f"{st} --> {et}"] + ([body] if body else []))
                 parsed.append(SrtBlock(source_index=idx, start_time=st, end_time=et, text=body, raw=raw))
                 continue
 
-        # 无序号的时间戳块（如部分 VTT）
+        # 无序号的时间戳块（常见 VTT）
         m0 = _TS_RE.match(lines[0].strip())
         if m0:
             has_timestamp = True
             st, et = m0.group(1), m0.group(2)
-            body = "\n".join(lines[1:])
+            body = _clean_vtt_cue_lines(lines[1:]) if is_vtt else "\n".join(lines[1:])
+            if is_vtt and not body:
+                continue
             raw = "\n".join([f"{st} --> {et}"] + ([body] if body else []))
             parsed.append(SrtBlock(source_index="", start_time=st, end_time=et, text=body, raw=raw))
             continue
+
+        # 带非数字 cue 标识符的 VTT 块（第 1 行为标识符，第 2 行为时间戳）
+        if is_vtt and len(lines) >= 2:
+            m1 = _TS_RE.match(lines[1].strip())
+            if m1:
+                has_timestamp = True
+                st, et = m1.group(1), m1.group(2)
+                body = _clean_vtt_cue_lines(lines[2:])
+                if not body:
+                    continue
+                raw = "\n".join([f"{st} --> {et}", body])
+                parsed.append(SrtBlock(source_index="", start_time=st, end_time=et, text=body, raw=raw))
+                continue
 
         # 保留非标准块以免静默丢失
         joined = "\n".join(lines)
         parsed.append(SrtBlock(source_index="", text=joined, raw=joined))
 
     if has_timestamp:
+        return parsed
+
+    if is_vtt:
         return parsed
 
     # 纯文本降级：按段落（或多行时按行）分块并赋虚拟序号

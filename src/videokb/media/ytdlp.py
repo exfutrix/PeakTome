@@ -72,6 +72,80 @@ def download_media(
         return ensure_within_dir(target_dir, out_path)
 
 
+DEFAULT_SUBTITLE_LANGS: tuple[str, ...] = ("zh-CN", "zh-Hans", "zh-TW", "zh-Hant", "zh", "en")
+SUPPORTED_SUBTITLE_EXTS: frozenset[str] = frozenset({".srt", ".vtt"})
+
+
+def _subtitle_lang_rank(lang_tag: str, langs: list[str]) -> int:
+    """按配置语言优先级计算确定性排名（越小越优先）。"""
+    if not lang_tag:
+        return len(langs) * 2
+    tag_low = lang_tag.lower()
+    best = len(langs) * 2 + 1
+    for idx, pref in enumerate(langs):
+        pref_low = (pref or "").strip().lower()
+        if not pref_low:
+            continue
+        if tag_low == pref_low:
+            best = min(best, idx * 2)
+        elif (
+            tag_low.startswith(f"{pref_low}-")
+            or tag_low.startswith(f"{pref_low}.")
+            or tag_low.startswith(f"{pref_low}_")
+        ):
+            best = min(best, idx * 2 + 1)
+    return best
+
+
+def _is_valid_subtitle_candidate(path: Path) -> bool:
+    from videokb.ai.notes import validate_transcript_text
+
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    ok, _ = validate_transcript_text(text)
+    return ok
+
+
+def select_best_subtitle(
+    target_dir: Path,
+    stem: str,
+    langs: list[str] | tuple[str, ...] | None = None,
+) -> Path | None:
+    """在 target_dir 中按确定性规则挑选最佳有效字幕文件。
+
+    排序规则：(语言优先级, 格式优先级 [.srt < .vtt], 文件名小写)：
+    - 仅匹配 `<stem>.{srt,vtt}` 或 `<stem>.<lang>.{srt,vtt}`，避免前缀串台；
+    - 跳过 0 字节或仅含时间轴/元数据的无效字幕文件；
+    - 语言优先级高于格式优先级（如中文 VTT 优于英文 SRT），同一语言下 SRT 优先于 VTT。
+    """
+    if not target_dir.is_dir():
+        return None
+    effective_langs = list(langs) if langs else list(DEFAULT_SUBTITLE_LANGS)
+    candidates: list[tuple[int, int, str, Path]] = []
+    for p in target_dir.iterdir():
+        if not p.is_file():
+            continue
+        ext = p.suffix.lower()
+        if ext not in SUPPORTED_SUBTITLE_EXTS:
+            continue
+        if p.stem != stem and not p.stem.startswith(f"{stem}."):
+            continue
+        if not _is_valid_subtitle_candidate(p):
+            continue
+        lang_tag = "" if p.stem == stem else p.stem[len(stem) + 1 :]
+        lang_rank = _subtitle_lang_rank(lang_tag, effective_langs)
+        fmt_rank = 0 if ext == ".srt" else 1
+        candidates.append((lang_rank, fmt_rank, p.name.lower(), p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][3]
+
+
 def download_subtitles(
     url: str,
     dest_dir: Path,
@@ -80,15 +154,16 @@ def download_subtitles(
     platform: str | None = None,
     langs: list[str] | None = None,
 ) -> Path | None:
-    """下载官方字幕（含自动字幕）到平台隔离目录，返回 .srt 路径或 None。
+    """下载官方字幕（含自动字幕）到平台隔离目录，返回最佳有效 .srt/.vtt 路径或 None。
 
-    使用平台子目录 + 稳定身份主名与精确前缀匹配（<stem>.srt 或 <stem>.<lang>.srt），
-    避免共享目录跨平台串台、通配符注入及前缀误匹配。
+    使用平台子目录 + 稳定身份主名与精确前缀匹配（<stem>.{srt,vtt} 或 <stem>.<lang>.{srt,vtt}），
+    按语言优先级为主、同语言 SRT 优先于 VTT 的确定性规则择优，避免字母序误选与前缀串台。
     """
     target_dir = platform_scoped_dir(dest_dir, platform) if platform else dest_dir
     target_dir.mkdir(parents=True, exist_ok=True)
     stem = safe_identity_stem(platform or "sub", platform_id)
     outtmpl = str(ensure_within_dir(target_dir, target_dir / f"{stem}.%(ext)s"))
+    effective_langs = list(langs) if langs else list(DEFAULT_SUBTITLE_LANGS)
 
     opts: dict[str, Any] = {
         "quiet": True,
@@ -96,18 +171,11 @@ def download_subtitles(
         "skip_download": True,
         "writesubtitles": True,
         "writeautomaticsub": True,
-        "subtitleslangs": langs or ["zh-CN", "zh", "zh-Hans", "en"],
-        "subtitlesformat": "srt",
+        "subtitleslangs": effective_langs,
+        "subtitlesformat": "srt/vtt/best",
         "outtmpl": outtmpl,
         "noprogress": True,
     }
     with _ytdlp().YoutubeDL(opts) as ydl:
         ydl.extract_info(url, download=False)
-    srt_files = sorted(
-        p
-        for p in target_dir.iterdir()
-        if p.is_file()
-        and p.suffix.lower() == ".srt"
-        and (p.stem == stem or p.stem.startswith(f"{stem}."))
-    )
-    return srt_files[0] if srt_files else None
+    return select_best_subtitle(target_dir, stem, effective_langs)

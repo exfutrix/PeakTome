@@ -11,7 +11,13 @@ from pathlib import Path
 from videokb.adapters import get_adapter
 from videokb.ai.checkpoint import checkpoint_path, clear_checkpoint
 from videokb.ai.moc import collect_topic_notes, synthesize_moc
-from videokb.ai.notes import LongVideoConfig, generate_note, validate_transcript_text
+from videokb.ai.notes import (
+    EmptyTranscriptError,
+    LongVideoConfig,
+    extract_plain_transcript_text,
+    generate_note,
+    validate_transcript_text,
+)
 from videokb.config import Config
 from videokb.knowledge import (
     build_identity_map,
@@ -106,9 +112,7 @@ def _row_to_record(row) -> VideoRecord:
 
 
 def _check_transcript_density(text: str) -> bool:
-    cleaned = re.sub(r"\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}", "", text)
-    cleaned = re.sub(r"^\d+\s*$", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"\s+", "", cleaned)
+    cleaned = re.sub(r"\s+", "", extract_plain_transcript_text(text))
     return len(cleaned) < 80
 
 
@@ -531,19 +535,24 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
             for row in asr_rows:
                 item = _row_to_record(row)
                 try:
-                    has_local_media = (
-                        (bool(item.audio_path) and Path(item.audio_path).exists())
-                        or (bool(item.video_path) and Path(item.video_path).exists())
-                    )
-                    if not has_local_media:
+                    def _fetch_media_on_demand() -> VideoRecord:
+                        nonlocal item
                         item = adapter.download(item, media_dir)
                         conn.execute(
                             "UPDATE items SET video_path=?, audio_path=?, updated_at=? WHERE platform=? AND platform_id=?",
                             (item.video_path, item.audio_path, _now(), platform, item.platform_id),
                         )
-                        # 下载路径落盘后立即提交释放 SQLite 写锁，避免跨越耗时的字幕拉取/ASR 子进程持锁
+                        # 下载路径落盘后立即提交释放 SQLite 写锁，避免跨越耗时 ASR 子进程持锁
                         conn.commit()
-                    tp = obtain_transcript(item, adapter=adapter, transcriber=transcriber, out_dir=transcript_dir)
+                        return item
+
+                    tp = obtain_transcript(
+                        item,
+                        adapter=adapter,
+                        transcriber=transcriber,
+                        out_dir=transcript_dir,
+                        media_fetcher=_fetch_media_on_demand,
+                    )
                     transcript_text = tp.read_text(encoding="utf-8", errors="ignore")
                     transcript_ok, transcript_reason = validate_transcript_text(transcript_text)
                     if not transcript_ok:

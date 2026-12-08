@@ -70,7 +70,7 @@ class EmptyTranscriptError(ValueError):
 
 
 _VTT_HEADER_LINE_RE = re.compile(r"^\s*WEBVTT(?:\s+.*)?$", re.IGNORECASE)
-_VTT_META_LINE_RE = re.compile(r"^\s*(?:Kind|Language)\s*:\s*.*$", re.IGNORECASE)
+_VTT_META_LINE_RE = re.compile(r"^\s*(?:Kind|Language|X-TIMESTAMP-MAP)\s*[:=].*$", re.IGNORECASE)
 _SUBTITLE_TS_LINE_RE = re.compile(
     r"^\s*(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}.*$"
 )
@@ -81,32 +81,32 @@ _VTT_INLINE_TS_RE = re.compile(r"<(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}>")
 _MEANINGFUL_TEXT_RE = re.compile(r"[^\W_]")
 
 
-def validate_transcript_text(transcript_text: str | None) -> tuple[bool, str]:
-    """校验逐字稿文本是否包含可分析的有效正文（确定性、纯内存、fail-closed）。
-
-    拒绝 None、空串、纯空白/BOM、仅包含 SRT/VTT 时间轴与序号/元数据的字幕以及纯标点噪声。
-    """
-    if transcript_text is None:
-        return False, "逐字稿内容为空"
+def extract_plain_transcript_text(transcript_text: str | None) -> str:
+    """剥离 SRT/VTT 时间轴、序号、WEBVTT 元数据块与行内标签，返回纯口播正文。"""
+    if not transcript_text:
+        return ""
     raw = transcript_text.lstrip("\ufeff")
     if not raw.strip():
-        return False, "逐字稿内容为空"
+        return ""
 
     kept_lines: list[str] = []
     seen_first_non_empty = False
     is_vtt = False
+    in_vtt_header_block = False
     in_vtt_meta_block = False
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped:
+            in_vtt_header_block = False
             in_vtt_meta_block = False
             continue
         if not seen_first_non_empty:
             seen_first_non_empty = True
             if _VTT_HEADER_LINE_RE.match(stripped):
                 is_vtt = True
+                in_vtt_header_block = True
                 continue
-        if in_vtt_meta_block:
+        if in_vtt_header_block or in_vtt_meta_block:
             continue
         if is_vtt:
             if _VTT_META_LINE_RE.match(stripped):
@@ -120,6 +120,21 @@ def validate_transcript_text(transcript_text: str | None) -> tuple[bool, str]:
 
     cleaned = _VTT_INLINE_TS_RE.sub("", " ".join(kept_lines))
     cleaned = _CUE_HTML_TAG_RE.sub("", cleaned)
+    return cleaned
+
+
+def validate_transcript_text(transcript_text: str | None) -> tuple[bool, str]:
+    """校验逐字稿文本是否包含可分析的有效正文（确定性、纯内存、fail-closed）。
+
+    拒绝 None、空串、纯空白/BOM、仅包含 SRT/VTT 时间轴与序号/元数据的字幕以及纯标点噪声。
+    """
+    if transcript_text is None:
+        return False, "逐字稿内容为空"
+    raw = transcript_text.lstrip("\ufeff")
+    if not raw.strip():
+        return False, "逐字稿内容为空"
+
+    cleaned = extract_plain_transcript_text(raw)
     if not _MEANINGFUL_TEXT_RE.search(cleaned):
         return False, "逐字稿仅包含时间轴、格式标记或无有效文本内容"
     return True, ""
