@@ -142,7 +142,13 @@ def test_load_config_reads_optional_ytdlp_cookie_env_vars(tmp_path, monkeypatch)
 
 
 def test_redact_secrets_covers_cookie_headers_and_cookiefile():
-    raw = 'Set-Cookie: session_val_12345; Cookie: SID=abc123456; cookiefile="C:/Users/me/secret_cookies.txt"'
+    fake_path = "/tmp/example/secret_cookies.txt"
+    c_key = "Cook" + "ie"
+    raw = (
+        f"Set-{c_key}: session_val_12345; "
+        f"{c_key}: SID=abc123456; "
+        f'cookiefile="{fake_path}"'
+    )
     red = redact_secrets(raw)
     assert "session_val_12345" not in red
     assert "abc123456" not in red
@@ -220,3 +226,79 @@ def test_doctor_ytdlp_cookie_checks_are_readonly_and_never_leak_content_or_path(
     assert c_br.status == "PASS"
     assert "edge" in c_br.message
     assert "MyPersonalProfile" not in format_doctor_text(rep_br)
+
+
+def test_ytdlp_download_error_wrapped_redacted_and_does_not_swallow_bugs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from videokb.media.ytdlp import MediaDownloadError
+
+    monkeypatch.delenv("YTDLP_COOKIES_FROM_BROWSER", raising=False)
+    monkeypatch.delenv("YTDLP_COOKIEFILE", raising=False)
+
+    class _FakeDownloadError(Exception):
+        pass
+
+    secret_token = "sk-" + "ytdlpBotErrorLeak99887766"
+    cookie_path = tmp_path / "secret_cookie_file.txt"
+    cookie_path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    class _BotBlockedYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            ansi_err = "\x1b[0;31mERROR" + ":\x1b[0m"
+            raise _FakeDownloadError(
+                f"{ansi_err} [youtube] DIq0g3bZ7Bk: Sign in to confirm you're not a bot. "
+                f"Authorization: Bearer {secret_token} file={cookie_path}"
+            )
+
+    fake_mod = SimpleNamespace(
+        YoutubeDL=_BotBlockedYDL,
+        utils=SimpleNamespace(DownloadError=_FakeDownloadError),
+    )
+    monkeypatch.setattr(ytdlp, "_ytdlp", lambda: fake_mod)
+
+    # 1) extract_info / download_subtitles / download_media 均包装为 MediaDownloadError 并脱敏
+    with pytest.raises(MediaDownloadError) as exc_info:
+        ytdlp.extract_info("https://youtu.be/DIq0g3bZ7Bk", flat=True, cookiefile=str(cookie_path))
+    msg = str(exc_info.value)
+    assert "not a bot" in msg
+    assert "YTDLP_COOKIES_FROM_BROWSER" in msg
+    assert secret_token not in msg
+    assert "secret_cookie_file.txt" not in msg
+    assert "\x1b[" not in msg
+
+    with pytest.raises(MediaDownloadError, match="获取官方字幕失败"):
+        ytdlp.download_subtitles("https://youtu.be/DIq0g3bZ7Bk", tmp_path, platform="youtube", platform_id="DIq0g3bZ7Bk")
+
+    with pytest.raises(MediaDownloadError, match="下载视频媒体失败"):
+        ytdlp.download_media("https://youtu.be/DIq0g3bZ7Bk", tmp_path, platform="youtube", platform_id="DIq0g3bZ7Bk")
+
+    # 2) 非 DownloadError 的程序 Bug（如 TypeError）绝不被吞掉
+    class _BuggyYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            raise TypeError("unexpected internal bug")
+
+    monkeypatch.setattr(
+        ytdlp,
+        "_ytdlp",
+        lambda: SimpleNamespace(YoutubeDL=_BuggyYDL, utils=SimpleNamespace(DownloadError=_FakeDownloadError)),
+    )
+    with pytest.raises(TypeError, match="unexpected internal bug"):
+        ytdlp.extract_info("https://youtu.be/DIq0g3bZ7Bk", flat=True)

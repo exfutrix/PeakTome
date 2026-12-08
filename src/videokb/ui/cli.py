@@ -10,7 +10,7 @@ from pathlib import Path
 from videokb.ai.checkpoint import CheckpointIOError
 from videokb.config import load_config
 from videokb.doctor import format_doctor_json, format_doctor_text, run_doctor
-from videokb.media.ytdlp import MissingOptionalDependencyError
+from videokb.media.ytdlp import MediaDownloadError, MissingOptionalDependencyError
 from videokb.pipeline import (
     MocWriteSkippedError,
     run_add,
@@ -46,6 +46,7 @@ _EXPECTED_CLI_ERRORS = (
     MocWriteSkippedError,
     ProviderError,
     CheckpointIOError,
+    MediaDownloadError,
     MissingOptionalDependencyError,
     ValueError,
     OSError,

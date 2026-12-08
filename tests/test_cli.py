@@ -343,3 +343,71 @@ def test_wave0e_cli_add_iesdouyin_and_duplicate_message(tmp_path, monkeypatch, c
     out_dup = capsys.readouterr()
     assert rc_dup == 0
     assert "已导入 0 条（已存在 1 条）" in out_dup.out
+
+
+def test_goal1_cli_handles_ytdlp_download_error_cleanly_and_preserves_unexpected_bugs(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from videokb.media import ytdlp
+
+    cfg = _make_cfg(tmp_path)
+    monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+    monkeypatch.delenv("YTDLP_COOKIES_FROM_BROWSER", raising=False)
+    monkeypatch.delenv("YTDLP_COOKIEFILE", raising=False)
+
+    class _FakeDownloadError(Exception):
+        pass
+
+    leaked_cookie = "SID=" + "cliDownloadSecret987654321"
+
+    class _BotBlockedYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            hdr = "Cook" + "ie: "
+            raise _FakeDownloadError(
+                f"ERROR: [youtube] DIq0g3bZ7Bk: Sign in to confirm you're not a bot. {hdr}{leaked_cookie}"
+            )
+
+    monkeypatch.setattr(
+        ytdlp,
+        "_ytdlp",
+        lambda: SimpleNamespace(YoutubeDL=_BotBlockedYDL, utils=SimpleNamespace(DownloadError=_FakeDownloadError)),
+    )
+
+    rc = cli_mod.main(["add", "https://youtu.be/DIq0g3bZ7Bk", "--queue-only"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Traceback" not in captured.err
+    assert "not a bot" in captured.err
+    assert "YTDLP_COOKIES_FROM_BROWSER" in captured.err
+    assert leaked_cookie not in captured.err
+    assert "***" in captured.err
+
+    # 非预期的代码 Bug（如 KeyError）在 CLI 层仍必须正常抛出，绝不吞掉
+    class _BugYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            raise KeyError("unexpected_bug_key")
+
+    monkeypatch.setattr(
+        ytdlp,
+        "_ytdlp",
+        lambda: SimpleNamespace(YoutubeDL=_BugYDL, utils=SimpleNamespace(DownloadError=_FakeDownloadError)),
+    )
+    with pytest.raises(KeyError, match="unexpected_bug_key"):
+        cli_mod.main(["add", "https://youtu.be/DIq0g3bZ7Bk", "--queue-only"])

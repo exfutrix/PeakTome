@@ -2,10 +2,49 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
+from videokb.utils.log import redact_secrets
 from videokb.utils.paths import ensure_within_dir, platform_scoped_dir, safe_identity_stem
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_BOT_OR_AUTH_HINT_RE = re.compile(
+    r"(?:not a bot|sign in to confirm|use --cookies|login required|cookies-from-browser)",
+    re.IGNORECASE,
+)
+
+
+class MediaDownloadError(RuntimeError):
+    """平台元数据/字幕/媒体拉取失败（如反机器人校验、视频不可用或鉴权失败）时抛出的已脱敏领域异常。"""
+
+
+def _ytdlp_error_types(ytdlp_mod: Any) -> tuple[type[BaseException], ...]:
+    utils_mod = getattr(ytdlp_mod, "utils", None)
+    types: list[type[BaseException]] = []
+    for name in ("DownloadError", "ExtractorError"):
+        cls = getattr(utils_mod, name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            types.append(cls)
+    return tuple(types)
+
+
+def _wrap_ytdlp_download_error(
+    exc: BaseException,
+    *,
+    action: str,
+    cookiefile_path: str | None = None,
+) -> MediaDownloadError:
+    raw = _ANSI_ESCAPE_RE.sub("", str(exc) or "")
+    if cookiefile_path:
+        raw = raw.replace(cookiefile_path, "<cookiefile>")
+    redacted = redact_secrets(raw)
+    summary = " ".join(redacted.split())[:300]
+    hint = ""
+    if _BOT_OR_AUTH_HINT_RE.search(redacted):
+        hint = "（提示：目标平台触发登录/反机器人校验，可在 .env 中按需配置 YTDLP_COOKIES_FROM_BROWSER 或 YTDLP_COOKIEFILE 后重试）"
+    return MediaDownloadError(f"{action}失败：{summary}{hint}")
 
 SUPPORTED_COOKIE_BROWSERS: frozenset[str] = frozenset(
     {"brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale"}
@@ -110,14 +149,22 @@ def extract_info(
         "extract_flat": flat,
         "noprogress": True,
     }
-    opts.update(
-        resolve_ytdlp_cookie_options(
-            cookies_from_browser=cookies_from_browser,
-            cookiefile=cookiefile,
-        )
+    cookie_opts = resolve_ytdlp_cookie_options(
+        cookies_from_browser=cookies_from_browser,
+        cookiefile=cookiefile,
     )
-    with _ytdlp().YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=False)
+    opts.update(cookie_opts)
+    ytdlp_mod = _ytdlp()
+    dl_errors = _ytdlp_error_types(ytdlp_mod)
+    try:
+        with ytdlp_mod.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+    except dl_errors as e:
+        raise _wrap_ytdlp_download_error(
+            e,
+            action="提取视频元数据",
+            cookiefile_path=cookie_opts.get("cookiefile"),
+        ) from e
 
 
 def download_media(
@@ -152,16 +199,24 @@ def download_media(
         "noplaylist": True,
         "noprogress": True,
     }
-    opts.update(
-        resolve_ytdlp_cookie_options(
-            cookies_from_browser=cookies_from_browser,
-            cookiefile=cookiefile,
-        )
+    cookie_opts = resolve_ytdlp_cookie_options(
+        cookies_from_browser=cookies_from_browser,
+        cookiefile=cookiefile,
     )
-    with _ytdlp().YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        out_path = Path(ydl.prepare_filename(info))
-        return ensure_within_dir(target_dir, out_path)
+    opts.update(cookie_opts)
+    ytdlp_mod = _ytdlp()
+    dl_errors = _ytdlp_error_types(ytdlp_mod)
+    try:
+        with ytdlp_mod.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            out_path = Path(ydl.prepare_filename(info))
+            return ensure_within_dir(target_dir, out_path)
+    except dl_errors as e:
+        raise _wrap_ytdlp_download_error(
+            e,
+            action="下载视频媒体",
+            cookiefile_path=cookie_opts.get("cookiefile"),
+        ) from e
 
 
 DEFAULT_SUBTITLE_LANGS: tuple[str, ...] = ("zh-CN", "zh-Hans", "zh-TW", "zh-Hant", "zh", "en")
@@ -270,12 +325,20 @@ def download_subtitles(
         "outtmpl": outtmpl,
         "noprogress": True,
     }
-    opts.update(
-        resolve_ytdlp_cookie_options(
-            cookies_from_browser=cookies_from_browser,
-            cookiefile=cookiefile,
-        )
+    cookie_opts = resolve_ytdlp_cookie_options(
+        cookies_from_browser=cookies_from_browser,
+        cookiefile=cookiefile,
     )
-    with _ytdlp().YoutubeDL(opts) as ydl:
-        ydl.extract_info(url, download=False)
+    opts.update(cookie_opts)
+    ytdlp_mod = _ytdlp()
+    dl_errors = _ytdlp_error_types(ytdlp_mod)
+    try:
+        with ytdlp_mod.YoutubeDL(opts) as ydl:
+            ydl.extract_info(url, download=False)
+    except dl_errors as e:
+        raise _wrap_ytdlp_download_error(
+            e,
+            action="获取官方字幕",
+            cookiefile_path=cookie_opts.get("cookiefile"),
+        ) from e
     return select_best_subtitle(target_dir, stem, effective_langs)
