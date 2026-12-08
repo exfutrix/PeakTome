@@ -372,3 +372,50 @@ def test_provider_chat_and_structured_json_with_think_blocks():
     )
     with pytest.raises(ProviderSchemaError):
         generate_note(item, "transcript", p_bad_note, long_video_cfg=LongVideoConfig(chunk_retries=0))
+
+
+def test_provider_chat_empty_choices_and_invalid_message_raise_schema_error():
+    import pytest
+    import videokb.providers.openai_compat as oc
+    from videokb.providers.base import ProviderSchemaError
+
+    def _make_provider(resp_obj):
+        class _Completions:
+            def create(self, **kw):
+                return resp_obj
+
+        class _Chat:
+            completions = _Completions()
+
+        class _Client:
+            chat = _Chat()
+
+        p = oc.OpenAICompatProvider(base_url="https://x", api_key="k", model="m")
+        p._client = _Client()
+        return p
+
+    class _EmptyChoicesResp:
+        choices = []
+
+    class _NoneChoicesResp:
+        choices = None
+
+    class _NoMessageChoice:
+        message = None
+
+    class _NoMessageResp:
+        choices = [_NoMessageChoice()]
+
+    class _NonStrMsg:
+        content = ["not", "a", "string"]
+
+    class _NonStrChoice:
+        message = _NonStrMsg()
+
+    class _NonStrResp:
+        choices = [_NonStrChoice()]
+
+    for resp in (_EmptyChoicesResp(), _NoneChoicesResp(), _NoMessageResp(), _NonStrResp()):
+        p = _make_provider(resp)
+        with pytest.raises(ProviderSchemaError):
+            p.chat([{"role": "user", "content": "hi"}])

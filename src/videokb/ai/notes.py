@@ -45,6 +45,10 @@ from .prompts import (
     SINGLE_VIDEO_SYSTEM_PROMPT,
     compute_prompt_hash,
 )
+from .output_validator import (
+    validate_final_note_payload,
+    validate_intermediate_payload,
+)
 from .timestamps import linkify_verified_timestamps
 
 CATEGORY_DIRS = {
@@ -312,29 +316,11 @@ def _compact_intermediate(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_intermediate_result(data: dict[str, Any], *, fallback_time_range: str = "", fallback_blocks: str = "") -> dict[str, Any]:
-    list_keys = (
-        "key_concepts",
-        "core_points",
-        "key_facts",
-        "actionable_steps_or_code",
-        "examples",
-        "uncertainties",
-        "candidate_tags",
+    return validate_intermediate_payload(
+        data,
+        fallback_time_range=fallback_time_range,
+        fallback_blocks=fallback_blocks,
     )
-    norm: dict[str, Any] = {
-        "chunk_summary": str(data.get("chunk_summary") or "").strip(),
-        "time_range": str(data.get("time_range") or fallback_time_range).strip(),
-        "source_blocks": str(data.get("source_blocks") or fallback_blocks).strip(),
-    }
-    for k in list_keys:
-        val = data.get(k)
-        if isinstance(val, list):
-            norm[k] = [str(x).strip() for x in val if x is not None and str(x).strip()]
-        elif isinstance(val, str) and val.strip():
-            norm[k] = [val.strip()]
-        else:
-            norm[k] = []
-    return _compact_intermediate(norm)
 
 
 def _serialize_reduce_items(items: list[dict[str, Any]]) -> str:
@@ -415,6 +401,7 @@ def _call_structured_json_with_retry(
     total_chunks: int = 0,
     completed_chunks: int = 0,
     temperature: float = 0.2,
+    validator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """应用层统一精确重试控制器：永久错误 0 重试，暂时错误与限流按分类有限退避重试。"""
     transient_retries_used = 0
@@ -436,6 +423,8 @@ def _call_structured_json_with_retry(
             data = provider.structured_json(messages, temperature=temperature)
             if not isinstance(data, dict):
                 raise ProviderSchemaError(f"结构化输出期望 dict，实际为 {type(data).__name__}")
+            if validator is not None:
+                data = validator(data)
             return data, attempts
         except (
             ProviderAuthError,
@@ -674,6 +663,19 @@ def generate_note(
                 "glossary_fingerprint": glossary_fp,
             }
 
+    dirs = category_dirs or CATEGORY_DIRS
+    allowed_categories = tuple(dirs.keys())
+    category_fallback_meta: dict[str, Any] = {}
+
+    def _validate_final(raw_data: Any) -> dict[str, Any]:
+        raw_cat = raw_data.get("category") if isinstance(raw_data, dict) else None
+        validated = validate_final_note_payload(raw_data, allowed_categories=allowed_categories)
+        category_fallback_meta.clear()
+        if isinstance(raw_cat, str) and raw_cat.strip() and raw_cat.strip() not in dirs:
+            category_fallback_meta["category_fallback"] = True
+            category_fallback_meta["original_category"] = raw_cat.strip()
+        return validated
+
     # 1) 短视频直通判断：字符数与完整可见 Prompt 估算 Token 双重满足
     direct_user = build_user_prompt(item, effective_transcript)
     direct_messages = [
@@ -691,6 +693,7 @@ def generate_note(
             cost_tracker=cost_tracker,
             sleep_fn=sleep_fn,
             temperature=0.2,
+            validator=_validate_final,
         )
         meta: dict[str, Any] = {
             "mode": "direct",
@@ -700,6 +703,7 @@ def generate_note(
             "llm_attempts": cost_tracker.attempts_used,
             "estimated_input_tokens": cost_tracker.estimated_input_tokens_used,
             **glossary_meta,
+            **category_fallback_meta,
         }
         return _format_note_result(
             item, data, category_dirs, analysis_meta=meta, transcript_text=original_transcript
@@ -773,6 +777,7 @@ def generate_note(
 
     # 恢复优化：若上次在 Markdown 写入或 SQLite commit 阶段中断，直接复用已缓存的 final_result（0 LLM 调用）
     if cp.final_result is not None:
+        validated_cached_final = _validate_final(cp.final_result)
         meta = dict(
             cp.final_meta
             or {
@@ -784,16 +789,26 @@ def generate_note(
         )
         if glossary_meta:
             meta.update(glossary_meta)
+        if category_fallback_meta:
+            meta.update(category_fallback_meta)
         meta["resumed_from_final_cache"] = True
         meta["llm_attempts"] = 0
         return _format_note_result(
-            item, cp.final_result, category_dirs, analysis_meta=meta, transcript_text=original_transcript
+            item, validated_cached_final, category_dirs, analysis_meta=meta, transcript_text=original_transcript
         )
 
     # 4) Map 阶段：顺序执行 + 统一 Fail-fast + 每段原子落盘
     for ch in chunks:
         key = str(ch.chunk_index)
+        time_span = f"{ch.body_start_time} - {ch.body_end_time}".strip(" -")
+        idx_span = f"#{ch.body_start_index}-#{ch.body_end_index}" if ch.body_start_index else ""
         if cp.chunks.get(key, {}).get("status") == "done":
+            cached_res = cp.chunks[key].get("result")
+            cp.chunks[key]["result"] = validate_intermediate_payload(
+                cached_res,
+                fallback_time_range=time_span,
+                fallback_blocks=idx_span,
+            )
             continue
 
         map_messages = [
@@ -802,7 +817,7 @@ def generate_note(
         ]
         done_so_far = sum(1 for k in range(len(chunks)) if cp.chunks.get(str(k), {}).get("status") == "done")
         try:
-            raw_res, attempts = _call_structured_json_with_retry(
+            norm_res, attempts = _call_structured_json_with_retry(
                 provider,
                 map_messages,
                 effective_max_input_tokens=eff_max_tokens,
@@ -813,6 +828,9 @@ def generate_note(
                 total_chunks=len(chunks),
                 completed_chunks=done_so_far,
                 temperature=0.2,
+                validator=lambda d, ts=time_span, ix=idx_span: validate_intermediate_payload(
+                    d, fallback_time_range=ts, fallback_blocks=ix
+                ),
             )
         except Exception as e:
             cp.chunks[key] = {
@@ -839,9 +857,6 @@ def generate_note(
                 failed_chunks=[ch.chunk_index],
             ) from e
 
-        time_span = f"{ch.body_start_time} - {ch.body_end_time}".strip(" -")
-        idx_span = f"#{ch.body_start_index}-#{ch.body_end_index}" if ch.body_start_index else ""
-        norm_res = _normalize_intermediate_result(raw_res, fallback_time_range=time_span, fallback_blocks=idx_span)
         cp.chunks[key] = {"status": "done", "result": norm_res, "attempts": attempts}
         _persist_if_needed(checkpoint_file, cp)
 
@@ -922,8 +937,10 @@ def generate_note(
                 continue
 
             cached = cp.reduce_levels.get(level_key, {}).get(str(b_idx))
-            if cached and cached.get("status") == "done" and isinstance(cached.get("result"), dict):
-                next_items.append(cached["result"])
+            if cached and cached.get("status") == "done":
+                validated_cached_inter = validate_intermediate_payload(cached.get("result"))
+                cached["result"] = validated_cached_inter
+                next_items.append(validated_cached_inter)
                 continue
 
             inter_messages = [
@@ -931,7 +948,7 @@ def generate_note(
                 {"role": "user", "content": _build_reduce_user_prompt(item, batch, stage_label=f"中间汇总 {level_key} 批 {b_idx + 1}/{len(batches)}")},
             ]
             try:
-                merged_raw, attempts = _call_structured_json_with_retry(
+                merged, attempts = _call_structured_json_with_retry(
                     provider,
                     inter_messages,
                     effective_max_input_tokens=eff_max_tokens,
@@ -942,6 +959,7 @@ def generate_note(
                     total_chunks=len(chunks),
                     completed_chunks=len(chunks),
                     temperature=0.2,
+                    validator=validate_intermediate_payload,
                 )
             except Exception as e:
                 if isinstance(
@@ -962,7 +980,6 @@ def generate_note(
                     completed_chunks=len(chunks),
                 ) from e
 
-            merged = _normalize_intermediate_result(merged_raw)
             cp.reduce_levels.setdefault(level_key, {})[str(b_idx)] = {
                 "status": "done",
                 "result": merged,
@@ -997,6 +1014,7 @@ def generate_note(
             total_chunks=len(chunks),
             completed_chunks=len(chunks),
             temperature=0.2,
+            validator=_validate_final,
         )
     except Exception as e:
         if isinstance(
@@ -1024,6 +1042,7 @@ def generate_note(
         "llm_attempts": cost_tracker.attempts_used,
         "estimated_input_tokens": cost_tracker.estimated_input_tokens_used,
         **glossary_meta,
+        **category_fallback_meta,
     }
     cp.final_result = final_data
     cp.final_meta = meta

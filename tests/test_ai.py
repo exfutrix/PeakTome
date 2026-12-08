@@ -258,3 +258,220 @@ def test_synthesize_moc_hierarchical_batching_preserves_all_content():
     assert "TAIL_C_MARKER" in all_batch_inputs
     assert "PARTIAL_SUMMARY_1" in calls[-1]
     assert out == f"PARTIAL_SUMMARY_{len(calls)}"
+
+
+def test_output_validator_final_note_rejects_empty_missing_and_wrong_types():
+    import pytest
+    from videokb.ai import validate_final_note_payload
+    from videokb.providers.base import ProviderSchemaError
+
+    valid_base = {
+        "category": "AI与大模型",
+        "tags": ["RAG", "#检索"],
+        "one_line_takeaway": "核心结论",
+        "core_points": ["观点1", "观点2"],
+        "actionable_steps_or_code": "步骤说明",
+        "structured_notes": "### 小节\n详细内容",
+        "further_study": ["问题1"],
+    }
+
+    bad_payloads = [
+        {},
+        None,
+        [],
+        "not a dict",
+        {**valid_base, "one_line_takeaway": ""},
+        {**valid_base, "one_line_takeaway": "   "},
+        {**valid_base, "one_line_takeaway": None},
+        {**valid_base, "one_line_takeaway": 123},
+        {k: v for k, v in valid_base.items() if k != "one_line_takeaway"},
+        {**valid_base, "structured_notes": ""},
+        {**valid_base, "structured_notes": "  \n "},
+        {**valid_base, "structured_notes": ["list"]},
+        {k: v for k, v in valid_base.items() if k != "structured_notes"},
+        # core_points 防止字符串被逐字拆分、None、空列表、非标量元素
+        {**valid_base, "core_points": "一条字符串观点"},
+        {**valid_base, "core_points": None},
+        {**valid_base, "core_points": 42},
+        {**valid_base, "core_points": []},
+        {**valid_base, "core_points": ["   ", None]},
+        {**valid_base, "core_points": [{"nested": "dict"}]},
+        {**valid_base, "core_points": [True]},
+        # further_study 防止字符串被逐字拆分及非法元素
+        {**valid_base, "further_study": "延伸问题字符串"},
+        {**valid_base, "further_study": 123},
+        {**valid_base, "further_study": [["nested"]]},
+        # tags 非 list 或非法元素
+        {**valid_base, "tags": "RAG"},
+        {**valid_base, "tags": [{"k": "v"}]},
+        # category 非哈希 / 非 str
+        {**valid_base, "category": ["AI与大模型"]},
+        {**valid_base, "category": {"name": "AI"}},
+        {**valid_base, "category": 99},
+        # actionable_steps_or_code 非 str
+        {**valid_base, "actionable_steps_or_code": ["step1"]},
+        {**valid_base, "actionable_steps_or_code": 100},
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(ProviderSchemaError):
+            validate_final_note_payload(payload)
+
+
+def test_output_validator_final_note_soft_normalizes_optional_fields():
+    from videokb.ai import (
+        DEFAULT_ACTIONABLE_PLACEHOLDER,
+        DEFAULT_FALLBACK_CATEGORY,
+        validate_final_note_payload,
+    )
+    from videokb.ai.notes import LongVideoConfig
+
+    minimal = {
+        "category": "未知冷门分类",
+        "one_line_takeaway": "  核心结论  ",
+        "core_points": [" 观点1 ", 2026],
+        "structured_notes": "### 笔记正文\n细节",
+    }
+    norm = validate_final_note_payload(minimal, allowed_categories=("AI与大模型", "其他学习资料"))
+    assert norm["category"] == DEFAULT_FALLBACK_CATEGORY
+    assert norm["one_line_takeaway"] == "核心结论"
+    assert norm["core_points"] == ["观点1", "2026"]
+    assert norm["actionable_steps_or_code"] == DEFAULT_ACTIONABLE_PLACEHOLDER
+    assert norm["further_study"] == []
+    assert norm["tags"] == []
+
+    class _UnknownCatProvider:
+        name = "mock"
+        model = "m"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            return {
+                "category": "未定义分类",
+                "tags": ["#RAG", " Agent "],
+                "one_line_takeaway": "结论",
+                "core_points": ["要点A"],
+                "structured_notes": "详细笔记",
+            }
+
+    res = generate_note(
+        _item(),
+        "这是有效逐字稿内容",
+        _UnknownCatProvider(),
+        long_video_cfg=LongVideoConfig(chunk_retries=0),
+        sleep_fn=lambda _: None,
+    )
+    assert res["category"] == DEFAULT_FALLBACK_CATEGORY
+    assert res["folder"] == "00-Inbox-待复核"
+    assert res["analysis_meta"]["category_fallback"] is True
+    assert res["analysis_meta"]["original_category"] == "未定义分类"
+    assert "RAG" in res["tags"]
+    assert "Agent" in res["tags"]
+
+
+def test_generate_note_retries_on_schema_violation_and_fails_closed(tmp_path):
+    import sqlite3
+    import pytest
+    from videokb.ai.notes import LongVideoConfig
+    from videokb.config import Config
+    from videokb.pipeline import run_incremental
+    from videokb.providers.base import ProviderSchemaError
+    from videokb.storage import init_db, upsert_item
+
+    # 1) 首次返回空壳 {}，第 2 次重试返回合法结构 -> 自动恢复成功
+    class _FlakySchemaProvider:
+        name = "mock"
+        model = "m"
+
+        def __init__(self):
+            self.calls = 0
+
+        def structured_json(self, messages, *, temperature=0.2):
+            self.calls += 1
+            if self.calls == 1:
+                return {}
+            return {
+                "category": "AI与大模型",
+                "tags": ["RAG"],
+                "one_line_takeaway": "重试后成功",
+                "core_points": ["核心观点"],
+                "actionable_steps_or_code": "实操步骤",
+                "structured_notes": "结构化正文",
+                "further_study": ["问题"],
+            }
+
+    p_recover = _FlakySchemaProvider()
+    res = generate_note(
+        _item(),
+        "有效逐字稿内容",
+        p_recover,
+        long_video_cfg=LongVideoConfig(chunk_retries=2),
+        sleep_fn=lambda _: None,
+    )
+    assert p_recover.calls == 2
+    assert res["analysis_meta"]["llm_attempts"] == 2
+    assert "重试后成功" in res["ai_block"]
+
+    # 2) 重试耗尽仍返回空壳/非法类型 -> Pipeline 必须标记 failed，绝不写入空壳笔记
+    class _AlwaysEmptyProvider:
+        name = "mock"
+        model = "m"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            return {"core_points": "会被逐字符拆分的错误类型"}
+
+    with pytest.raises(ProviderSchemaError):
+        generate_note(
+            _item(),
+            "有效逐字稿内容",
+            _AlwaysEmptyProvider(),
+            long_video_cfg=LongVideoConfig(chunk_retries=1),
+            sleep_fn=lambda _: None,
+        )
+
+    cfg = Config(
+        data_dir=tmp_path,
+        archive_dir=tmp_path / "archive",
+        vault_dir=tmp_path / "vault",
+        db_path=tmp_path / "t.db",
+        note_chunk_retries=0,
+    )
+    srt = cfg.archive_dir / "transcripts" / "bad_json.srt"
+    srt.parent.mkdir(parents=True, exist_ok=True)
+    srt.write_text("1\n00:00:00,000 --> 00:00:05,000\n正常讲解内容\n", encoding="utf-8")
+    conn = init_db(cfg.db_path)
+    upsert_item(conn, {
+        "platform": "youtube",
+        "platform_id": "bad_json",
+        "title": "空壳防御测试",
+        "asr_status": "done",
+        "note_status": "pending",
+        "transcript_path": str(srt),
+    })
+    conn.close()
+
+    class _NoopAdapter:
+        def collect(self, source, source_type="favorite"):
+            return []
+
+        def download(self, item, dest_dir):
+            return item
+
+        def fetch_subtitles(self, item, dest_dir):
+            return None
+
+    stats = run_incremental(
+        cfg,
+        platform="youtube",
+        source=None,
+        adapter=_NoopAdapter(),
+        provider=_AlwaysEmptyProvider(),
+        limit=5,
+    )
+    assert stats["notes"] == 0
+    assert list(cfg.vault_dir.rglob("*.md")) == []
+    c = sqlite3.connect(str(cfg.db_path))
+    row = c.execute(
+        "SELECT note_status, error FROM items WHERE platform='youtube' AND platform_id='bad_json'"
+    ).fetchone()
+    c.close()
+    assert row[0] == "failed"
+    assert row[1]

@@ -970,3 +970,93 @@ def test_25_sqlite_commit_failure_human_edit_protection_and_recovery_e2e(tmp_pat
     assert row3[0] == "done"
     assert row3[1] == ""
     assert not cp_file.exists()  # commit 成功后自动清理 Checkpoint
+
+
+# 26. Wave 0-A：Map / Reduce 中间结果、最终结果及 Checkpoint 恢复校验
+def test_26_wave0a_map_reduce_and_checkpoint_validation(tmp_path):
+    srt = _make_srt(9, chars_per_block=120)
+    cfg = LongVideoConfig(
+        direct_max_chars=300,
+        chunk_max_chars=480,
+        max_input_tokens=12000,
+        overlap_blocks=0,
+        chunk_retries=1,
+    )
+
+    # (a) Map 返回空壳 {} 或仅含元数据无内容 -> 触发重试并最终 fail-closed
+    def _empty_map(rec):
+        if rec["kind"] == "map":
+            return {"time_range": "00:00 - 00:30", "core_points": []}
+        return _final_note_json()
+
+    p_map_empty = _RecordingProvider(_empty_map)
+    with pytest.raises(LongTranscriptAnalysisError) as exc_map:
+        generate_note(_item(), srt, p_map_empty, long_video_cfg=cfg, sleep_fn=lambda _: None)
+    assert exc_map.value.stage == "map"
+    assert len(p_map_empty.calls) == 2  # 首次 + 1 次 chunk_retries
+
+    # (b) Reduce-Intermediate 返回 {} -> 触发重试并 fail-closed
+    srt_multi = _make_srt(18, chars_per_block=100)
+    cfg_multi = LongVideoConfig(
+        direct_max_chars=300,
+        chunk_max_chars=420,
+        reduce_max_chars=520,
+        max_input_tokens=12000,
+        overlap_blocks=0,
+        max_reduce_fanin=3,
+        chunk_retries=1,
+    )
+
+    def _empty_reduce_inter(rec):
+        if rec["kind"] == "map":
+            return {"chunk_summary": f"概要{rec['index']}_" + ("字" * 90), "core_points": [f"要点{rec['index']}"]}
+        if rec["kind"] == "reduce_inter":
+            return {}
+        return _final_note_json()
+
+    p_inter_empty = _RecordingProvider(_empty_reduce_inter)
+    with pytest.raises(LongTranscriptAnalysisError) as exc_inter:
+        generate_note(_item(), srt_multi, p_inter_empty, long_video_cfg=cfg_multi, sleep_fn=lambda _: None)
+    assert exc_inter.value.stage == "reduce"
+    assert len([c for c in p_inter_empty.calls if c["kind"] == "reduce_inter"]) == 2
+
+    # (c) Reduce-Final 返回非法 core_points（字符串）-> 重试后 fail-closed
+    def _bad_reduce_final(rec):
+        if rec["kind"] == "map":
+            return _chunk_json(rec["index"] + 1)
+        return {**_final_note_json(), "core_points": "不应被逐字符拆分的字符串"}
+
+    p_final_bad = _RecordingProvider(_bad_reduce_final)
+    with pytest.raises(LongTranscriptAnalysisError) as exc_final:
+        generate_note(_item(), srt, p_final_bad, long_video_cfg=cfg, sleep_fn=lambda _: None)
+    assert exc_final.value.stage == "reduce"
+    assert len([c for c in p_final_bad.calls if c["kind"] == "reduce_final"]) == 2
+
+    # (d) Checkpoint 恢复：篡改已缓存的 final_result / chunk result 为空壳 -> 恢复时 fail-closed 拦截
+    cp_file = tmp_path / "tampered_final_cp.json"
+    cfg_r0 = LongVideoConfig(
+        direct_max_chars=300,
+        chunk_max_chars=480,
+        max_input_tokens=12000,
+        overlap_blocks=0,
+        chunk_retries=0,
+    )
+    generate_note(_item(), srt, _RecordingProvider(), long_video_cfg=cfg_r0, checkpoint_file=cp_file, sleep_fn=lambda _: None)
+    assert cp_file.exists()
+
+    cp_raw = json.loads(cp_file.read_text(encoding="utf-8"))
+    cp_raw["final_result"] = {}
+    cp_file.write_text(json.dumps(cp_raw, ensure_ascii=False), encoding="utf-8")
+    p_resume_bad_final = _RecordingProvider()
+    with pytest.raises(ProviderSchemaError):
+        generate_note(_item(), srt, p_resume_bad_final, long_video_cfg=cfg_r0, checkpoint_file=cp_file, sleep_fn=lambda _: None)
+    assert len(p_resume_bad_final.calls) == 0
+
+    cp_raw["final_result"] = None
+    cp_raw["chunks"]["0"]["result"] = {}
+    cp_file.write_text(json.dumps(cp_raw, ensure_ascii=False), encoding="utf-8")
+    p_resume_bad_chunk = _RecordingProvider()
+    with pytest.raises(ProviderSchemaError):
+        generate_note(_item(), srt, p_resume_bad_chunk, long_video_cfg=cfg_r0, checkpoint_file=cp_file, sleep_fn=lambda _: None)
+    assert len(p_resume_bad_chunk.calls) == 0
+

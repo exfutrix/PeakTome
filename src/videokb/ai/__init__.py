@@ -46,6 +46,12 @@ from .notes import (
     generate_note,
     validate_transcript_text,
 )
+from .output_validator import (
+    DEFAULT_ACTIONABLE_PLACEHOLDER,
+    DEFAULT_FALLBACK_CATEGORY,
+    validate_final_note_payload,
+    validate_intermediate_payload,
+)
 from .moc import collect_topic_notes, synthesize_moc
 from .timestamps import (
     SUPPORTED_DEEP_LINK_PLATFORMS,
@@ -76,6 +82,8 @@ __all__ = [
     "CostLimitExceededError", "SynthesisBudgetError",
     "build_prompt_metadata_header", "compute_metadata_hash",
     "build_ai_block", "build_user_prompt", "generate_note",
+    "DEFAULT_FALLBACK_CATEGORY", "DEFAULT_ACTIONABLE_PLACEHOLDER",
+    "validate_final_note_payload", "validate_intermediate_payload",
     "collect_topic_notes", "synthesize_moc",
     "SUPPORTED_DEEP_LINK_PLATFORMS", "VerifiedCueSpan", "TimestampSourceIndex",
     "parse_srt_time_to_seconds", "parse_display_timestamp",

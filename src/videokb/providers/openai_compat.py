@@ -148,7 +148,23 @@ class OpenAICompatProvider(AIProvider):
             raise ProviderRequestError(str(e)) from e
         except Exception as e:
             raise ProviderRequestError(str(e)) from e
-        content = resp.choices[0].message.content or ""
+        choices = getattr(resp, "choices", None)
+        if not choices or isinstance(choices, (str, bytes)):
+            raise ProviderSchemaError("模型返回空 choices 列表")
+        try:
+            first_choice = choices[0]
+        except (IndexError, KeyError, TypeError) as e:
+            raise ProviderSchemaError(f"模型返回 choices 结构无效: {e}") from e
+        message = getattr(first_choice, "message", None)
+        if message is None:
+            raise ProviderSchemaError("模型返回 choices[0] 缺少 message 字段")
+        raw_content = getattr(message, "content", None)
+        if raw_content is None:
+            content = ""
+        elif isinstance(raw_content, str):
+            content = raw_content
+        else:
+            raise ProviderSchemaError(f"模型返回 message.content 类型无效: {type(raw_content).__name__}")
         return strip_leading_think_block(content)
 
     def structured_json(self, messages, *, temperature=0.2) -> dict:
