@@ -53,6 +53,18 @@ def test_f07_redacts_json_quoted_and_unquoted_sensitive_keys():
         assert leak not in red_unq
     assert "***" in red_unq
 
+    # 引号内含另一种引号或转义引号时，不得提前截断导致后半段泄漏
+    inner_quote_payload = (
+        '{"password": "p@ss\'w0rd_secret", "api_key": "abc\\"def_secret", '
+        "'secret': 'x\"y_secret_val'}"
+    )
+    red_inner = redact_secrets(inner_quote_payload)
+    for leak in ("w0rd_secret", "def_secret", "y_secret_val", "p@ss"):
+        assert leak not in red_inner
+    assert '"password": "***"' in red_inner
+    assert '"api_key": "***"' in red_inner
+    assert "'secret': '***'" in red_inner
+
 
 def test_f07_redacts_authorization_bearer_basic_and_url_credentials():
     s = _fake_secrets()

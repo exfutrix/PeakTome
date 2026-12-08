@@ -178,11 +178,12 @@ def _validate_ai_sync_markers(existing: str) -> tuple[str, int, int]:
     return "ok", start_idx, end_idx
 
 
-def _valid_identity_scalar(value: Any) -> str | None:
-    """校验 Frontmatter 身份字段必须为非空标量（拒绝 bool/list/dict/空串）。"""
+def _valid_identity_scalar(value: Any, *, allow_int: bool = True) -> str | None:
+    """校验 Frontmatter 身份字段必须为非空字符串（ID 允许非 bool 整数），拒绝 float/bool/容器/空串。"""
     if value is None or isinstance(value, (bool, list, dict, set, tuple)):
         return None
-    if not isinstance(value, (str, int, float)):
+    allowed_types = (str, int) if allow_int else (str,)
+    if not isinstance(value, allowed_types):
         return None
     text = str(value).strip()
     return text if text else None
@@ -200,8 +201,8 @@ def _verify_existing_note_identity(
     - 'skipped_invalid_identity'：缺少 Frontmatter、YAML 损坏、字段类型非法、身份缺失或新旧身份冲突。
     - 'skipped_identity_mismatch'：已有笔记身份合法但属于其他视频/条目。
     """
-    exp_p = _valid_identity_scalar(expected_platform)
-    exp_id = _valid_identity_scalar(expected_platform_id)
+    exp_p = _valid_identity_scalar(expected_platform, allow_int=False)
+    exp_id = _valid_identity_scalar(expected_platform_id, allow_int=True)
     if exp_p is None or exp_id is None:
         return "skipped_invalid_identity"
 
@@ -223,8 +224,8 @@ def _verify_existing_note_identity(
     if has_platform or has_pid:
         if not (has_platform and has_pid):
             return "skipped_invalid_identity"
-        cur_p = _valid_identity_scalar(data["platform"])
-        cur_id = _valid_identity_scalar(data["platform_id"])
+        cur_p = _valid_identity_scalar(data["platform"], allow_int=False)
+        cur_id = _valid_identity_scalar(data["platform_id"], allow_int=True)
         if cur_p is None or cur_id is None:
             return "skipped_invalid_identity"
         modern_identity = (cur_p, cur_id)

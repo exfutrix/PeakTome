@@ -71,9 +71,10 @@ _SUBTITLE_TS_LINE_RE = re.compile(
     r"^\s*(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}.*$"
 )
 _CUE_INDEX_LINE_RE = re.compile(r"^\s*\d+\s*$")
-_VTT_BLOCK_START_RE = re.compile(r"^\s*(?:NOTE(?:\s+.*)?|STYLE|REGION)\s*$", re.IGNORECASE)
+_VTT_BLOCK_START_RE = re.compile(r"^\s*(?:NOTE(?:\s+.*)?|STYLE|REGION)\s*$")
 _CUE_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
-_MEANINGFUL_TEXT_RE = re.compile(r"[\w\u4e00-\u9fff]")
+_VTT_INLINE_TS_RE = re.compile(r"<(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}>")
+_MEANINGFUL_TEXT_RE = re.compile(r"[^\W_]")
 
 
 def validate_transcript_text(transcript_text: str | None) -> tuple[bool, str]:
@@ -88,24 +89,33 @@ def validate_transcript_text(transcript_text: str | None) -> tuple[bool, str]:
         return False, "逐字稿内容为空"
 
     kept_lines: list[str] = []
+    seen_first_non_empty = False
+    is_vtt = False
     in_vtt_meta_block = False
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped:
             in_vtt_meta_block = False
             continue
+        if not seen_first_non_empty:
+            seen_first_non_empty = True
+            if _VTT_HEADER_LINE_RE.match(stripped):
+                is_vtt = True
+                continue
         if in_vtt_meta_block:
             continue
-        if _VTT_HEADER_LINE_RE.match(stripped) or _VTT_META_LINE_RE.match(stripped):
-            continue
-        if _VTT_BLOCK_START_RE.match(stripped):
-            in_vtt_meta_block = True
-            continue
+        if is_vtt:
+            if _VTT_META_LINE_RE.match(stripped):
+                continue
+            if _VTT_BLOCK_START_RE.match(stripped):
+                in_vtt_meta_block = True
+                continue
         if _SUBTITLE_TS_LINE_RE.match(stripped) or _CUE_INDEX_LINE_RE.match(stripped):
             continue
         kept_lines.append(stripped)
 
-    cleaned = _CUE_HTML_TAG_RE.sub("", " ".join(kept_lines))
+    cleaned = _VTT_INLINE_TS_RE.sub("", " ".join(kept_lines))
+    cleaned = _CUE_HTML_TAG_RE.sub("", cleaned)
     if not _MEANINGFUL_TEXT_RE.search(cleaned):
         return False, "逐字稿仅包含时间轴、格式标记或无有效文本内容"
     return True, ""

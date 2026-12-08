@@ -675,6 +675,8 @@ def test_f05_write_note_safely_rejects_identity_mismatch_and_invalid_identity(tm
         ("partial_identity_only_platform", f"---\nplatform: youtube\n---\n{AI_START}\n旧\n{AI_END}\n"),
         ("invalid_type_list", f"---\nplatform: youtube\nplatform_id: \n  - vid_bom_01\n---\n{AI_START}\n旧\n{AI_END}\n"),
         ("invalid_type_bool", f"---\nplatform: true\nplatform_id: vid_bom_01\n---\n{AI_START}\n旧\n{AI_END}\n"),
+        ("invalid_type_numeric_platform", f"---\nplatform: 123\nplatform_id: vid_bom_01\n---\n{AI_START}\n旧\n{AI_END}\n"),
+        ("invalid_type_float_id", f"---\nplatform: youtube\nplatform_id: .nan\n---\n{AI_START}\n旧\n{AI_END}\n"),
         (
             "conflicting_modern_and_douyin_id",
             f'---\nplatform: youtube\nplatform_id: vid_bom_01\ndouyin_id: "7000000000000000002"\n---\n{AI_START}\n旧\n{AI_END}\n',

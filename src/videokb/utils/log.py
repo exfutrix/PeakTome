@@ -43,11 +43,18 @@ _STANDALONE_BEARER_RE = re.compile(
 )
 
 _KEY_QUOTED_PATTERNS = [
-    re.compile(
-        rf"(?<![A-Za-z0-9_-])([\"']?{re.escape(key)}[\"']?\s*[:=]\s*[\"'])([^\"'\r\n]+)([\"'])",
-        re.IGNORECASE,
-    )
+    pat
     for key in _SENSITIVE_KEYS
+    for pat in (
+        re.compile(
+            rf'(?<![A-Za-z0-9_-])(["\']?{re.escape(key)}["\']?\s*[:=]\s*")((?:\\.|[^"\\\r\n])+)(")',
+            re.IGNORECASE,
+        ),
+        re.compile(
+            rf"(?<![A-Za-z0-9_-])([\"']?{re.escape(key)}[\"']?\s*[:=]\s*')((?:\\.|[^'\\\r\n])+)(')",
+            re.IGNORECASE,
+        ),
+    )
 ]
 
 _KEY_UNQUOTED_PATTERNS = [

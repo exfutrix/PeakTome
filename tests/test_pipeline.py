@@ -584,10 +584,24 @@ def test_f04_generate_note_api_rejects_empty_and_timestamp_only_transcript():
             calls += 1
             return {}
 
-    for bad in ("", "   \n", "1\n00:00:01,000 --> 00:00:02,000\n\n", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n   "):
+    for bad in (
+        "",
+        "   \n",
+        "1\n00:00:01,000 --> 00:00:02,000\n\n",
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n   ",
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<00:00:01.200><c> </c><00:00:01.500>\n",
+        "1\n00:00:01,000 --> 00:00:02,000\n___\n",
+    ):
         with pytest.raises(EmptyTranscriptError):
             generate_note(item, bad, _SpyProvider())
     assert calls == 0
+
+    # 非 VTT 的普通文本或 SRT 字幕若以 "Note ..." / "Style" / "Language: ..." 开头，不得误判为空
+    from videokb.ai.notes import validate_transcript_text
+
+    assert validate_transcript_text("Note that Python 3.12 improves performance significantly.")[0] is True
+    assert validate_transcript_text("1\n00:00:00,000 --> 00:00:03,000\nNote how fast this runs\n")[0] is True
+    assert validate_transcript_text("Language: English is widely used in papers.")[0] is True
 
 
 def test_f06_pre_llm_eligibility_skips_paid_calls_for_locked_exists_conflict_and_unindexed_target(tmp_path):
