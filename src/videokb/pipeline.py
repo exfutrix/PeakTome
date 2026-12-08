@@ -13,7 +13,12 @@ from videokb.ai.checkpoint import checkpoint_path, clear_checkpoint
 from videokb.ai.moc import collect_topic_notes, synthesize_moc
 from videokb.ai.notes import LongVideoConfig, generate_note
 from videokb.config import Config
-from videokb.knowledge import build_identity_map, sanitize_filename, write_note_safely
+from videokb.knowledge import (
+    build_identity_map,
+    sanitize_filename,
+    validate_vault_note_target,
+    write_note_safely,
+)
 from videokb.utils import redact_secrets
 from videokb.models import Platform, SourceType, VideoRecord
 from videokb.providers import get_provider
@@ -157,6 +162,8 @@ def _skip_write_error_message(write_result: str) -> str:
         return "跳过写入(skipped_no_markers): 笔记缺少 AI-SYNC 标记，未覆盖人工正文"
     if write_result == "skipped_invalid_markers":
         return "跳过写入(skipped_invalid_markers): 笔记 AI-SYNC 标记异常（缺失单侧、重复、倒序或畸形），未覆盖人工正文"
+    if write_result == "skipped_unsafe_path":
+        return "跳过写入(skipped_unsafe_path): 目标笔记路径位于隐藏目录、符号链接或 Vault 根目录之外，已安全拒绝写入"
     return f"跳过写入: {write_result}"
 
 
@@ -194,6 +201,23 @@ def _analyze_pending(
         item = _row_to_record(row)
         cp_file = checkpoint_path(cache_dir, item.platform.value, item.platform_id)
         try:
+            # 历史 note_path 安全检查（fail-closed）：若数据库中已记录的 note_path 指向隐藏目录、
+            # 符号链接/Junction 或 Vault 外部路径，立即拒绝写入且绝不自动改写历史 note_path。
+            if item.note_path:
+                hist_ok, hist_reason = validate_vault_note_target(cfg.vault_dir, Path(item.note_path))
+                if not hist_ok:
+                    conn.execute(
+                        "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                        (
+                            redact_secrets(f"不安全的历史 note_path（{hist_reason}），已安全拒绝写入且保留原记录")[:200],
+                            _now(),
+                            platform,
+                            item.platform_id,
+                        ),
+                    )
+                    conn.commit()
+                    continue
+
             transcript_text = ""
             if item.transcript_path and Path(item.transcript_path).exists():
                 transcript_text = Path(item.transcript_path).read_text(encoding="utf-8", errors="ignore")
@@ -224,6 +248,21 @@ def _analyze_pending(
                 safe_suffix = sanitize_filename(raw_suffix, max_len=16).replace(" ", "_")
                 note_path = cfg.vault_dir / data["folder"] / f"{safe_title}_{safe_suffix}.md"
 
+            # 写入前独立 Vault 边界校验，确保绝不写入隐藏目录、符号链接或 Vault 外部
+            target_ok, target_reason = validate_vault_note_target(cfg.vault_dir, note_path)
+            if not target_ok:
+                conn.execute(
+                    "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (
+                        redact_secrets(f"不安全的目标写入路径（{target_reason}），已安全拒绝写入")[:200],
+                        _now(),
+                        platform,
+                        item.platform_id,
+                    ),
+                )
+                conn.commit()
+                continue
+
             write_result = write_note_safely(
                 note_path,
                 frontmatter={
@@ -241,6 +280,7 @@ def _analyze_pending(
                 },
                 ai_block_markdown=data["ai_block"],
                 allow_update_ai_zone=allow_update,
+                vault_dir=cfg.vault_dir,
             )
             if write_result in ("created", "updated_ai_zone"):
                 conn.execute(
@@ -475,10 +515,15 @@ def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
         return None
     d = dict(row)
     note_path = d.get("note_path") or ""
-    if note_path and Path(note_path).exists():
-        text = Path(note_path).read_text(encoding="utf-8", errors="ignore")
-        m = re.search(r"<!-- AI-SYNC-START -->(.*?)<!-- AI-SYNC-END -->", text, re.DOTALL)
-        d["note_preview"] = (m.group(1).strip() if m else text)[:1600]
+    if note_path:
+        p = Path(note_path)
+        path_ok, _ = validate_vault_note_target(cfg.vault_dir, p)
+        if path_ok and p.exists() and p.is_file():
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"<!-- AI-SYNC-START -->(.*?)<!-- AI-SYNC-END -->", text, re.DOTALL)
+            d["note_preview"] = (m.group(1).strip() if m else text)[:1600]
+        else:
+            d["note_preview"] = ""
     else:
         d["note_preview"] = ""
     return d
@@ -579,6 +624,14 @@ def run_moc(cfg: Config, topic: str, *, min_notes: int = 3, provider=None) -> Pa
     else:
         moc_path = cfg.vault_dir / "99-专题汇总-MOC" / f"MOC-{sanitize_filename(topic)}系统化学习指南.md"
 
+    moc_ok, moc_reason = validate_vault_note_target(cfg.vault_dir, moc_path)
+    if not moc_ok:
+        raise MocWriteSkippedError(
+            f"MOC 目标路径不安全（{moc_reason}），已安全拒绝写入 ({moc_path})",
+            reason="unsafe_note_path",
+            path=moc_path,
+        )
+
     body = synthesize_moc(topic, notes, provider)
     write_result = write_note_safely(
         moc_path,
@@ -597,6 +650,7 @@ def run_moc(cfg: Config, topic: str, *, min_notes: int = 3, provider=None) -> Pa
         },
         ai_block_markdown=body,
         allow_update_ai_zone=True,
+        vault_dir=cfg.vault_dir,
     )
     if write_result not in ("created", "updated_ai_zone"):
         raise MocWriteSkippedError(

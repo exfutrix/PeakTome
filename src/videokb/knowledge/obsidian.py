@@ -15,6 +15,12 @@ import yaml
 
 from videokb.utils.paths import is_windows_reserved_name
 
+from .vault_scan import (
+    is_symlink_or_junction,
+    iter_vault_markdown_files,
+    validate_vault_note_target,
+)
+
 AI_START = "<!-- AI-SYNC-START -->"
 AI_END = "<!-- AI-SYNC-END -->"
 _FRONTMATTER_RE = re.compile(r"^\ufeff?---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", flags=re.DOTALL)
@@ -95,11 +101,13 @@ def parse_frontmatter_identity(md_text: str) -> tuple[str, str]:
 
 
 def build_identity_map(vault_dir: Path) -> dict[tuple[str, str], list[Path]]:
-    """扫描 vault，返回 (platform, platform_id) → 笔记路径列表 的映射。"""
+    """扫描 vault，返回 (platform, platform_id) → 笔记路径列表 的映射。
+
+    使用共享 Vault 安全遍历工具：自动排除隐藏目录（如 .trash/.obsidian/.git）、
+    跳过符号链接/Junction 并拒绝越出 Vault 根目录的路径，结果按相对路径稳定排序。
+    """
     result: dict[tuple[str, str], list[Path]] = {}
-    if not vault_dir.exists():
-        return result
-    for md in vault_dir.rglob("*.md"):
+    for md in iter_vault_markdown_files(vault_dir):
         platform, platform_id = parse_frontmatter_identity(
             md.read_text(encoding="utf-8", errors="ignore")
         )
@@ -176,15 +184,26 @@ def write_note_safely(
     frontmatter: dict[str, Any],
     ai_block_markdown: str,
     allow_update_ai_zone: bool = False,
+    *,
+    vault_dir: Path | None = None,
 ) -> str:
     """安全写入 Obsidian Markdown 笔记。
 
+    - 若目标为符号链接/目录联接，或提供 `vault_dir` 且目标越出 Vault 安全边界（含隐藏目录）：
+      拒绝写入并返回 'skipped_unsafe_path'。
     - 文件不存在：创建完整文档（YAML + AI-SYNC 区块 + 独立人工批注区）。
     - 存在且 manual_lock: true：绝对跳过，返回 'skipped_locked'。
     - 存在且未开 allow_update_ai_zone：跳过，返回 'skipped_exists'。
     - 开 allow_update_ai_zone 且未加锁：仅在恰好存在 1 对顺序合法的 AI-SYNC 标记时替换该区块，
       返回 'updated_ai_zone'；缺失标记返回 'skipped_no_markers'，重复/倒序/畸形标记返回 'skipped_invalid_markers'。
     """
+    if is_symlink_or_junction(note_path):
+        return "skipped_unsafe_path"
+    if vault_dir is not None:
+        ok, _ = validate_vault_note_target(vault_dir, note_path)
+        if not ok:
+            return "skipped_unsafe_path"
+
     note_path.parent.mkdir(parents=True, exist_ok=True)
 
     if note_path.exists():

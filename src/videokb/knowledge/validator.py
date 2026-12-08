@@ -27,6 +27,12 @@ from .obsidian import (
     _FRONTMATTER_RE,
     _validate_ai_sync_markers,
 )
+from .vault_scan import (
+    is_excluded_rel_dir as _is_excluded_rel_dir,
+    is_symlink_or_junction as _is_symlink_or_junction,
+    is_within_root as _is_within_root,
+    normalize_exclude_dirs as _normalize_exclude_dirs,
+)
 
 ValidationMode = Literal["managed_only", "strict_all"]
 ValidationStatus = Literal["ok", "error", "skipped"]
@@ -162,49 +168,7 @@ def _is_date_or_text_like(value: Any) -> bool:
     return isinstance(value, (str, int, dt.date, dt.datetime))
 
 
-def _is_within_root(candidate: Path, resolved_root: Path) -> bool:
-    try:
-        resolved_candidate = candidate.resolve(strict=False)
-        return resolved_candidate.is_relative_to(resolved_root)
-    except (OSError, ValueError):
-        return False
-
-
-def _normalize_exclude_dirs(exclude_dirs: Collection[str] | None) -> tuple[frozenset[str], tuple[str, ...]]:
-    """规范化用户排除目录列表，区分为单段目录名与多段相对路径前缀。"""
-    if not exclude_dirs:
-        return frozenset(), ()
-    names: set[str] = set()
-    prefixes: list[str] = []
-    for raw in exclude_dirs:
-        norm = str(raw).replace("\\", "/").strip().strip("/")
-        if not norm or norm in (".", ".."):
-            continue
-        if "/" in norm:
-            prefixes.append(norm)
-        else:
-            names.add(norm)
-    return frozenset(names), tuple(sorted(set(prefixes)))
-
-
-def _is_excluded_rel_dir(
-    rel_parts: tuple[str, ...],
-    exclude_names: frozenset[str],
-    exclude_prefixes: tuple[str, ...],
-) -> bool:
-    """仅基于 Vault 内部相对目录组件判断是否排除，绝不误伤目录名中间含点号的普通目录。"""
-    if not rel_parts:
-        return False
-    if any(part.startswith(".") for part in rel_parts):
-        return True
-    if exclude_names and any(part in exclude_names for part in rel_parts):
-        return True
-    if exclude_prefixes:
-        rel_posix = "/".join(rel_parts)
-        for prefix in exclude_prefixes:
-            if rel_posix == prefix or rel_posix.startswith(prefix + "/"):
-                return True
-    return False
+# 路径边界与隐藏目录排除谓词统一复用自 .vault_scan（_is_within_root / _normalize_exclude_dirs / _is_excluded_rel_dir）
 
 
 def _validate_platform_field(
@@ -748,8 +712,8 @@ def validate_note_file(
     resolved_mode = _validate_mode(mode)
     p = Path(note_path)
 
-    # 先检查符号链接，绝不读取目标文件内容
-    if p.is_symlink():
+    # 先检查符号链接 / 目录联接，绝不读取目标文件内容
+    if _is_symlink_or_junction(p):
         outside_hint = ""
         if vault_root is not None and not _is_within_root(p, Path(vault_root).resolve()):
             outside_hint = "（目标位于 Vault 根目录之外，已拒绝读取）"
@@ -885,7 +849,7 @@ def validate_vault(
             rel_parts = sub_dir.relative_to(vdir).parts
             if _is_excluded_rel_dir(rel_parts, exclude_names, exclude_prefixes):
                 continue
-            if sub_dir.is_symlink():
+            if _is_symlink_or_junction(sub_dir):
                 vault_warnings.append(
                     NoteValidationIssue(
                         path=sub_dir,

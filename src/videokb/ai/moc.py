@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from videokb.knowledge.vault_scan import iter_vault_markdown_files
+
 from .chunking import estimate_tokens
 from .prompts import MOC_SYNTHESIS_SYSTEM_PROMPT
 
@@ -93,13 +95,11 @@ def collect_topic_notes(
     stem_matched: list[tuple[str, str]] = []
     body_matched: list[tuple[str, str]] = []
 
-    md_files = sorted(
-        vault_dir.rglob("*.md"),
-        key=lambda p: p.relative_to(vault_dir).as_posix(),
+    md_files = iter_vault_markdown_files(
+        vault_dir,
+        exclude_dirs=("99-专题汇总-MOC",),
     )
     for md in md_files:
-        if "99-专题汇总-MOC" in md.parts:
-            continue
         text = md.read_text(encoding="utf-8", errors="ignore")
         if not text.strip():
             continue
