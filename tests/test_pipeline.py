@@ -325,3 +325,169 @@ def test_run_incremental_passes_none_to_collect(tmp_path):
     cfg = Config(data_dir=tmp_path, archive_dir=tmp_path / "archive", vault_dir=tmp_path / "vault", db_path=tmp_path / "t.db")
     run_incremental(cfg, platform="douyin", source=None, adapter=_RecAdapter(), provider=_MockProvider(), transcriber=None)
     assert calls == [None]
+
+
+# ---- Batch 2.2-B：F-02 reanalyze 范围控制与 Checkpoint 隔离 ----
+
+
+def test_f02_reanalyze_batch_limit_only_touches_first_n_and_preserves_other_checkpoints(tmp_path):
+    """F-02: 批量 reanalyze --limit N 仅重置并重跑前 N 条，绝不改动其余记录状态或清空其余 Checkpoint。"""
+    import sqlite3
+    from videokb.ai.checkpoint import checkpoint_path
+    from videokb.pipeline import run_incremental, run_reanalyze
+
+    cfg = _cfg(tmp_path)
+    for i in range(1, 6):
+        _seed_pending(cfg, f"v{i}", f"视频{i}")
+
+    stats = run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_mock_provider(), transcriber=None, limit=10)
+    assert stats["notes"] == 5
+
+    cache_dir = cfg.archive_dir / "analysis_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cp_files = {}
+    for i in range(1, 6):
+        cp = checkpoint_path(cache_dir, "youtube", f"v{i}")
+        cp.write_text(json.dumps({"marker": f"cp_{i}"}), encoding="utf-8")
+        cp_files[f"v{i}"] = cp
+
+    seen_prompts: list[str] = []
+
+    class _CountingProvider:
+        name = "mock"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            seen_prompts.append(messages[-1]["content"])
+            return {
+                "category": "AI与大模型",
+                "tags": ["RAG"],
+                "one_line_takeaway": "reanalyzed",
+                "core_points": ["p2"],
+                "actionable_steps_or_code": "c2",
+                "structured_notes": "n2",
+                "further_study": ["q2"],
+            }
+
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            return "MOC"
+
+    n = run_reanalyze(cfg, "youtube", platform_id=None, provider=_CountingProvider(), limit=2)
+    assert n == 2
+    assert len(seen_prompts) == 2
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    rows = {r[0]: r[1] for r in conn.execute("SELECT platform_id, note_status FROM items ORDER BY rowid").fetchall()}
+    conn.close()
+    assert rows == {"v1": "done", "v2": "done", "v3": "done", "v4": "done", "v5": "done"}
+
+    # 仅 v1/v2 的 Checkpoint 被清理，v3/v4/v5 的 Checkpoint 完整保留
+    assert not cp_files["v1"].exists()
+    assert not cp_files["v2"].exists()
+    assert cp_files["v3"].exists() and "cp_3" in cp_files["v3"].read_text(encoding="utf-8")
+    assert cp_files["v4"].exists() and "cp_4" in cp_files["v4"].read_text(encoding="utf-8")
+    assert cp_files["v5"].exists() and "cp_5" in cp_files["v5"].read_text(encoding="utf-8")
+
+
+def test_f02_reanalyze_single_id_isolated_from_other_pending_done_and_failed(tmp_path):
+    """F-02: 指定单 ID 重跑时，即使库内存在其他 pending/done/failed 记录，仅处理目标 ID 且不触碰任何其他记录与缓存。"""
+    import sqlite3
+    from videokb.ai.checkpoint import checkpoint_path
+    from videokb.pipeline import run_incremental, run_reanalyze
+
+    cfg = _cfg(tmp_path)
+    # 前 3 条保持 pending，第 4 条为 failed，第 5 条为目标 done，第 6 条为未完成 ASR
+    for pid, title in (("p1", "待处理1"), ("p2", "待处理2"), ("p3", "待处理3"), ("f1", "失败项"), ("target", "目标视频")):
+        _seed_pending(cfg, pid, title)
+
+    conn = init_db(cfg.db_path)
+    conn.execute("UPDATE items SET note_status='failed', error='旧错' WHERE platform_id='f1'")
+    upsert_item(conn, {"platform": "youtube", "platform_id": "asr_pending", "title": "未转写", "asr_status": "pending", "note_status": "pending"})
+    conn.commit()
+    conn.close()
+
+    # 先只把 target 跑成 done
+    conn = init_db(cfg.db_path)
+    conn.execute("UPDATE items SET note_status='done' WHERE platform_id='target'")
+    conn.commit()
+    conn.close()
+
+    cache_dir = cfg.archive_dir / "analysis_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for pid in ("p1", "p2", "p3", "f1", "target"):
+        checkpoint_path(cache_dir, "youtube", pid).write_text(f'{{"id":"{pid}"}}', encoding="utf-8")
+
+    called: list[str] = []
+
+    class _TargetCheckProvider:
+        name = "mock"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            called.append(messages[-1]["content"])
+            return {
+                "category": "AI与大模型",
+                "tags": ["RAG"],
+                "one_line_takeaway": "target_only",
+                "core_points": ["p"],
+                "actionable_steps_or_code": "c",
+                "structured_notes": "n",
+                "further_study": ["q"],
+            }
+
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            return "MOC"
+
+    # 即使 limit=1 且 target 排在 3 条 pending 之后，也必须精准只处理 target
+    n = run_reanalyze(cfg, "youtube", platform_id="target", provider=_TargetCheckProvider(), limit=1)
+    assert n == 1
+    assert len(called) == 1
+    assert "目标视频" in called[0]
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    rows = {r[0]: (r[1], r[2], r[3]) for r in conn.execute("SELECT platform_id, asr_status, note_status, error FROM items").fetchall()}
+    conn.close()
+    assert rows["p1"] == ("done", "pending", "")
+    assert rows["p2"] == ("done", "pending", "")
+    assert rows["p3"] == ("done", "pending", "")
+    assert rows["f1"] == ("done", "failed", "旧错")
+    assert rows["target"] == ("done", "done", "")
+    assert rows["asr_pending"] == ("pending", "pending", "")
+
+    # 仅 target 的 Checkpoint 被清理，其余全部保留
+    assert not checkpoint_path(cache_dir, "youtube", "target").exists()
+    for pid in ("p1", "p2", "p3", "f1"):
+        assert checkpoint_path(cache_dir, "youtube", pid).exists()
+
+    # 不存在的 ID、asr 未完成的 ID、limit<=0 均应 0 调用且无副作用
+    assert run_reanalyze(cfg, "youtube", platform_id="missing_id", provider=_TargetCheckProvider(), limit=5) == 0
+    assert run_reanalyze(cfg, "youtube", platform_id="asr_pending", provider=_TargetCheckProvider(), limit=5) == 0
+    assert run_reanalyze(cfg, "youtube", platform_id=None, provider=_TargetCheckProvider(), limit=0) == 0
+    assert len(called) == 1
+
+
+def test_f02_reanalyze_mixed_statuses_respects_limit(tmp_path):
+    """F-02: pending / done / failed 混合状态下批量 reanalyze --limit 2 只影响前 2 条符合条件记录。"""
+    import sqlite3
+    from videokb.pipeline import run_reanalyze
+
+    cfg = _cfg(tmp_path)
+    for pid in ("m_pending", "m_failed", "m_done", "m_tail_failed"):
+        _seed_pending(cfg, pid, f"标题_{pid}")
+
+    conn = init_db(cfg.db_path)
+    conn.execute("UPDATE items SET note_status='failed', error='e1' WHERE platform_id='m_failed'")
+    conn.execute("UPDATE items SET note_status='done' WHERE platform_id='m_done'")
+    conn.execute("UPDATE items SET note_status='failed', error='e2' WHERE platform_id='m_tail_failed'")
+    conn.commit()
+    conn.close()
+
+    n = run_reanalyze(cfg, "youtube", platform_id=None, provider=_mock_provider(), limit=2)
+    assert n == 2
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT platform_id, note_status, error FROM items").fetchall()}
+    conn.close()
+    assert rows["m_pending"] == ("done", "")
+    assert rows["m_failed"] == ("done", "")
+    # 后两条未被触碰
+    assert rows["m_done"] == ("done", "")
+    assert rows["m_tail_failed"] == ("failed", "e2")

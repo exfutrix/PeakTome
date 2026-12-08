@@ -179,14 +179,22 @@ def _analyze_pending(
     allow_update: bool,
     provider,
     priority_ids: list[str] | None = None,
+    only_ids: list[str] | None = None,
     glossary=None,
 ) -> int:
     """对 asr_status='done' 且 note_status='pending' 的条目生成笔记。返回生成数。
 
     逐条提交；单条失败只标记该条 note_status='failed'（错误经脱敏）并继续，
     认证/额度类错误（401/402/403）则中止本轮剩余循环；429 限流仅标记该条继续。
-    priority_ids 指定的条目优先处理。
+    priority_ids 指定的条目优先处理；only_ids 若传入则严格限定仅处理该集合内的条目。
     """
+    if limit <= 0:
+        return 0
+    scoped_ids: list[str] | None = None
+    if only_ids is not None:
+        scoped_ids = list(dict.fromkeys(only_ids))
+        if not scoped_ids:
+            return 0
     count = 0
     abort = False
     long_cfg = _build_long_video_config(cfg)
@@ -195,10 +203,16 @@ def _analyze_pending(
     identity_map = build_identity_map(cfg.vault_dir)
     q = "SELECT * FROM items WHERE platform=? AND asr_status='done' AND note_status='pending'"
     params: list = [platform]
+    if scoped_ids is not None:
+        ph_only = ",".join("?" for _ in scoped_ids)
+        q += f" AND platform_id IN ({ph_only})"
+        params += scoped_ids
     if priority_ids:
         ph = ",".join("?" for _ in priority_ids)
         q += f" ORDER BY CASE WHEN platform_id IN ({ph}) THEN 0 ELSE 1 END, rowid"
         params += list(priority_ids)
+    else:
+        q += " ORDER BY rowid"
     q += " LIMIT ?"
     params.append(limit)
     for row in conn.execute(q, params):
@@ -534,24 +548,42 @@ def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
 
 
 def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, provider=None, limit: int = 10, glossary=None) -> int:
-    """重置 note_status 并重新生成 AI 摘要（可指定单条或整平台）；清理对应旧分段缓存。"""
+    """受控重置目标条目的 note_status 并重新生成 AI 摘要（单条或按 limit 限制的前 N 条）；仅清理目标条目的旧分段缓存。"""
+    if limit <= 0:
+        return 0
     cache_dir = cfg.archive_dir / "analysis_cache"
     with DatabaseMaintenanceLock(cfg.db_path, operation="reanalyze", mode="shared"):
         assert_no_incomplete_restore(cfg.db_path)
         provider = _make_provider(cfg, provider)
         conn = init_db(cfg.db_path)
         try:
-            if platform_id:
+            if platform_id is not None:
+                row = conn.execute(
+                    "SELECT platform_id FROM items WHERE platform=? AND platform_id=? AND asr_status='done'",
+                    (platform, platform_id),
+                ).fetchone()
+                if row is None:
+                    return 0
                 target_ids = [platform_id]
-                conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND platform_id=?", (platform, platform_id))
+                conn.execute(
+                    "UPDATE items SET note_status='pending', error='', updated_at=? "
+                    "WHERE platform=? AND platform_id=? AND asr_status='done'",
+                    (_now(), platform, platform_id),
+                )
             else:
-                target_ids = [
-                    r["platform_id"]
-                    for r in conn.execute(
-                        "SELECT platform_id FROM items WHERE platform=? AND asr_status='done'", (platform,)
-                    ).fetchall()
-                ]
-                conn.execute("UPDATE items SET note_status='pending' WHERE platform=? AND asr_status='done'", (platform,))
+                rows = conn.execute(
+                    "SELECT platform_id FROM items WHERE platform=? AND asr_status='done' ORDER BY rowid LIMIT ?",
+                    (platform, limit),
+                ).fetchall()
+                target_ids = [r["platform_id"] for r in rows]
+                if not target_ids:
+                    return 0
+                ph = ",".join("?" for _ in target_ids)
+                conn.execute(
+                    f"UPDATE items SET note_status='pending', error='', updated_at=? "
+                    f"WHERE platform=? AND platform_id IN ({ph})",
+                    [_now(), platform, *target_ids],
+                )
             conn.commit()
             for pid in target_ids:
                 try:
@@ -559,7 +591,14 @@ def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, pr
                 except OSError as e:
                     log.warning("reanalyze 清理旧缓存失败: %s/%s (%s)", platform, pid, e)
             return _analyze_pending(
-                conn, cfg, platform, limit=limit, allow_update=True, provider=provider, glossary=glossary
+                conn,
+                cfg,
+                platform,
+                limit=len(target_ids),
+                allow_update=True,
+                provider=provider,
+                only_ids=target_ids,
+                glossary=glossary,
             )
         finally:
             conn.close()
