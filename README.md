@@ -108,6 +108,7 @@ python -m videokb failures
 | `restore <path>` | 恢复预检（不传 `--yes` 绝不修改正式数据库）；传 `--yes` 执行受 Journal 保护的安全恢复 |
 | `recover-restore` | 仅回滚或收尾未完成的数据库恢复事务（不应用任何新备份） |
 | `migrate` | 旧库迁移（`videos` → `items`，幂等） |
+| `doctor` | 只读诊断运行环境、配置、目录、SQLite 与 Obsidian 状态（支持 `--json`） |
 | `selftest` | 本地自检（不调用外部 API） |
 
 ## SQLite 数据库备份与恢复
@@ -177,6 +178,20 @@ videokb/
 | `NOTE_*` | 长视频分段 Map-Reduce 预算与成本护栏（见 `.env.example`） | 内置安全默认值 |
 
 ## 测试与故障排查
+
+### 只读环境诊断（`videokb doctor`）
+
+```bash
+python -m videokb doctor
+python -m videokb doctor --json
+```
+
+`videokb doctor` 为严格只读诊断工具：不会创建/修改文件与数据库、不会写入 WAL/SHM、不会扫描 Obsidian 笔记内容、不会调用外部 API，且绝不输出任何 API Key/Cookie/Token 值。
+
+退出码约定：
+- `0`：`PASS` 或 `WARN`（无阻断性失败，系统可用或仅有非阻断警告）
+- `1`：`FAIL`（存在明确阻断性问题）
+- `2`：`UNKNOWN`（无 `FAIL`，但存在因安全或环境限制无法可靠判断的检查项，例如检测到未归档非空 WAL）
 
 ```bash
 # 运行全部自动化测试（完全隔离在临时目录，不触碰真实个人数据）

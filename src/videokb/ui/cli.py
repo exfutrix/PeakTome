@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from videokb.config import load_config
+from videokb.doctor import format_doctor_json, format_doctor_text, run_doctor
 from videokb.pipeline import (
     run_add,
     run_backup,
@@ -82,6 +83,8 @@ def main(argv=None) -> int:
     p_topics = sub.add_parser("topics", help="统计并推荐可汇总的专题")
     p_topics.add_argument("--min-notes", type=int, default=3)
     sub.add_parser("selftest", help="本地自检（不调用外部 API）")
+    p_doc = sub.add_parser("doctor", help="只读诊断运行环境、配置、目录、SQLite 与 Obsidian 状态")
+    p_doc.add_argument("--json", action="store_true", dest="as_json", help="以机器可读 JSON 格式输出诊断报告")
     sub.add_parser("migrate", help="旧库迁移（videos → items，幂等）")
 
     p_bak = sub.add_parser("backup", help="使用 SQLite Online Backup API 创建一致性数据库备份")
@@ -103,6 +106,10 @@ def main(argv=None) -> int:
     if args.cmd == "selftest":
         print(run_selftest())
         return 0
+    if args.cmd == "doctor":
+        report = run_doctor(cfg, env_file=Path.cwd() / ".env")
+        print(format_doctor_json(report) if args.as_json else format_doctor_text(report))
+        return report.exit_code
     if args.cmd == "backup":
         try:
             res = run_backup(cfg, output_path=Path(args.output) if args.output else None, overwrite=args.overwrite)
