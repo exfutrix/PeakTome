@@ -263,3 +263,61 @@ def test_f09_cli_incremental_real_pipeline_partial_failure_exits_1_and_keeps_dic
     assert rc == 1
     assert "生成笔记 1" in captured.out
     assert "笔记失败 1" in captured.err
+
+
+def test_wave0b_cli_broken_env_selftest_doctor_and_normal_commands(tmp_path, monkeypatch, capsys):
+    """Wave 0-B (NEW-P1-03): 非 UTF-8 .env 下 selftest/doctor 可达，普通命令输出脱敏错误且不修改 .env。"""
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VIDEOKB_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("VIDEOKB_ARCHIVE_DIR", str(tmp_path / "archive"))
+    monkeypatch.setenv("VIDEOKB_VAULT_DIR", str(tmp_path / "vault"))
+    monkeypatch.setenv("VIDEOKB_DB_PATH", str(tmp_path / "archive" / "sync_state.db"))
+
+    env_file = tmp_path / ".env"
+    secret_val = "sk-" + "cliBrokenEnvSecret123456"
+    raw_gbk = f"LLM_API_KEY={secret_val}\n# 中文GBK\n".encode("gbk")
+    env_file.write_bytes(raw_gbk)
+
+    # 1) selftest 不受损坏 .env 影响
+    rc_st = cli_mod.main(["selftest"])
+    out_st = capsys.readouterr()
+    assert rc_st == 0
+    assert "SELF-TEST PASSED" in out_st.out
+    assert env_file.read_bytes() == raw_gbk
+
+    # 2) doctor 自动降级跳过 .env 加载并准确报告 config.env_file = FAIL
+    rc_doc = cli_mod.main(["doctor", "--json"])
+    out_doc = capsys.readouterr()
+    assert rc_doc == 1
+    assert "Traceback" not in out_doc.err
+    payload = json.loads(out_doc.out)
+    env_check = next(c for c in payload["checks"] if c["id"] == "config.env_file")
+    assert env_check["status"] == "FAIL"
+    assert "UTF-8" in env_check["message"]
+    assert secret_val not in out_doc.out
+    assert env_file.read_bytes() == raw_gbk
+
+    # 3) 普通命令（如 list）优雅报配置加载失败（无 Traceback，返回 1，不修改 .env）
+    rc_list = cli_mod.main(["list"])
+    out_list = capsys.readouterr()
+    assert rc_list == 1
+    assert "Traceback" not in out_list.err
+    assert "UTF-8" in out_list.err
+    assert secret_val not in out_list.err
+    assert env_file.read_bytes() == raw_gbk
+
+    # 4) 配置加载错误若含敏感字面量，输出到 stderr 前必须脱敏
+    leaked_token = "sk-" + "leakedInLoadConfigError9999"
+    monkeypatch.setattr(
+        cli_mod,
+        "load_config",
+        lambda *a, **k: (_ for _ in ()).throw(OSError(f"cannot read {leaked_token}")),
+    )
+    rc_red = cli_mod.main(["list"])
+    out_red = capsys.readouterr()
+    assert rc_red == 1
+    assert leaked_token not in out_red.err
+    assert "***" in out_red.err
+

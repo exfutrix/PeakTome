@@ -124,15 +124,27 @@ def main(argv=None) -> int:
     sub.add_parser("recover-restore", help="仅回滚或收尾未完成的数据库恢复事务（不应用任何新备份）")
 
     args = parser.parse_args(argv)
-    cfg = load_config()
 
+    # selftest 不依赖用户 .env，必须在配置加载前可达
     if args.cmd == "selftest":
         print(run_selftest())
         return 0
+
+    # doctor 在 .env 损坏/非 UTF-8/不可读时自动降级跳过 .env 加载，确保诊断始终可达
     if args.cmd == "doctor":
+        try:
+            cfg = load_config()
+        except (OSError, ValueError):
+            cfg = load_config(load_dotenv=False)
         report = run_doctor(cfg, env_file=Path.cwd() / ".env")
         print(format_doctor_json(report) if args.as_json else format_doctor_text(report))
         return report.exit_code
+
+    try:
+        cfg = load_config()
+    except _EXPECTED_CLI_ERRORS as e:
+        _print_cli_error("配置加载失败", e)
+        return 1
     if args.cmd == "backup":
         try:
             res = run_backup(cfg, output_path=Path(args.output) if args.output else None, overwrite=args.overwrite)

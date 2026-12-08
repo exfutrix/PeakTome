@@ -501,3 +501,85 @@ def test_doctor_cli_subprocess_json_schema_and_exit_codes(tmp_path):
     assert fail_payload["overall_status"] == "FAIL"
     assert fail_payload["exit_code"] == 1
     assert not cfg.db_path.exists()
+
+
+def test_wave0b_broken_env_doctor_degraded_and_selftest_reachable(tmp_path, monkeypatch):
+    """Wave 0-B (NEW-P1-03): 非 UTF-8 / 不可读 / 目录型 .env 时 doctor 降级报告 FAIL，selftest 仍可达，且绝不修改 .env。"""
+    cfg, env_file = _make_healthy_env(tmp_path)
+    base_env = {
+        "VIDEOKB_DATA_DIR": str(cfg.data_dir),
+        "VIDEOKB_ARCHIVE_DIR": str(cfg.archive_dir),
+        "VIDEOKB_VAULT_DIR": str(cfg.vault_dir),
+        "VIDEOKB_DB_PATH": str(cfg.db_path),
+    }
+
+    # 1) 非 UTF-8 (GBK) .env（含敏感字面量，严禁泄露且严禁被改写）
+    secret_marker = "sk-" + "gbkSecretValue9876543210"
+    raw_gbk = f"# 中文注释\nLLM_API_KEY={secret_marker}\n".encode("gbk")
+    env_file.write_bytes(raw_gbk)
+
+    # 直接调用 run_doctor 不得因 os.access(R_OK) 误报 PASS
+    rep_gbk = run_doctor(cfg, env_file=env_file)
+    env_check = next(c for c in rep_gbk.checks if c.id == "config.env_file")
+    assert env_check.status == "FAIL"
+    assert "UTF-8" in env_check.message
+    assert secret_marker not in format_doctor_text(rep_gbk)
+    assert secret_marker not in format_doctor_json(rep_gbk)
+    assert env_file.read_bytes() == raw_gbk  # 只读未修改
+
+    # CLI 子进程：doctor --json 进入降级诊断、无 traceback、退出码 1、不泄密、不改 .env
+    proc_doc = _run_cli_doctor(tmp_path, base_env, ["--json"])
+    assert proc_doc.returncode == 1
+    assert "Traceback" not in proc_doc.stderr
+    assert secret_marker not in proc_doc.stdout
+    assert secret_marker not in proc_doc.stderr
+    payload = json.loads(proc_doc.stdout)
+    env_item = next(c for c in payload["checks"] if c["id"] == "config.env_file")
+    assert env_item["status"] == "FAIL"
+    assert "UTF-8" in env_item["message"]
+    assert env_file.read_bytes() == raw_gbk
+
+    # CLI 子进程：selftest 在损坏 .env 下依然返回 0
+    env_st = dict(os.environ)
+    env_st["PYTHONPATH"] = str(_SRC_DIR)
+    env_st["PYTHONUTF8"] = "1"
+    env_st["PYTHONIOENCODING"] = "utf-8"
+    proc_st = subprocess.run(
+        [sys.executable, "-m", "videokb", "selftest"],
+        cwd=str(tmp_path),
+        env=env_st,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc_st.returncode == 0, proc_st.stderr
+    assert "SELF-TEST PASSED" in proc_st.stdout
+    assert env_file.read_bytes() == raw_gbk
+
+    # 2) os.access 返回可读但实际 read_bytes 抛 PermissionError -> 仍报 FAIL 而非 PASS
+    env_file.write_text("LLM_API_KEY=ok\n", encoding="utf-8")
+    real_read_bytes = Path.read_bytes
+
+    def _deny_env_read(self):
+        if self == env_file:
+            raise PermissionError("access denied")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _deny_env_read)
+    rep_unreadable = run_doctor(cfg, env_file=env_file)
+    env_unreadable = next(c for c in rep_unreadable.checks if c.id == "config.env_file")
+    assert env_unreadable.status == "FAIL"
+    assert "无法读取" in env_unreadable.message
+    monkeypatch.undo()
+
+    # 3) 目录型 .env -> doctor 降级报 FAIL，selftest 仍返回 0
+    env_file.unlink()
+    env_file.mkdir()
+    proc_dir = _run_cli_doctor(tmp_path, base_env, ["--json"])
+    assert proc_dir.returncode == 1
+    assert "Traceback" not in proc_dir.stderr
+    dir_payload = json.loads(proc_dir.stdout)
+    dir_item = next(c for c in dir_payload["checks"] if c["id"] == "config.env_file")
+    assert dir_item["status"] == "FAIL"
+    assert env_file.is_dir()

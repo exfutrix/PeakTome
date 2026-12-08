@@ -12,10 +12,18 @@ from pathlib import Path
 
 
 def load_dotenv_file(env_path: Path) -> None:
-    """读取 .env 到 os.environ（不覆盖已有系统环境变量）。"""
+    """读取 .env 到 os.environ（只读，不覆盖已有系统环境变量）。"""
     if not env_path.exists():
         return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    if env_path.is_dir():
+        raise IsADirectoryError(f"配置路径不是常规文件：{env_path}")
+    try:
+        content = env_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(
+            f"配置文件无法按 UTF-8 解码：{env_path}（请以 UTF-8 编码重新保存，程序不会自动修改 .env）"
+        ) from e
+    for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -105,10 +113,11 @@ class Config:
     note_max_estimated_total_input_tokens: int = 500000
 
 
-def load_config(env_path: Path | None = None) -> Config:
-    if env_path is not None:
-        load_dotenv_file(env_path)
-    load_dotenv_file(Path.cwd() / ".env")
+def load_config(env_path: Path | None = None, *, load_dotenv: bool = True) -> Config:
+    if load_dotenv:
+        if env_path is not None:
+            load_dotenv_file(env_path)
+        load_dotenv_file(Path.cwd() / ".env")
 
     data_dir = Path(_env_first(str(default_data_dir()), "VIDEOKB_DATA_DIR", "DOUYIN_KB_ROOT")).expanduser()
     archive_dir = Path(_env_first(str(data_dir / "archive"), "VIDEOKB_ARCHIVE_DIR", "DOUYIN_ARCHIVE_DIR")).expanduser()

@@ -368,15 +368,40 @@ def _check_config(cfg: Config, env_file: Path | None) -> list[DoctorCheck]:
             )
         )
     else:
-        checks.append(
-            DoctorCheck(
-                id="config.env_file",
-                category="config",
-                name="配置文件 (.env)",
-                status="PASS",
-                message=f"配置文件存在且可读：{env_file}",
+        try:
+            env_file.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            checks.append(
+                DoctorCheck(
+                    id="config.env_file",
+                    category="config",
+                    name="配置文件 (.env)",
+                    status="FAIL",
+                    message=f"配置文件编码无效（非 UTF-8）：{env_file}",
+                    suggestion="请以 UTF-8 编码重新保存 .env 文件（KnowReel 只读诊断，不会自动修改 .env）。",
+                )
             )
-        )
+        except OSError:
+            checks.append(
+                DoctorCheck(
+                    id="config.env_file",
+                    category="config",
+                    name="配置文件 (.env)",
+                    status="FAIL",
+                    message=f"配置文件无法读取：{env_file}",
+                    suggestion="请检查 .env 文件读取权限或文件占用状态。",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    id="config.env_file",
+                    category="config",
+                    name="配置文件 (.env)",
+                    status="PASS",
+                    message=f"配置文件存在且可读（UTF-8 有效）：{env_file}",
+                )
+            )
 
     # 6. 必需配置项（严禁输出任何秘密值、片段或长度）
     key_configured = bool((cfg.llm_api_key or "").strip())
