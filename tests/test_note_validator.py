@@ -344,5 +344,455 @@ def test_clean_vault_with_modern_legacy_and_moc_notes_passes(tmp_path):
     report = validate_vault(vault)
     assert report.ok is True
     assert report.checked_files == 3
+    assert report.validated_files == 3
+    assert report.skipped_files == 0
     assert report.errors == ()
     assert report.identity_conflicts == ()
+
+
+# ---- 7. Stage 1 Early B.1：Vault 扫描边界、隐藏目录与 exclude_dirs ----
+
+def test_vault_excludes_hidden_dirs_and_custom_exclude_dirs(tmp_path):
+    # 即使 Vault 本身位于隐藏父目录 (.cache) 下，也只按 Vault 内相对路径判断排除
+    vault = tmp_path / ".cache_parent" / "vault"
+    (vault / "01.AI-notes").mkdir(parents=True)       # 目录名中间含点号，绝不能误排除
+    (vault / "v1.0" / "sub").mkdir(parents=True)      # 含点号的普通嵌套目录
+    (vault / ".obsidian" / "plugins" / "p").mkdir(parents=True)
+    (vault / ".trash").mkdir(parents=True)
+    (vault / ".git").mkdir(parents=True)
+    (vault / ".hidden_custom").mkdir(parents=True)
+    (vault / "Templates").mkdir(parents=True)
+    (vault / "Archive" / "Old").mkdir(parents=True)
+    (vault / "Archive" / "Keep").mkdir(parents=True)
+
+    # 正常托管笔记（含目录名中间带点号的路径）
+    good_a = vault / "01.AI-notes" / "note.v1.md"
+    good_b = vault / "v1.0" / "sub" / "bili.md"
+    good_c = vault / "Archive" / "Keep" / "kept.md"
+    good_a.write_text(_valid_note_md(platform="youtube", platform_id="yt_1"), encoding="utf-8")
+    good_b.write_text(_valid_note_md(platform="bilibili", platform_id="BV123"), encoding="utf-8")
+    good_c.write_text(_valid_note_md(platform="douyin", platform_id="7701"), encoding="utf-8")
+
+    # 回收站中留有同身份旧副本：默认排除 .trash，绝不能误报 identity_conflict
+    (vault / ".trash" / "note.v1.md").write_text(
+        _valid_note_md(platform="youtube", platform_id="yt_1"), encoding="utf-8"
+    )
+    # .obsidian / .git / 其他隐藏目录中的无 frontmatter Markdown：默认排除
+    (vault / ".obsidian" / "plugins" / "p" / "readme.md").write_text("# 插件说明\n", encoding="utf-8")
+    (vault / ".git" / "COMMIT_EDITMSG.md").write_text("commit msg\n", encoding="utf-8")
+    (vault / ".hidden_custom" / "secret.md").write_text("hidden\n", encoding="utf-8")
+
+    # 自定义排除目录中的无效笔记（含同身份副本）
+    (vault / "Templates" / "tpl.md").write_text(
+        _valid_note_md(platform="youtube", platform_id="yt_1", body="无标记"), encoding="utf-8"
+    )
+    (vault / "Archive" / "Old" / "old_dup.md").write_text(
+        _valid_note_md(platform="douyin", platform_id="7701"), encoding="utf-8"
+    )
+
+    report = validate_vault(
+        vault,
+        mode="strict_all",
+        exclude_dirs=["Templates", "Archive/Old"],
+    )
+    assert report.ok is True
+    assert report.checked_files == 3
+    assert report.validated_files == 3
+    assert report.skipped_files == 0
+    assert report.identity_conflicts == ()
+    scanned = [r.path.relative_to(vault).as_posix() for r in report.results]
+    assert scanned == [
+        "01.AI-notes/note.v1.md",
+        "Archive/Keep/kept.md",
+        "v1.0/sub/bili.md",
+    ]
+
+
+# ---- 8. Stage 1 Early B.1：符号链接与越界路径防护 ----
+
+def test_symlink_file_and_dir_blocked_unit_mock(tmp_path, monkeypatch):
+    """无符号链接权限环境下用 mock 验证文件符号链接、目录符号链接与 resolve 越界均不读取外部内容。"""
+    vault = tmp_path / "vault"
+    outside = tmp_path / "outside"
+    vault.mkdir()
+    outside.mkdir()
+
+    outside_secret = outside / "secret.md"
+    outside_secret.write_text("EXTERNAL_SECRET_DATA", encoding="utf-8")
+
+    normal = vault / "normal.md"
+    normal.write_text(_valid_note_md(platform="youtube", platform_id="ok1"), encoding="utf-8")
+
+    fake_sym_file = vault / "sym_outside.md"
+    fake_sym_file.write_text("SHOULD_NOT_BE_READ", encoding="utf-8")
+
+    fake_escape_file = vault / "junction_escape.md"
+    fake_escape_file.write_text("SHOULD_NOT_BE_READ", encoding="utf-8")
+
+    fake_sym_dir = vault / "sym_dir"
+    fake_sym_dir.mkdir()
+    (fake_sym_dir / "nested.md").write_text("SHOULD_NOT_BE_READ", encoding="utf-8")
+
+    orig_is_symlink = Path.is_symlink
+    orig_resolve = Path.resolve
+    orig_read_bytes = Path.read_bytes
+    read_paths: list[Path] = []
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self == fake_sym_file or self == fake_sym_dir:
+            return True
+        return orig_is_symlink(self)
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == fake_sym_file or self == fake_escape_file:
+            return orig_resolve(outside_secret, strict=False)
+        return orig_resolve(self, strict=strict)
+
+    def _spy_read_bytes(self: Path) -> bytes:
+        read_paths.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+    monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
+
+    report = validate_vault(vault)
+
+    # 绝不读取任何符号链接文件、越界文件或符号链接目录下的文件
+    assert fake_sym_file not in read_paths
+    assert fake_escape_file not in read_paths
+    assert outside_secret not in read_paths
+    assert (fake_sym_dir / "nested.md") not in read_paths
+    assert normal in read_paths
+
+    by_path = {r.path: r for r in report.results}
+    # 符号链接文件：明确 skipped 状态 + symlink_skipped warning
+    sym_res = by_path[fake_sym_file]
+    assert sym_res.status == "skipped"
+    assert sym_res.skipped is True
+    assert sym_res.ok is False
+    assert sym_res.skipped_reason == "symlink"
+    assert [i.code for i in sym_res.warnings] == ["symlink_skipped"]
+    assert "Vault 根目录之外" in sym_res.warnings[0].message
+
+    # resolve 越出 Vault 根目录的非符号链接路径：明确拒绝并报 path_outside_vault error
+    esc_res = by_path[fake_escape_file]
+    assert esc_res.status == "error"
+    assert esc_res.ok is False
+    assert [i.code for i in esc_res.errors] == ["path_outside_vault"]
+
+    # 目录符号链接：不递归跟随并记录 symlink_dir_skipped warning
+    assert any(w.code == "symlink_dir_skipped" and w.path == fake_sym_dir for w in report.vault_warnings)
+    assert (fake_sym_dir / "nested.md") not in by_path
+
+    # 直接调用 validate_note_file 传入越出 vault_root 的路径同样拒绝且不读取
+    read_paths.clear()
+    direct_esc = validate_note_file(outside_secret, vault_root=vault)
+    assert direct_esc.ok is False
+    assert [i.code for i in direct_esc.errors] == ["path_outside_vault"]
+    assert outside_secret not in read_paths
+
+
+def test_real_os_symlink_file_and_dir_skipped_without_reading(tmp_path, monkeypatch):
+    """在支持真实 OS 符号链接的环境（Ubuntu / 有权限 Windows）验证不跟随文件与目录符号链接。"""
+    import os
+
+    vault = tmp_path / "vault"
+    outside = tmp_path / "outside"
+    vault.mkdir()
+    outside.mkdir()
+
+    outside_md = outside / "outside_note.md"
+    outside_md.write_text(_valid_note_md(platform="youtube", platform_id="ext_1"), encoding="utf-8")
+    outside_dir = outside / "ext_dir"
+    outside_dir.mkdir()
+    (outside_dir / "hidden_inside.md").write_text(
+        _valid_note_md(platform="youtube", platform_id="ext_2"), encoding="utf-8"
+    )
+
+    sym_md = vault / "link_outside.md"
+    sym_dir = vault / "link_dir"
+    try:
+        os.symlink(outside_md, sym_md)
+        os.symlink(outside_dir, sym_dir, target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"当前平台/权限不支持创建 OS 符号链接（{e}），已由单元测试覆盖")
+
+    orig_read_bytes = Path.read_bytes
+    read_paths: list[Path] = []
+
+    def _spy_read_bytes(self: Path) -> bytes:
+        read_paths.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
+
+    report = validate_vault(vault)
+    assert sym_md not in read_paths
+    assert outside_md not in read_paths
+    assert (outside_dir / "hidden_inside.md") not in read_paths
+    assert report.ok is True
+    assert report.skipped_files == 1
+    assert report.results[0].status == "skipped"
+    assert report.results[0].skipped_reason == "symlink"
+    assert any(w.code == "symlink_skipped" for w in report.warnings)
+    assert any(w.code == "symlink_dir_skipped" for w in report.vault_warnings)
+
+
+# ---- 9. Stage 1 Early B.1：managed_only vs strict_all 与 manual_lock 语义 ----
+
+def test_managed_only_vs_strict_all_on_mixed_vault(tmp_path):
+    vault = tmp_path / "mixed_vault"
+    vault.mkdir()
+
+    # 1) 正常 VideoKB 托管笔记
+    managed_ok = vault / "managed_ok.md"
+    managed_ok.write_text(_valid_note_md(platform="youtube", platform_id="yt_1"), encoding="utf-8")
+
+    # 2) 普通手工笔记（无 frontmatter）
+    manual_plain = vault / "manual_plain.md"
+    manual_plain.write_text("# 个人读书笔记\n\n纯手工记录，不含任何同步标记。\n", encoding="utf-8")
+
+    # 3) 普通手工笔记（含普通 frontmatter 与 manual_lock: true，但无 VideoKB 身份）
+    manual_with_lock = vault / "manual_with_lock.md"
+    manual_with_lock.write_text(
+        "---\ntitle: 日记\ntags: [日常]\nmanual_lock: true\n---\n\n# 今天复盘\n",
+        encoding="utf-8",
+    )
+
+    # 4) 普通技术笔记（仅含非 VideoKB 的 platform: linux，不含 platform_id）
+    manual_tech = vault / "manual_tech.md"
+    manual_tech.write_text("---\ntitle: Linux\nplatform: linux\n---\n\n笔记正文\n", encoding="utf-8")
+
+    # 5) 普通模板（损坏 YAML 但不含任何 VideoKB 身份）
+    manual_tpl = vault / "manual_tpl.md"
+    manual_tpl.write_text('---\ntitle: "模板草稿\n---\n\n内容\n', encoding="utf-8")
+
+    # 默认模式为 managed_only：普通手工笔记以明确 skipped 语义跳过，不报错误
+    report_managed = validate_vault(vault)
+    assert report_managed.mode == "managed_only"
+    assert report_managed.ok is True
+    assert report_managed.errors == ()
+    assert report_managed.checked_files == 5
+    assert report_managed.validated_files == 1
+    assert report_managed.skipped_files == 4
+    assert report_managed.identity_conflicts == ()
+
+    by_name = {r.path.name: r for r in report_managed.results}
+    assert by_name["managed_ok.md"].status == "ok"
+    assert by_name["managed_ok.md"].ok is True
+    assert by_name["managed_ok.md"].skipped is False
+
+    for manual_name in ("manual_plain.md", "manual_with_lock.md", "manual_tech.md", "manual_tpl.md"):
+        r = by_name[manual_name]
+        assert r.status == "skipped"
+        assert r.skipped is True
+        assert r.ok is False  # 不混淆为校验成功
+        assert r.skipped_reason == "unmanaged_note"
+        assert r.errors == ()
+
+    # 单篇文本/文件接口显式使用 managed_only 也支持 skipped 语义
+    r_single_skip = validate_note_text(manual_with_lock.read_text(encoding="utf-8"), mode="managed_only")
+    assert r_single_skip.status == "skipped"
+    assert r_single_skip.skipped_reason == "unmanaged_note"
+    assert r_single_skip.ok is False
+
+    # 显式 strict_all 模式：所有手工笔记均按原严格规则报告错误
+    report_strict = validate_vault(vault, mode="strict_all")
+    assert report_strict.mode == "strict_all"
+    assert report_strict.ok is False
+    assert report_strict.validated_files == 5
+    assert report_strict.skipped_files == 0
+
+    strict_by_name = {r.path.name: r for r in report_strict.results}
+    assert {"frontmatter_missing", "ai_sync_markers_missing"} == {
+        i.code for i in strict_by_name["manual_plain.md"].errors
+    }
+    assert {"identity_missing", "ai_sync_markers_missing"} == {
+        i.code for i in strict_by_name["manual_with_lock.md"].errors
+    }
+    assert "invalid_platform" in {i.code for i in strict_by_name["manual_tech.md"].errors}
+    assert "frontmatter_yaml_invalid" in {i.code for i in strict_by_name["manual_tpl.md"].errors}
+
+    # 非法 mode 显式报错
+    with pytest.raises(ValueError):
+        validate_note_text("hi", mode="invalid_mode")  # type: ignore[arg-type]
+
+
+def test_manual_lock_missing_vs_malformed_ai_sync_and_readonly(tmp_path):
+    vault = tmp_path / "lock_vault"
+    vault.mkdir()
+
+    # 1) 有效 VideoKB 身份 + manual_lock: true + 缺少 AI-SYNC 标记 -> 降级 warning，不报 error
+    locked_no_markers = vault / "locked_no_markers.md"
+    raw_locked = (
+        "---\n"
+        "platform: youtube\n"
+        "platform_id: vid_lock_1\n"
+        "manual_lock: true\n"
+        "---\n\n"
+        "# 用户彻底重写后的锁定笔记\n"
+    )
+    locked_no_markers.write_text(raw_locked, encoding="utf-8")
+
+    # 字符串 "true" 同样兼容
+    locked_str_res = validate_note_text(raw_locked.replace("manual_lock: true", 'manual_lock: "true"'))
+    assert locked_str_res.ok is True
+    assert locked_str_res.errors == ()
+    assert [w.code for w in locked_str_res.warnings] == ["ai_sync_markers_missing"]
+
+    # 2) 有效 VideoKB 身份 + manual_lock: true + 畸形 AI-SYNC 标记 -> 仍报 error
+    locked_bad_markers = vault / "locked_bad_markers.md"
+    raw_bad = (
+        "---\n"
+        "platform: youtube\n"
+        "platform_id: vid_lock_2\n"
+        "manual_lock: true\n"
+        "---\n\n"
+        f"{AI_END}\n倒序标记\n{AI_START}\n"
+    )
+    locked_bad_markers.write_text(raw_bad, encoding="utf-8")
+
+    # 3) 有效 VideoKB 身份 + manual_lock: true + 字段类型错误 -> 仍报 error
+    locked_bad_type = vault / "locked_bad_type.md"
+    locked_bad_type.write_text(
+        "---\nplatform: youtube\nplatform_id: vid_lock_3\nmanual_lock: true\ntags: 123\n---\n\n正文\n",
+        encoding="utf-8",
+    )
+
+    # 4) 两个 manual_lock: true 笔记身份重复 -> 重复身份冲突仍正常检测
+    locked_dup = vault / "locked_dup.md"
+    locked_dup.write_text(raw_locked, encoding="utf-8")
+
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in vault.iterdir()}
+    report = validate_vault(vault)
+    after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in vault.iterdir()}
+    assert before == after  # 绝不自动添加或修复 AI-SYNC 标记
+
+    by_name = {r.path.name: r for r in report.results}
+    r1 = by_name["locked_no_markers.md"]
+    assert r1.ok is True
+    assert r1.errors == ()
+    assert [w.code for w in r1.warnings] == ["ai_sync_markers_missing"]
+
+    r2 = by_name["locked_bad_markers.md"]
+    assert r2.ok is False
+    assert [e.code for e in r2.errors] == ["ai_sync_markers_invalid"]
+
+    r3 = by_name["locked_bad_type.md"]
+    assert r3.ok is False
+    assert [e.code for e in r3.errors] == ["invalid_field_type"]
+    assert [w.code for w in r3.warnings] == ["ai_sync_markers_missing"]
+
+    assert len(report.identity_conflicts) == 1
+    assert "youtube/vid_lock_1" in report.identity_conflicts[0].message
+
+
+# ---- 10. Stage 1 Early B.1：损坏 YAML 顶层身份兜底保守性测试 ----
+
+def test_broken_yaml_fallback_identity_rules():
+    # 1) 整行注释：绝不误提取
+    r_comment = validate_note_text(
+        f'---\ntitle: "未闭合\n# platform: youtube\n# platform_id: v1\n---\n\n{AI_START}\nx\n{AI_END}\n'
+    )
+    assert r_comment.identity is None
+    assert [e.code for e in r_comment.errors] == ["frontmatter_yaml_invalid"]
+
+    # 2) 缩进嵌套键：绝不误提取为顶层身份
+    r_nested = validate_note_text(
+        f'---\ntitle: "未闭合\nmeta: \n  platform: youtube\n  platform_id: v1\n---\n\n{AI_START}\nx\n{AI_END}\n'
+    )
+    assert r_nested.identity is None
+
+    # 3) 行内注释（无引号、双引号、单引号，含引号内 # 字面量）
+    r_inline = validate_note_text(
+        f'---\ntitle: "未闭合\nplatform: youtube # 来源平台\nplatform_id: vid_100 # 唯一ID\n---\n\n{AI_START}\nx\n{AI_END}\n'
+    )
+    assert r_inline.identity == ("youtube", "vid_100")
+    assert r_inline.is_legacy_format is False
+
+    r_quoted_inline = validate_note_text(
+        f'---\ntitle: "未闭合\nplatform: "bilibili" # 注释\nplatform_id: \'BV1#hash\' # 保留引号内井号\n---\n\n{AI_START}\nx\n{AI_END}\n'
+    )
+    assert r_quoted_inline.identity == ("bilibili", "BV1#hash")
+
+    # 4) 非法 platform / 非法 platform_id / 未闭合引号 / 顶层重复键：绝不强行推断
+    for bad_fm in (
+        'title: "未闭合\nplatform: unknown_site\nplatform_id: v1\n',
+        'title: "未闭合\nplatform: youtube\nplatform_id: ../escape\n',
+        'title: "未闭合\nplatform: youtube\nplatform_id: true\n',
+        'title: "未闭合\nplatform: "youtube\nplatform_id: v1\n',
+        'title: "未闭合\nplatform: youtube\nplatform_id: v1\nplatform_id: v2\n',
+        'title: "未闭合\nplatform: youtube\nplatform_id: [1, 2]\n',
+    ):
+        res = validate_note_text(f"---\n{bad_fm}---\n\n{AI_START}\nx\n{AI_END}\n")
+        assert res.identity is None
+
+    # 5) 合法历史 douyin_id（字符串 & 整数 + 行内注释）
+    r_leg_str = validate_note_text(
+        f'---\ntitle: "未闭合\ndouyin_id: "7714466815681875241" # 旧ID\n---\n\n{AI_START}\nx\n{AI_END}\n'
+    )
+    assert r_leg_str.identity == ("douyin", "7714466815681875241")
+    assert r_leg_str.is_legacy_format is True
+
+    r_leg_int = validate_note_text(
+        f'---\ntitle: "未闭合\ndouyin_id: 7714466815681875242 # 旧数字ID\n---\n\n{AI_START}\nx\n{AI_END}\n'
+    )
+    assert r_leg_int.identity == ("douyin", "7714466815681875242")
+    assert r_leg_int.is_legacy_format is True
+
+
+def test_identity_conflicts_not_polluted_by_invalid_fallback_or_manual_notes(tmp_path):
+    vault = tmp_path / "conflict_vault"
+    vault.mkdir()
+
+    # 非法兜底身份在两篇损坏 YAML 文件中重复：绝不能进入 identity_conflicts
+    (vault / "bad_fb_1.md").write_text(
+        f'---\ntitle: "未闭合\nplatform: fake_site\nplatform_id: ../bad\n---\n{AI_START}\nx\n{AI_END}\n',
+        encoding="utf-8",
+    )
+    (vault / "bad_fb_2.md").write_text(
+        f'---\ntitle: "未闭合\nplatform: fake_site\nplatform_id: ../bad\n---\n{AI_START}\nx\n{AI_END}\n',
+        encoding="utf-8",
+    )
+    # 缩进嵌套键在两篇损坏 YAML 中重复：绝不能进入 identity_conflicts
+    (vault / "nested_1.md").write_text(
+        f'---\ntitle: "未闭合\nmeta: \n  platform: youtube\n  platform_id: fake_nested\n---\n{AI_START}\nx\n{AI_END}\n',
+        encoding="utf-8",
+    )
+    (vault / "nested_2.md").write_text(
+        f'---\ntitle: "未闭合\nmeta: \n  platform: youtube\n  platform_id: fake_nested\n---\n{AI_START}\nx\n{AI_END}\n',
+        encoding="utf-8",
+    )
+    # 普通手工笔记：绝不污染冲突
+    (vault / "manual_1.md").write_text("# 手工笔记 1\n", encoding="utf-8")
+    (vault / "manual_2.md").write_text("# 手工笔记 2\n", encoding="utf-8")
+
+    # 真实冲突 1：新格式损坏 YAML（带行内注释） vs 旧 douyin_id 正常 YAML
+    (vault / "real_broken_new.md").write_text(
+        f'---\ntitle: "未闭合\nplatform: douyin # 注释\nplatform_id: 7799 # 注释\n---\n{AI_START}\nx\n{AI_END}\n',
+        encoding="utf-8",
+    )
+    (vault / "real_valid_legacy.md").write_text(
+        f'---\ndouyin_id: "7799"\n---\n{AI_START}\nx\n{AI_END}\n',
+        encoding="utf-8",
+    )
+
+    # 真实冲突 2：损坏 YAML vs 正常 YAML（同 youtube/yt_dup）
+    (vault / "real_broken_yt.md").write_text(
+        f'---\ntitle: "未闭合\nplatform: youtube\nplatform_id: yt_dup\n---\n{AI_START}\nx\n{AI_END}\n',
+        encoding="utf-8",
+    )
+    (vault / "real_valid_yt.md").write_text(
+        _valid_note_md(platform="youtube", platform_id="yt_dup"),
+        encoding="utf-8",
+    )
+
+    # managed_only 与 strict_all 均只捕获上述 2 组真实冲突，无任何假阳性污染
+    for mode in ("managed_only", "strict_all"):
+        report = validate_vault(vault, mode=mode)
+        assert len(report.identity_conflicts) == 2
+        msgs = [c.message for c in report.identity_conflicts]
+        assert any("douyin/7799" in m for m in msgs)
+        assert any("youtube/yt_dup" in m for m in msgs)
+        assert not any("fake_site" in m or "fake_nested" in m for m in msgs)

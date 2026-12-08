@@ -1,13 +1,16 @@
 """确定性、只读的 Obsidian Markdown 笔记验证器。
 
-复用 videokb.knowledge.obsidian 既有 frontmatter/身份解析与 AI-SYNC 校验规则：
+复用 videokb.knowledge.obsidian 既有 frontmatter 边界与 AI-SYNC 校验规则：
 - 严格只读：绝不修改、修复、覆盖或删除任何文件，绝不读写 SQLite。
+- 默认适配真实混合 Obsidian Vault（managed_only）：默认排除隐藏目录（如 .obsidian/.trash/.git）、
+  拒绝跟随符号链接与越界路径、显式跳过普通手工笔记、对已设 manual_lock: true 的托管笔记缺失 AI-SYNC 降级为 warning。
+- 支持显式 strict_all 模式对 Vault 内所有非排除 Markdown 执行严格校验。
 - 兼容合法历史笔记（含旧 douyin_id 格式、UTF-8 BOM、CRLF、YAML 自动解析的 date/datetime、空 tags 等）。
-- 所有问题均返回结构化的文件路径、错误类别码与可读原因。
 """
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,12 +26,16 @@ from .obsidian import (
     _AI_SYNC_TOKEN_RE,
     _FRONTMATTER_RE,
     _validate_ai_sync_markers,
-    parse_frontmatter_identity,
 )
+
+ValidationMode = Literal["managed_only", "strict_all"]
+ValidationStatus = Literal["ok", "error", "skipped"]
 
 KNOWN_PLATFORMS: frozenset[str] = frozenset({p.value for p in Platform} | {"moc"})
 _INVALID_IDENTITY_CHARS_RE = re.compile(r"[\x00-\x1f\x7f/\\]")
 _BOOL_STRINGS = frozenset({"true", "false"})
+_TOP_LEVEL_IDENTITY_LINE_RE = re.compile(r"^(platform|platform_id|douyin_id)[ \t]*:[ \t]*(.*)$")
+_INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
 
 
 @dataclass(frozen=True)
@@ -50,10 +57,16 @@ class NoteValidationResult:
     identity: tuple[str, str] | None
     is_legacy_format: bool
     issues: tuple[NoteValidationIssue, ...]
+    status: ValidationStatus = "ok"
+    skipped_reason: str | None = None
+
+    @property
+    def skipped(self) -> bool:
+        return self.status == "skipped"
 
     @property
     def ok(self) -> bool:
-        return not any(i.severity == "error" for i in self.issues)
+        return not self.skipped and not any(i.severity == "error" for i in self.issues)
 
     @property
     def errors(self) -> tuple[NoteValidationIssue, ...]:
@@ -73,10 +86,29 @@ class VaultValidationReport:
     results: tuple[NoteValidationResult, ...]
     identity_conflicts: tuple[NoteValidationIssue, ...]
     vault_errors: tuple[NoteValidationIssue, ...] = ()
+    vault_warnings: tuple[NoteValidationIssue, ...] = ()
+    mode: ValidationMode = "managed_only"
+
+    @property
+    def validated_files(self) -> int:
+        return sum(1 for r in self.results if not r.skipped)
+
+    @property
+    def skipped_files(self) -> int:
+        return sum(1 for r in self.results if r.skipped)
+
+    @property
+    def validated_results(self) -> tuple[NoteValidationResult, ...]:
+        return tuple(r for r in self.results if not r.skipped)
+
+    @property
+    def skipped_results(self) -> tuple[NoteValidationResult, ...]:
+        return tuple(r for r in self.results if r.skipped)
 
     @property
     def all_issues(self) -> tuple[NoteValidationIssue, ...]:
         items: list[NoteValidationIssue] = list(self.vault_errors)
+        items.extend(self.vault_warnings)
         for res in self.results:
             items.extend(res.issues)
         items.extend(self.identity_conflicts)
@@ -95,11 +127,26 @@ class VaultValidationReport:
         return not self.errors
 
 
+def _validate_mode(mode: str) -> ValidationMode:
+    if mode not in ("managed_only", "strict_all"):
+        raise ValueError(f"不支持的校验模式: {mode!r}（仅支持 'managed_only' 或 'strict_all'）")
+    return mode
+
+
 def _is_bool_compatible(value: Any) -> bool:
     if isinstance(value, bool):
         return True
     if isinstance(value, str) and value.strip().lower() in _BOOL_STRINGS:
         return True
+    return False
+
+
+def _is_manual_lock_enabled(fm: dict[str, Any]) -> bool:
+    val = fm.get("manual_lock")
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() == "true"
     return False
 
 
@@ -113,6 +160,51 @@ def _is_date_or_text_like(value: Any) -> bool:
     if isinstance(value, bool):
         return False
     return isinstance(value, (str, int, dt.date, dt.datetime))
+
+
+def _is_within_root(candidate: Path, resolved_root: Path) -> bool:
+    try:
+        resolved_candidate = candidate.resolve(strict=False)
+        return resolved_candidate.is_relative_to(resolved_root)
+    except (OSError, ValueError):
+        return False
+
+
+def _normalize_exclude_dirs(exclude_dirs: Collection[str] | None) -> tuple[frozenset[str], tuple[str, ...]]:
+    """规范化用户排除目录列表，区分为单段目录名与多段相对路径前缀。"""
+    if not exclude_dirs:
+        return frozenset(), ()
+    names: set[str] = set()
+    prefixes: list[str] = []
+    for raw in exclude_dirs:
+        norm = str(raw).replace("\\", "/").strip().strip("/")
+        if not norm or norm in (".", ".."):
+            continue
+        if "/" in norm:
+            prefixes.append(norm)
+        else:
+            names.add(norm)
+    return frozenset(names), tuple(sorted(set(prefixes)))
+
+
+def _is_excluded_rel_dir(
+    rel_parts: tuple[str, ...],
+    exclude_names: frozenset[str],
+    exclude_prefixes: tuple[str, ...],
+) -> bool:
+    """仅基于 Vault 内部相对目录组件判断是否排除，绝不误伤目录名中间含点号的普通目录。"""
+    if not rel_parts:
+        return False
+    if any(part.startswith(".") for part in rel_parts):
+        return True
+    if exclude_names and any(part in exclude_names for part in rel_parts):
+        return True
+    if exclude_prefixes:
+        rel_posix = "/".join(rel_parts)
+        for prefix in exclude_prefixes:
+            if rel_posix == prefix or rel_posix.startswith(prefix + "/"):
+                return True
+    return False
 
 
 def _validate_platform_field(
@@ -188,6 +280,153 @@ def _validate_id_field(
             message=f"字段 {field_name} 包含路径分隔符或控制字符: {val!r}",
         )
     return val, None
+
+
+def _parse_yaml_inline_scalar(raw_val: str) -> str | int | None:
+    """保守解析损坏 YAML 顶层单行身份值，正确处理引号与行内注释，拒绝歧义语法。"""
+    s = raw_val.strip()
+    if not s or s.startswith("#"):
+        return None
+    if s[0] in ("[", "{", "|", ">", "&", "*", "!"):
+        return None
+
+    # 1) 单引号标量：处理 '' 转义，闭合引号后只允许空白或行内 # 注释
+    if s[0] == "'":
+        i = 1
+        chars: list[str] = []
+        closed = False
+        while i < len(s):
+            if s[i] == "'":
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    chars.append("'")
+                    i += 2
+                    continue
+                closed = True
+                i += 1
+                break
+            chars.append(s[i])
+            i += 1
+        if not closed:
+            return None
+        tail = s[i:].strip()
+        if tail and not tail.startswith("#"):
+            return None
+        return "".join(chars)
+
+    # 2) 双引号标量：处理反斜杠转义，闭合引号后只允许空白或行内 # 注释
+    if s[0] == '"':
+        i = 1
+        escaped = False
+        closed = False
+        while i < len(s):
+            ch = s[i]
+            if escaped:
+                escaped = False
+                i += 1
+                continue
+            if ch == "\\":
+                escaped = True
+                i += 1
+                continue
+            if ch == '"':
+                closed = True
+                i += 1
+                break
+            i += 1
+        if not closed:
+            return None
+        tail = s[i:].strip()
+        if tail and not tail.startswith("#"):
+            return None
+        try:
+            val = yaml.safe_load(s[:i])
+        except yaml.YAMLError:
+            return None
+        return val if isinstance(val, str) else None
+
+    # 3) 无引号标量：按 YAML 规则剥离空白后的行内 # 注释，再以 yaml.safe_load 解析单个标量
+    comment_match = _INLINE_COMMENT_RE.search(s)
+    if comment_match is not None:
+        s = s[:comment_match.start()].strip()
+    if not s:
+        return None
+    try:
+        val = yaml.safe_load(s)
+    except yaml.YAMLError:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        return None
+    return val
+
+
+def _extract_fallback_identity_from_frontmatter(
+    fm_raw: str,
+    *,
+    allowed_platforms: frozenset[str],
+) -> tuple[tuple[str, str] | None, bool]:
+    """在 YAML 损坏时极其保守地提取顶层、无缩进且合法的 VideoKB 身份。
+
+    规则：
+    - 仅匹配列 0 开始的无缩进顶层键（platform / platform_id / douyin_id），忽略整行注释与所有缩进嵌套键。
+    - 同一身份键若重复出现，视为歧义直接放弃，不猜测。
+    - 正确剥离行内 YAML 注释并校验 platform 与 platform_id 合法性；非法身份绝不返回。
+    """
+    extracted: dict[str, str | int | None] = {}
+    seen_keys: set[str] = set()
+    for line in fm_raw.splitlines():
+        if not line or line[0] in (" ", "\t", "#"):
+            continue
+        m = _TOP_LEVEL_IDENTITY_LINE_RE.match(line)
+        if not m:
+            continue
+        key, raw_val = m.group(1), m.group(2)
+        if key in seen_keys:
+            # 顶层重复定义同一身份键，存在歧义，拒绝推断
+            return None, False
+        seen_keys.add(key)
+        extracted[key] = _parse_yaml_inline_scalar(raw_val)
+
+    if "platform" in seen_keys or "platform_id" in seen_keys:
+        platform_val, p_err = _validate_platform_field(
+            extracted.get("platform"),
+            path=None,
+            allowed_platforms=allowed_platforms,
+        )
+        if p_err is not None:
+            return None, False
+        pid_val, pid_err = _validate_id_field(
+            extracted.get("platform_id"),
+            "platform_id",
+            path=None,
+        )
+        if pid_err is not None:
+            return None, False
+        return (platform_val, pid_val), False
+
+    if "douyin_id" in seen_keys:
+        did_val, did_err = _validate_id_field(
+            extracted.get("douyin_id"),
+            "douyin_id",
+            path=None,
+        )
+        if did_err is not None:
+            return None, False
+        return ("douyin", did_val), True
+
+    return None, False
+
+
+def _has_videokb_identity_fields(fm: dict[str, Any], allowed_platforms: frozenset[str]) -> bool:
+    """判断已解析的 YAML Frontmatter 是否具备 VideoKB 托管身份字段。
+
+    注意：普通手工笔记不能仅因存在 manual_lock 等非身份字段被识别为托管笔记。
+    """
+    if "platform_id" in fm or "douyin_id" in fm:
+        return True
+    platform_val = fm.get("platform")
+    if isinstance(platform_val, str) and platform_val.strip() in allowed_platforms:
+        return True
+    return False
 
 
 def _validate_frontmatter_types(
@@ -289,6 +528,7 @@ def _validate_ai_sync_section(
     *,
     path: Path | None,
     require_markers: bool,
+    missing_severity: Literal["error", "warning"] = "error",
 ) -> list[NoteValidationIssue]:
     """复用 obsidian._validate_ai_sync_markers 校验 AI-SYNC 标记完整性、唯一性与顺序。"""
     status, _start_idx, _end_idx = _validate_ai_sync_markers(md_text)
@@ -297,11 +537,16 @@ def _validate_ai_sync_section(
     if status == "skipped_no_markers":
         if not require_markers:
             return []
+        if missing_severity == "warning":
+            msg = f"已启用 manual_lock: true 的托管笔记缺少 AI-SYNC 区块标记（需要 {AI_START} / {AI_END}，已降级为警告）"
+        else:
+            msg = f"缺少 AI-SYNC 区块标记（需要恰好 1 对 {AI_START} / {AI_END}）"
         return [
             NoteValidationIssue(
                 path=path,
                 code="ai_sync_markers_missing",
-                message=f"缺少 AI-SYNC 区块标记（需要恰好 1 对 {AI_START} / {AI_END}）",
+                message=msg,
+                severity=missing_severity,
             )
         ]
 
@@ -325,8 +570,43 @@ def _validate_ai_sync_section(
             path=path,
             code="ai_sync_markers_invalid",
             message=reason,
+            severity="error",
         )
     ]
+
+
+def _make_result(
+    *,
+    path: Path | None,
+    identity: tuple[str, str] | None,
+    is_legacy_format: bool,
+    issues: list[NoteValidationIssue],
+) -> NoteValidationResult:
+    has_err = any(i.severity == "error" for i in issues)
+    return NoteValidationResult(
+        path=path,
+        identity=identity,
+        is_legacy_format=is_legacy_format,
+        issues=tuple(issues),
+        status="error" if has_err else "ok",
+        skipped_reason=None,
+    )
+
+
+def _make_skipped(
+    *,
+    path: Path | None,
+    reason: str,
+    issues: tuple[NoteValidationIssue, ...] = (),
+) -> NoteValidationResult:
+    return NoteValidationResult(
+        path=path,
+        identity=None,
+        is_legacy_format=False,
+        issues=issues,
+        status="skipped",
+        skipped_reason=reason,
+    )
 
 
 def validate_note_text(
@@ -335,8 +615,15 @@ def validate_note_text(
     path: Path | None = None,
     allowed_platforms: Collection[str] | None = None,
     require_ai_sync_markers: bool = True,
+    mode: ValidationMode = "strict_all",
 ) -> NoteValidationResult:
-    """确定性校验单篇 Markdown 笔记文本（纯函数、只读、无副作用）。"""
+    """确定性校验单篇 Markdown 笔记文本（纯函数、只读、无副作用）。
+
+    mode:
+    - 'strict_all'（单篇校验默认，保持向后兼容）：执行完整严格校验。
+    - 'managed_only'：仅对可识别 VideoKB 身份的托管笔记执行完整校验；普通手工笔记返回 status='skipped'。
+    """
+    resolved_mode = _validate_mode(mode)
     allowed = frozenset(allowed_platforms) if allowed_platforms is not None else KNOWN_PLATFORMS
     issues: list[NoteValidationIssue] = []
     identity: tuple[str, str] | None = None
@@ -344,6 +631,8 @@ def validate_note_text(
 
     fm_match = _FRONTMATTER_RE.match(md_text)
     if fm_match is None:
+        if resolved_mode == "managed_only":
+            return _make_skipped(path=path, reason="unmanaged_note")
         issues.append(
             NoteValidationIssue(
                 path=path,
@@ -352,11 +641,18 @@ def validate_note_text(
             )
         )
         issues.extend(_validate_ai_sync_section(md_text, path=path, require_markers=require_ai_sync_markers))
-        return NoteValidationResult(path=path, identity=None, is_legacy_format=False, issues=tuple(issues))
+        return _make_result(path=path, identity=None, is_legacy_format=False, issues=issues)
 
+    fm_raw = fm_match.group(1)
     try:
-        fm = yaml.safe_load(fm_match.group(1))
+        fm = yaml.safe_load(fm_raw)
     except yaml.YAMLError as e:
+        fb_identity, fb_legacy = _extract_fallback_identity_from_frontmatter(
+            fm_raw,
+            allowed_platforms=allowed,
+        )
+        if resolved_mode == "managed_only" and fb_identity is None:
+            return _make_skipped(path=path, reason="unmanaged_note")
         issues.append(
             NoteValidationIssue(
                 path=path,
@@ -364,14 +660,12 @@ def validate_note_text(
                 message=f"YAML Frontmatter 语法损坏，无法解析: {e}",
             )
         )
-        # 复用既有正则兜底提取身份，确保 Vault 级重复身份检测仍可工作
-        fb_p, fb_pid = parse_frontmatter_identity(md_text)
-        if fb_p and fb_pid:
-            identity = (fb_p, fb_pid)
         issues.extend(_validate_ai_sync_section(md_text, path=path, require_markers=require_ai_sync_markers))
-        return NoteValidationResult(path=path, identity=identity, is_legacy_format=False, issues=tuple(issues))
+        return _make_result(path=path, identity=fb_identity, is_legacy_format=fb_legacy, issues=issues)
 
     if not isinstance(fm, dict):
+        if resolved_mode == "managed_only":
+            return _make_skipped(path=path, reason="unmanaged_note")
         issues.append(
             NoteValidationIssue(
                 path=path,
@@ -380,7 +674,10 @@ def validate_note_text(
             )
         )
         issues.extend(_validate_ai_sync_section(md_text, path=path, require_markers=require_ai_sync_markers))
-        return NoteValidationResult(path=path, identity=None, is_legacy_format=False, issues=tuple(issues))
+        return _make_result(path=path, identity=None, is_legacy_format=False, issues=issues)
+
+    if resolved_mode == "managed_only" and not _has_videokb_identity_fields(fm, allowed):
+        return _make_skipped(path=path, reason="unmanaged_note")
 
     # 身份字段校验：优先 platform + platform_id，兼容旧 douyin_id
     has_new_keys = "platform" in fm or "platform_id" in fm
@@ -422,14 +719,21 @@ def validate_note_text(
         )
 
     issues.extend(_validate_frontmatter_types(fm, path=path))
-    issues.extend(_validate_ai_sync_section(md_text, path=path, require_markers=require_ai_sync_markers))
 
-    return NoteValidationResult(
-        path=path,
-        identity=identity,
-        is_legacy_format=is_legacy,
-        issues=tuple(issues),
+    # 仅对“具备有效 VideoKB 身份 且 manual_lock: true”的笔记将缺失 AI-SYNC 标记降级为 warning；畸形标记仍为 error
+    missing_severity: Literal["error", "warning"] = (
+        "warning" if (identity is not None and _is_manual_lock_enabled(fm)) else "error"
     )
+    issues.extend(
+        _validate_ai_sync_section(
+            md_text,
+            path=path,
+            require_markers=require_ai_sync_markers,
+            missing_severity=missing_severity,
+        )
+    )
+
+    return _make_result(path=path, identity=identity, is_legacy_format=is_legacy, issues=issues)
 
 
 def validate_note_file(
@@ -437,51 +741,92 @@ def validate_note_file(
     *,
     allowed_platforms: Collection[str] | None = None,
     require_ai_sync_markers: bool = True,
+    mode: ValidationMode = "strict_all",
+    vault_root: Path | None = None,
 ) -> NoteValidationResult:
-    """严格只读校验磁盘上的单篇 Markdown 笔记文件。"""
+    """严格只读校验磁盘上的单篇 Markdown 笔记文件（绝不跟随文件符号链接，拒绝越出 vault_root 的路径）。"""
+    resolved_mode = _validate_mode(mode)
     p = Path(note_path)
+
+    # 先检查符号链接，绝不读取目标文件内容
+    if p.is_symlink():
+        outside_hint = ""
+        if vault_root is not None and not _is_within_root(p, Path(vault_root).resolve()):
+            outside_hint = "（目标位于 Vault 根目录之外，已拒绝读取）"
+        return _make_skipped(
+            path=p,
+            reason="symlink",
+            issues=(
+                NoteValidationIssue(
+                    path=p,
+                    code="symlink_skipped",
+                    message=f"已跳过 Markdown 文件符号链接{outside_hint}: {p}",
+                    severity="warning",
+                ),
+            ),
+        )
+
+    if vault_root is not None:
+        resolved_root = Path(vault_root).resolve()
+        if not _is_within_root(p, resolved_root):
+            return _make_result(
+                path=p,
+                identity=None,
+                is_legacy_format=False,
+                issues=[
+                    NoteValidationIssue(
+                        path=p,
+                        code="path_outside_vault",
+                        message=f"文件路径解析后越出 Vault 根目录，已拒绝读取: {p}",
+                        severity="error",
+                    )
+                ],
+            )
+
     if not p.exists() or not p.is_file():
-        return NoteValidationResult(
+        return _make_result(
             path=p,
             identity=None,
             is_legacy_format=False,
-            issues=(
+            issues=[
                 NoteValidationIssue(
                     path=p,
                     code="file_not_found",
                     message=f"笔记文件不存在或不是常规文件: {p}",
-                ),
-            ),
+                )
+            ],
         )
+
     try:
         raw_bytes = p.read_bytes()
     except OSError as e:
-        return NoteValidationResult(
+        return _make_result(
             path=p,
             identity=None,
             is_legacy_format=False,
-            issues=(
+            issues=[
                 NoteValidationIssue(
                     path=p,
                     code="file_read_error",
                     message=f"读取笔记文件失败: {e}",
-                ),
-            ),
+                )
+            ],
         )
+
     try:
         md_text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as e:
-        return NoteValidationResult(
+        return _make_result(
             path=p,
             identity=None,
             is_legacy_format=False,
-            issues=(
+            issues=[
                 NoteValidationIssue(
                     path=p,
                     code="invalid_encoding",
                     message=f"笔记文件不是有效的 UTF-8 编码: {e}",
-                ),
-            ),
+                )
+            ],
         )
 
     return validate_note_text(
@@ -489,6 +834,7 @@ def validate_note_file(
         path=p,
         allowed_platforms=allowed_platforms,
         require_ai_sync_markers=require_ai_sync_markers,
+        mode=resolved_mode,
     )
 
 
@@ -497,8 +843,17 @@ def validate_vault(
     *,
     allowed_platforms: Collection[str] | None = None,
     require_ai_sync_markers: bool = True,
+    mode: ValidationMode = "managed_only",
+    exclude_dirs: Collection[str] | None = None,
 ) -> VaultValidationReport:
-    """严格只读扫描整个 Vault 目录，检查每篇笔记及跨文件身份冲突。"""
+    """严格只读扫描整个 Vault 目录，检查笔记及跨文件身份冲突。
+
+    默认行为：
+    - mode='managed_only'：仅完整校验可识别 VideoKB 身份的笔记，普通手工笔记以 skipped 语义跳过。
+    - 默认排除所有以 '.' 开头的 Vault 内相对目录（如 .obsidian/.trash/.git），支持 exclude_dirs 追加排除。
+    - 绝不递归跟随目录符号链接，绝不读取文件符号链接及 resolve 后越出 Vault 根目录的路径。
+    """
+    resolved_mode = _validate_mode(mode)
     vdir = Path(vault_dir)
     if not vdir.exists() or not vdir.is_dir():
         return VaultValidationReport(
@@ -513,23 +868,65 @@ def validate_vault(
                     message=f"Vault 目录不存在或不是目录: {vdir}",
                 ),
             ),
+            mode=resolved_mode,
         )
 
-    md_files = sorted(
-        (p for p in vdir.rglob("*.md") if p.is_file()),
-        key=lambda p: p.relative_to(vdir).as_posix(),
-    )
+    resolved_vault = vdir.resolve()
+    exclude_names, exclude_prefixes = _normalize_exclude_dirs(exclude_dirs)
+    vault_errors: list[NoteValidationIssue] = []
+    vault_warnings: list[NoteValidationIssue] = []
+    candidate_files: list[Path] = []
+
+    for dirpath, dirnames, filenames in os.walk(vdir, topdown=True, followlinks=False):
+        current_dir = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            sub_dir = current_dir / dname
+            rel_parts = sub_dir.relative_to(vdir).parts
+            if _is_excluded_rel_dir(rel_parts, exclude_names, exclude_prefixes):
+                continue
+            if sub_dir.is_symlink():
+                vault_warnings.append(
+                    NoteValidationIssue(
+                        path=sub_dir,
+                        code="symlink_dir_skipped",
+                        message=f"已跳过目录符号链接（不递归跟随）: {sub_dir}",
+                        severity="warning",
+                    )
+                )
+                continue
+            if not _is_within_root(sub_dir, resolved_vault):
+                vault_errors.append(
+                    NoteValidationIssue(
+                        path=sub_dir,
+                        code="path_outside_vault",
+                        message=f"目录解析后越出 Vault 根目录，已拒绝扫描: {sub_dir}",
+                        severity="error",
+                    )
+                )
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if not fname.lower().endswith(".md"):
+                continue
+            candidate_files.append(current_dir / fname)
+
+    candidate_files.sort(key=lambda p: p.relative_to(vdir).as_posix())
 
     results: list[NoteValidationResult] = []
     identity_buckets: dict[tuple[str, str], list[Path]] = {}
-    for md in md_files:
+    for md in candidate_files:
         res = validate_note_file(
             md,
             allowed_platforms=allowed_platforms,
             require_ai_sync_markers=require_ai_sync_markers,
+            mode=resolved_mode,
+            vault_root=resolved_vault,
         )
         results.append(res)
-        if res.identity is not None:
+        if not res.skipped and res.identity is not None:
             identity_buckets.setdefault(res.identity, []).append(md)
 
     conflicts: list[NoteValidationIssue] = []
@@ -548,7 +945,10 @@ def validate_vault(
 
     return VaultValidationReport(
         vault_dir=vdir,
-        checked_files=len(md_files),
+        checked_files=len(candidate_files),
         results=tuple(results),
         identity_conflicts=tuple(conflicts),
+        vault_errors=tuple(vault_errors),
+        vault_warnings=tuple(vault_warnings),
+        mode=resolved_mode,
     )
