@@ -719,12 +719,12 @@ def run_selftest() -> str:
                 assert upsert_item(conn, {"platform": "youtube", "platform_id": "vid1", "title": "RAG"}) is False
                 note = t / "n.md"
                 fm = {"platform": "youtube", "platform_id": "vid1", "title": "RAG", "tags": ["RAG"]}
-                assert write_note_safely(note, fm, "初始 AI 摘要") == "created"
+                assert write_note_safely(note, fm, "初始 AI 摘要", vault_dir=t) == "created"
                 note.write_text(note.read_text(encoding="utf-8") + "\n我的手工批注\n", encoding="utf-8")
-                assert write_note_safely(note, fm, "更新后 AI 摘要", allow_update_ai_zone=True) == "updated_ai_zone"
+                assert write_note_safely(note, fm, "更新后 AI 摘要", allow_update_ai_zone=True, vault_dir=t) == "updated_ai_zone"
                 assert "我的手工批注" in note.read_text(encoding="utf-8")
                 note.write_text(note.read_text(encoding="utf-8").replace("manual_lock: false", "manual_lock: true"), encoding="utf-8")
-                assert write_note_safely(note, fm, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
+                assert write_note_safely(note, fm, "试图覆盖", allow_update_ai_zone=True, vault_dir=t) == "skipped_locked"
             finally:
                 conn.close()
     return "SELF-TEST PASSED: SQLite 去重、AI-SYNC 区块隔离与 manual_lock 防覆盖全部通过"

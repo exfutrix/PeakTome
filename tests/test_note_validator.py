@@ -44,7 +44,7 @@ def test_valid_generated_note_and_moc_note(tmp_path):
         "needs_visual": False,
         "tags": ["视频知识库", "youtube", "AI与大模型", "RAG"],
     }
-    assert write_note_safely(note_path, fm, "## 一句话结论\n测试") == "created"
+    assert write_note_safely(note_path, fm, "## 一句话结论\n测试", vault_dir=tmp_path) == "created"
 
     res = validate_note_file(note_path)
     assert res.ok is True
@@ -67,7 +67,7 @@ def test_valid_generated_note_and_moc_note(tmp_path):
         "needs_visual": False,
         "tags": ["MOC", "专题汇总", "RAG"],
     }
-    assert write_note_safely(moc_path, moc_fm, "## 专题框架\n内容") == "created"
+    assert write_note_safely(moc_path, moc_fm, "## 专题框架\n内容", vault_dir=tmp_path) == "created"
     moc_res = validate_note_file(moc_path)
     assert moc_res.ok is True
     assert moc_res.identity == ("moc", "moc_rag")

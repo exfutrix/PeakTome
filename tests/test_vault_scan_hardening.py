@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import videokb.knowledge.obsidian as obsidian_mod
 from videokb.ai.moc import collect_topic_notes
 from videokb.config import Config
 from videokb.knowledge.obsidian import (
@@ -29,6 +30,7 @@ from videokb.pipeline import (
     _analyze_pending,
     run_moc,
     run_reanalyze,
+    run_selftest,
     run_show,
 )
 from videokb.storage.db import init_db, upsert_item
@@ -519,27 +521,206 @@ def test_write_note_safely_rejects_symlink_and_hidden_vault_target(tmp_path, mon
     vault.mkdir()
     fm = {"platform": "youtube", "platform_id": "s1", "title": "测试"}
 
-    # 隐藏目录目标被 vault_dir 边界拒绝
+    # 隐藏目录目标（.trash / .obsidian）被 vault_dir 边界拒绝，且不创建目录或临时文件
     hidden_target = vault / ".trash" / "bad.md"
     res_hidden = write_note_safely(hidden_target, fm, "正文", vault_dir=vault)
     assert res_hidden == "skipped_unsafe_path"
     assert not hidden_target.exists()
+    assert not hidden_target.parent.exists()
 
-    # 越界目录被 vault_dir 边界拒绝
+    obsidian_target = vault / ".obsidian" / "plugin_note.md"
+    res_obs = write_note_safely(obsidian_target, fm, "正文", vault_dir=vault)
+    assert res_obs == "skipped_unsafe_path"
+    assert not obsidian_target.exists()
+    assert not obsidian_target.parent.exists()
+
+    # Vault 外部路径及 .. 穿越均被 vault_dir 边界拒绝
     outside_target = tmp_path / "outside.md"
     res_outside = write_note_safely(outside_target, fm, "正文", vault_dir=vault)
     assert res_outside == "skipped_unsafe_path"
     assert not outside_target.exists()
 
-    # 文件符号链接即使不传 vault_dir 也被拒绝
+    traversal_target = vault / "normal" / ".." / ".." / "escaped.md"
+    res_traversal = write_note_safely(traversal_target, fm, "正文", vault_dir=vault)
+    assert res_traversal == "skipped_unsafe_path"
+    assert not (tmp_path / "escaped.md").exists()
+
+    # 叶子文件符号链接与父目录符号链接（mock 覆盖不具备 OS symlink 权限的环境）均被拒绝
     sym_target = vault / "normal" / "link.md"
     sym_target.parent.mkdir(parents=True)
     sym_target.write_text("KEEP", encoding="utf-8")
+    sym_dir = vault / "linked_parent"
+    sym_dir_note = sym_dir / "nested.md"
     orig_is_symlink = Path.is_symlink
-    monkeypatch.setattr(Path, "is_symlink", lambda self: True if self == sym_target else orig_is_symlink(self))
-    res_sym = write_note_safely(sym_target, fm, "新正文", allow_update_ai_zone=True)
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self in (sym_target, sym_dir):
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    res_sym = write_note_safely(sym_target, fm, "新正文", allow_update_ai_zone=True, vault_dir=vault)
     assert res_sym == "skipped_unsafe_path"
     assert sym_target.read_text(encoding="utf-8") == "KEEP"
+
+    res_parent_sym = write_note_safely(sym_dir_note, fm, "新正文", vault_dir=vault)
+    assert res_parent_sym == "skipped_unsafe_path"
+    assert not sym_dir.exists()
+    assert list(tmp_path.rglob(".videokb_tmp_*")) == []
+
+
+def test_write_note_safely_requires_vault_dir_before_any_filesystem_write(tmp_path, monkeypatch):
+    """省略 vault_dir 或传入无效值时，必须在任何目录创建或文件写入前失败。"""
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    fm = {"platform": "youtube", "platform_id": "req1", "title": "必填边界测试"}
+    new_target = vault / "new_subdir" / "never_created.md"
+    existing_target = vault / "existing.md"
+    existing_sentinel = _make_note("youtube", "req1", "原始内容")
+    existing_target.write_text(existing_sentinel, encoding="utf-8")
+
+    atomic_calls: list[Path] = []
+    orig_atomic_write = obsidian_mod._atomic_write
+
+    def _spy_atomic_write(path: Path, text: str) -> None:
+        atomic_calls.append(path)
+        orig_atomic_write(path, text)
+
+    monkeypatch.setattr(obsidian_mod, "_atomic_write", _spy_atomic_write)
+
+    # 1. 省略 vault_dir -> TypeError，零写入
+    with pytest.raises(TypeError, match="vault_dir"):
+        write_note_safely(new_target, fm, "正文")  # type: ignore[call-arg]
+
+    # 2. 位置参数传入 vault_dir -> TypeError（必须 keyword-only），零写入
+    with pytest.raises(TypeError):
+        write_note_safely(new_target, fm, "正文", False, vault)  # type: ignore[misc]
+
+    # 3. 显式传入 vault_dir=None -> TypeError，不允许退化为弱校验
+    with pytest.raises(TypeError, match="vault_dir"):
+        write_note_safely(new_target, fm, "正文", vault_dir=None)  # type: ignore[arg-type]
+
+    # 4. 传入空字符串 vault_dir -> ValueError，零写入
+    for empty_val in ("", "   "):
+        with pytest.raises(ValueError, match="vault_dir"):
+            write_note_safely(new_target, fm, "正文", vault_dir=empty_val)  # type: ignore[arg-type]
+
+    # 5. 对已存在文件同样拒绝省略或 None，不得修改文件或留下临时文件
+    with pytest.raises(TypeError, match="vault_dir"):
+        write_note_safely(existing_target, fm, "试图覆盖", allow_update_ai_zone=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="vault_dir"):
+        write_note_safely(existing_target, fm, "试图覆盖", allow_update_ai_zone=True, vault_dir=None)  # type: ignore[arg-type]
+
+    assert atomic_calls == []
+    assert not new_target.exists()
+    assert not new_target.parent.exists()
+    assert existing_target.read_text(encoding="utf-8") == existing_sentinel
+    assert list(tmp_path.rglob(".videokb_tmp_*")) == []
+
+
+def test_write_note_safely_creates_nested_nonexistent_target_and_protects_lifecycle(tmp_path):
+    """目标文件及多级父目录尚不存在时可正常创建，且完整保留 AI-SYNC 更新与 manual_lock 保护。"""
+    vault = tmp_path / "vault"
+    target = vault / "01-AI与大模型" / "子目录" / "new_note.md"
+    fm = {"platform": "youtube", "platform_id": "life1", "title": "生命周期测试", "tags": ["RAG"]}
+
+    assert not target.parent.exists()
+    assert write_note_safely(target, fm, "首版 AI 内容", vault_dir=vault) == "created"
+    assert target.is_file()
+    created_text = target.read_text(encoding="utf-8")
+    assert "首版 AI 内容" in created_text
+
+    # 正常更新 AI-SYNC 区域并保留手工批注
+    target.write_text(created_text + "\n人工补充记录\n", encoding="utf-8")
+    assert write_note_safely(target, fm, "二版 AI 内容", allow_update_ai_zone=True, vault_dir=vault) == "updated_ai_zone"
+    updated_text = target.read_text(encoding="utf-8")
+    assert "二版 AI 内容" in updated_text
+    assert "人工补充记录" in updated_text
+
+    # manual_lock 保护生效
+    locked_text = updated_text.replace("manual_lock: false", "manual_lock: true")
+    target.write_text(locked_text, encoding="utf-8")
+    assert write_note_safely(target, fm, "三版覆盖", allow_update_ai_zone=True, vault_dir=vault) == "skipped_locked"
+    assert target.read_text(encoding="utf-8") == locked_text
+
+
+def test_write_note_safely_windows_ntfs_junction_parent_rejected(tmp_path):
+    """Windows 下真实 NTFS Junction 作为父目录时，write_note_safely 必须拒绝写入且不触碰外部目录。"""
+    if os.name != "nt":
+        pytest.skip("NTFS Junction 测试仅适用于 Windows 平台")
+    if getattr(os.path, "isjunction", None) is None:
+        pytest.skip("当前 Python 运行时不支持 os.path.isjunction")
+
+    vault = tmp_path / "vault"
+    outside = tmp_path / "outside"
+    vault.mkdir()
+    outside.mkdir()
+    existing_ext = outside / "secret.md"
+    sentinel = _make_note("youtube", "junc_w1", "外部受保护文件")
+    existing_ext.write_text(sentinel, encoding="utf-8")
+
+    junction_dir = vault / "junc_parent"
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction_dir), str(outside)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not junction_dir.exists():
+        pytest.skip(f"当前环境无法创建 NTFS Junction: {proc.stderr.strip()}")
+
+    fm = {"platform": "youtube", "platform_id": "junc_w1", "title": "Junction 写保护"}
+    try:
+        res_new = write_note_safely(junction_dir / "new_via_junction.md", fm, "渗透内容", vault_dir=vault)
+        assert res_new == "skipped_unsafe_path"
+        assert not (outside / "new_via_junction.md").exists()
+
+        res_upd = write_note_safely(
+            junction_dir / "secret.md",
+            fm,
+            "试图覆写外部文件",
+            allow_update_ai_zone=True,
+            vault_dir=vault,
+        )
+        assert res_upd == "skipped_unsafe_path"
+        assert existing_ext.read_text(encoding="utf-8") == sentinel
+        assert list(outside.glob(".videokb_tmp_*")) == []
+    finally:
+        subprocess.run(["cmd", "/c", "rmdir", str(junction_dir)], capture_output=True, check=False)
+
+
+def test_write_note_safely_real_os_symlinks_rejected(tmp_path):
+    """具备真实 OS symlink 创建权限的平台验证叶子文件与父目录 symlink 均被 write_note_safely 拒绝。"""
+    vault = tmp_path / "vault"
+    outside = tmp_path / "outside"
+    (vault / "normal").mkdir(parents=True)
+    outside.mkdir()
+    ext_file = outside / "ext.md"
+    sentinel = _make_note("youtube", "sym_w1", "外部真实文件")
+    ext_file.write_text(sentinel, encoding="utf-8")
+
+    file_link = vault / "normal" / "file_link.md"
+    dir_link = vault / "dir_link"
+    try:
+        os.symlink(ext_file, file_link)
+        os.symlink(outside, dir_link, target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"当前平台/权限不支持创建真实 OS 符号链接（{e}），已由 mock 单元测试补充覆盖")
+
+    fm = {"platform": "youtube", "platform_id": "sym_w1", "title": "真实 symlink 保护"}
+    res_file = write_note_safely(file_link, fm, "覆写尝试", allow_update_ai_zone=True, vault_dir=vault)
+    assert res_file == "skipped_unsafe_path"
+    assert ext_file.read_text(encoding="utf-8") == sentinel
+
+    res_dir = write_note_safely(dir_link / "via_dir_link.md", fm, "写入尝试", vault_dir=vault)
+    assert res_dir == "skipped_unsafe_path"
+    assert not (outside / "via_dir_link.md").exists()
+    assert list(outside.glob(".videokb_tmp_*")) == []
+
+
+def test_run_selftest_passes_with_mandatory_vault_dir():
+    result = run_selftest()
+    assert "SELF-TEST PASSED" in result
 
 
 def test_valid_historical_note_path_and_relocation_no_regression(tmp_path):

@@ -27,7 +27,7 @@ def test_has_manual_lock():
 
 def test_write_created_then_lock(tmp_path):
     p = tmp_path / "note.md"
-    assert write_note_safely(p, FM, "AI 正文") == "created"
+    assert write_note_safely(p, FM, "AI 正文", vault_dir=tmp_path) == "created"
     text = p.read_text(encoding="utf-8")
     assert "platform: youtube" in text
     assert "platform_id: abc" in text
@@ -35,11 +35,11 @@ def test_write_created_then_lock(tmp_path):
     assert "manual_lock: false" in text
 
     # 已存在，未开 update → 跳过
-    assert write_note_safely(p, FM, "新版 AI") == "skipped_exists"
+    assert write_note_safely(p, FM, "新版 AI", vault_dir=tmp_path) == "skipped_exists"
 
     # 开 update → 仅替换 AI 区块，人工批注保留
     p.write_text(text + "\n我的手工笔记\n", encoding="utf-8")
-    assert write_note_safely(p, FM, "新版 AI", allow_update_ai_zone=True) == "updated_ai_zone"
+    assert write_note_safely(p, FM, "新版 AI", allow_update_ai_zone=True, vault_dir=tmp_path) == "updated_ai_zone"
     updated = p.read_text(encoding="utf-8")
     assert "新版 AI" in updated
     assert "我的手工笔记" in updated
@@ -47,7 +47,7 @@ def test_write_created_then_lock(tmp_path):
     # 加锁 → 绝对跳过
     locked = updated.replace("manual_lock: false", "manual_lock: true")
     p.write_text(locked, encoding="utf-8")
-    assert write_note_safely(p, FM, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
+    assert write_note_safely(p, FM, "试图覆盖", allow_update_ai_zone=True, vault_dir=tmp_path) == "skipped_locked"
 
 
 def test_ai_zone_preserves_special_chars(tmp_path):
@@ -64,8 +64,8 @@ def test_ai_zone_preserves_special_chars(tmp_path):
     )
     p = tmp_path / "n.md"
     fm = {"platform": "youtube", "platform_id": "abc", "title": "T", "tags": ["RAG"]}
-    assert write_note_safely(p, fm, "初始") == "created"
-    assert write_note_safely(p, fm, content, allow_update_ai_zone=True) == "updated_ai_zone"
+    assert write_note_safely(p, fm, "初始", vault_dir=tmp_path) == "created"
+    assert write_note_safely(p, fm, content, allow_update_ai_zone=True, vault_dir=tmp_path) == "updated_ai_zone"
     text = p.read_text(encoding="utf-8")
     m = re.search(r"<!-- AI-SYNC-START -->(.*?)<!-- AI-SYNC-END -->", text, re.DOTALL)
     assert m.group(1).strip() == content.strip()
@@ -75,8 +75,8 @@ def test_ai_zone_empty_content(tmp_path):
     import re
     p = tmp_path / "n.md"
     fm = {"platform": "youtube", "platform_id": "abc", "title": "T", "tags": []}
-    assert write_note_safely(p, fm, "初始") == "created"
-    assert write_note_safely(p, fm, "", allow_update_ai_zone=True) == "updated_ai_zone"
+    assert write_note_safely(p, fm, "初始", vault_dir=tmp_path) == "created"
+    assert write_note_safely(p, fm, "", allow_update_ai_zone=True, vault_dir=tmp_path) == "updated_ai_zone"
     text = p.read_text(encoding="utf-8")
     m = re.search(r"<!-- AI-SYNC-START -->(.*?)<!-- AI-SYNC-END -->", text, re.DOTALL)
     assert m.group(1).strip() == ""
@@ -108,7 +108,7 @@ def _write_note(tmp_path, title, tags, **extra):
     p = tmp_path / "n.md"
     fm = {"platform": "youtube", "platform_id": "abc", "title": title, "tags": tags}
     fm.update(extra)
-    write_note_safely(p, fm, "AI 内容")
+    write_note_safely(p, fm, "AI 内容", vault_dir=tmp_path)
     return p
 
 
@@ -195,8 +195,8 @@ def test_fm_ai_zone_update_preserves_frontmatter(tmp_path):
     from videokb.knowledge import parse_frontmatter, write_note_safely
     p = tmp_path / "n.md"
     fm = {"platform": "youtube", "platform_id": "abc", "title": "原始标题", "tags": ["RAG"]}
-    assert write_note_safely(p, fm, "第一版") == "created"
-    assert write_note_safely(p, fm, "第二版", allow_update_ai_zone=True) == "updated_ai_zone"
+    assert write_note_safely(p, fm, "第一版", vault_dir=tmp_path) == "created"
+    assert write_note_safely(p, fm, "第二版", allow_update_ai_zone=True, vault_dir=tmp_path) == "updated_ai_zone"
     fm2 = parse_frontmatter(p.read_text(encoding="utf-8"))
     assert fm2["title"] == "原始标题"
     assert fm2["platform"] == "youtube"
@@ -207,9 +207,9 @@ def test_fm_user_content_not_overwritten(tmp_path):
     from videokb.knowledge import write_note_safely
     p = tmp_path / "n.md"
     fm = {"platform": "youtube", "platform_id": "abc", "title": "T", "tags": []}
-    write_note_safely(p, fm, "第一版")
+    write_note_safely(p, fm, "第一版", vault_dir=tmp_path)
     text = p.read_text(encoding="utf-8")
     text = text.replace("## 我的批注与实践记录", "## 我的批注与实践记录\n\n用户自己的笔记内容")
     p.write_text(text, encoding="utf-8")
-    write_note_safely(p, fm, "第二版", allow_update_ai_zone=True)
+    write_note_safely(p, fm, "第二版", allow_update_ai_zone=True, vault_dir=tmp_path)
     assert "用户自己的笔记内容" in p.read_text(encoding="utf-8")

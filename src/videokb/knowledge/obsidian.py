@@ -16,7 +16,6 @@ import yaml
 from videokb.utils.paths import is_windows_reserved_name
 
 from .vault_scan import (
-    is_symlink_or_junction,
     iter_vault_markdown_files,
     validate_vault_note_target,
 )
@@ -185,25 +184,31 @@ def write_note_safely(
     ai_block_markdown: str,
     allow_update_ai_zone: bool = False,
     *,
-    vault_dir: Path | None = None,
+    vault_dir: Path,
 ) -> str:
     """安全写入 Obsidian Markdown 笔记。
 
-    - 若目标为符号链接/目录联接，或提供 `vault_dir` 且目标越出 Vault 安全边界（含隐藏目录）：
-      拒绝写入并返回 'skipped_unsafe_path'。
+    调用方必须通过 keyword-only 参数 `vault_dir` 显式提供 Vault 根目录，所有写入均以该目录为安全边界：
+    - 若省略 `vault_dir` 或传入 `None`/空字符串，将在任何目录创建或文件写入前抛出 `TypeError`/`ValueError`。
+    - 若目标越出 Vault 安全边界（含 Vault 外部路径、隐藏目录/受排除目录、文件或祖先目录符号链接/Windows NTFS Junction）：
+      拒绝写入并返回 'skipped_unsafe_path'，且不创建目录或临时文件。
     - 文件不存在：创建完整文档（YAML + AI-SYNC 区块 + 独立人工批注区）。
     - 存在且 manual_lock: true：绝对跳过，返回 'skipped_locked'。
     - 存在且未开 allow_update_ai_zone：跳过，返回 'skipped_exists'。
     - 开 allow_update_ai_zone 且未加锁：仅在恰好存在 1 对顺序合法的 AI-SYNC 标记时替换该区块，
       返回 'updated_ai_zone'；缺失标记返回 'skipped_no_markers'，重复/倒序/畸形标记返回 'skipped_invalid_markers'。
     """
-    if is_symlink_or_junction(note_path):
-        return "skipped_unsafe_path"
-    if vault_dir is not None:
-        ok, _ = validate_vault_note_target(vault_dir, note_path)
-        if not ok:
-            return "skipped_unsafe_path"
+    if vault_dir is None:
+        raise TypeError("write_note_safely() requires a non-None 'vault_dir' path")
+    if isinstance(vault_dir, str) and not vault_dir.strip():
+        raise ValueError("write_note_safely() requires a non-empty 'vault_dir' path")
+    vault_root = Path(vault_dir)
 
+    ok, _ = validate_vault_note_target(vault_root, note_path)
+    if not ok:
+        return "skipped_unsafe_path"
+
+    note_path = Path(note_path)
     note_path.parent.mkdir(parents=True, exist_ok=True)
 
     if note_path.exists():

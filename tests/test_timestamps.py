@@ -332,7 +332,8 @@ def test_end_to_end_note_generation_preserves_srt_bytes_and_manual_edits(tmp_pat
     assert srt_file.stat().st_mtime_ns == before_srt_mtime
 
     # 写入 Obsidian 笔记后，人工批注区的纯文本时间戳 [01:25] 与 manual_lock 均受完整保护
-    note_path = tmp_path / "vault" / "rag.md"
+    vault_dir = tmp_path / "vault"
+    note_path = vault_dir / "rag.md"
     fm = {
         "platform": item.platform.value,
         "platform_id": item.platform_id,
@@ -340,19 +341,19 @@ def test_end_to_end_note_generation_preserves_srt_bytes_and_manual_edits(tmp_pat
         "source_url": item.url,
         "tags": result["tags"],
     }
-    assert write_note_safely(note_path, fm, ai_block) == "created"
+    assert write_note_safely(note_path, fm, ai_block, vault_dir=vault_dir) == "created"
     manual_addition = "\n我的手工记录：我在 [01:25] 处有额外思考，不要改动这里。\n"
     note_path.write_text(note_path.read_text(encoding="utf-8") + manual_addition, encoding="utf-8")
 
     # 开启 allow_update_ai_zone 刷新 AI 区块：人工批注区原封不动
-    assert write_note_safely(note_path, fm, ai_block, allow_update_ai_zone=True) == "updated_ai_zone"
+    assert write_note_safely(note_path, fm, ai_block, allow_update_ai_zone=True, vault_dir=vault_dir) == "updated_ai_zone"
     final_md = note_path.read_text(encoding="utf-8")
     assert "我的手工记录：我在 [01:25] 处有额外思考，不要改动这里。" in final_md
 
     # 加锁后（manual_lock: true）拒绝任何覆盖
     locked_md = final_md.replace("manual_lock: false", "manual_lock: true")
     note_path.write_text(locked_md, encoding="utf-8")
-    assert write_note_safely(note_path, fm, "新内容", allow_update_ai_zone=True) == "skipped_locked"
+    assert write_note_safely(note_path, fm, "新内容", allow_update_ai_zone=True, vault_dir=vault_dir) == "skipped_locked"
     assert note_path.read_text(encoding="utf-8") == locked_md
 
 

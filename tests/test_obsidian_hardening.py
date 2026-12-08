@@ -86,14 +86,14 @@ def test_utf8_bom_frontmatter_identity_and_manual_lock(tmp_path):
     note.write_bytes(raw_bytes)
     imap = build_identity_map(tmp_path)
     assert imap[("youtube", "vid_bom_01")] == [note]
-    assert write_note_safely(note, FM, "试图覆盖", allow_update_ai_zone=True) == "skipped_locked"
+    assert write_note_safely(note, FM, "试图覆盖", allow_update_ai_zone=True, vault_dir=tmp_path) == "skipped_locked"
     assert note.read_bytes() == raw_bytes
 
     # 未加锁的 BOM 文件允许刷新 AI 区，且保留 BOM 与人工批注
     bom_unlocked = bom_valid.replace("manual_lock: true", "manual_lock: false")
     note2 = tmp_path / "bom_unlocked.md"
     note2.write_bytes(bom_unlocked.encode("utf-8"))
-    assert write_note_safely(note2, FM, "新 AI 正文", allow_update_ai_zone=True) == "updated_ai_zone"
+    assert write_note_safely(note2, FM, "新 AI 正文", allow_update_ai_zone=True, vault_dir=tmp_path) == "updated_ai_zone"
     updated = note2.read_text(encoding="utf-8")
     assert updated.startswith("\ufeff---")
     assert "新 AI 正文" in updated
@@ -139,7 +139,7 @@ def test_ai_sync_marker_malformed_cases_fail_safe(tmp_path, body, expected_statu
     p.write_text(raw, encoding="utf-8")
     before_bytes = p.read_bytes()
 
-    res = write_note_safely(p, FM, "新 AI 内容", allow_update_ai_zone=True)
+    res = write_note_safely(p, FM, "新 AI 内容", allow_update_ai_zone=True, vault_dir=tmp_path)
     assert res == expected_status
     assert p.read_bytes() == before_bytes
 
@@ -159,7 +159,7 @@ def test_ai_sync_marker_normal_update_preserves_surrounding_content(tmp_path):
     )
     p.write_text(raw, encoding="utf-8")
 
-    res = write_note_safely(p, FM, "更新后 AI 内容 \\1 \\g<1>", allow_update_ai_zone=True)
+    res = write_note_safely(p, FM, "更新后 AI 内容 \\1 \\g<1>", allow_update_ai_zone=True, vault_dir=tmp_path)
     assert res == "updated_ai_zone"
     after = p.read_text(encoding="utf-8")
     assert "顶部人工摘录" in after
