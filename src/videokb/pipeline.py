@@ -11,10 +11,12 @@ from pathlib import Path
 from videokb.adapters import get_adapter
 from videokb.ai.checkpoint import checkpoint_path, clear_checkpoint
 from videokb.ai.moc import collect_topic_notes, synthesize_moc
-from videokb.ai.notes import LongVideoConfig, generate_note
+from videokb.ai.notes import LongVideoConfig, generate_note, validate_transcript_text
 from videokb.config import Config
 from videokb.knowledge import (
     build_identity_map,
+    check_note_write_eligibility,
+    is_symlink_or_junction,
     sanitize_filename,
     validate_vault_note_target,
     write_note_safely,
@@ -171,6 +173,106 @@ def _skip_write_error_message(write_result: str) -> str:
     return f"跳过写入: {write_result}"
 
 
+def _default_note_filename(item: VideoRecord) -> str:
+    safe_title = sanitize_filename(item.title)
+    raw_suffix = item.platform_id[-6:] if item.platform_id else "id"
+    safe_suffix = sanitize_filename(raw_suffix, max_len=16).replace(" ", "_")
+    return f"{safe_title}_{safe_suffix}.md"
+
+
+def _precheck_item_write_eligibility(
+    cfg: Config,
+    item: VideoRecord,
+    existing: list[Path],
+    *,
+    allow_update: bool,
+) -> tuple[bool, str]:
+    """在任何付费 LLM 调用前执行目标笔记写入资格预检（不修改文件，不删除 Checkpoint）。
+
+    即使 identity_map 中未命中已有笔记，也会检查历史 note_path 及按默认命名规则计算出的
+    候选目标路径（含路径安全、文件存在性、manual_lock、身份一致性、AI-SYNC 标记与更新权限）。
+    """
+    if len(existing) > 1:
+        return False, f"身份冲突：发现 {len(existing)} 个同身份笔记"
+
+    if len(existing) == 1:
+        elig = check_note_write_eligibility(
+            existing[0],
+            vault_dir=cfg.vault_dir,
+            expected_platform=item.platform.value,
+            expected_platform_id=item.platform_id,
+            allow_update_ai_zone=allow_update,
+        )
+        if elig != "ok":
+            return False, _skip_write_error_message(elig)
+        return True, ""
+
+    # identity_map 未命中：若历史 note_path 已存在实体文件（如 Frontmatter 损坏/缺失/加锁），仍需预检拦截
+    if item.note_path:
+        hist_path = Path(item.note_path)
+        if hist_path.exists() or is_symlink_or_junction(hist_path):
+            elig = check_note_write_eligibility(
+                hist_path,
+                vault_dir=cfg.vault_dir,
+                expected_platform=item.platform.value,
+                expected_platform_id=item.platform_id,
+                allow_update_ai_zone=allow_update,
+            )
+            if elig != "ok":
+                return False, _skip_write_error_message(elig)
+
+    filename = _default_note_filename(item)
+    cat_dirs = cfg.category_dirs or {}
+
+    # 若条目已知分类，直接检验该分类对应的精确目标路径
+    if item.category:
+        pred_folder = cat_dirs.get(item.category, "00-Inbox-待复核")
+        pred_path = cfg.vault_dir / pred_folder / filename
+        ok, reason = validate_vault_note_target(cfg.vault_dir, pred_path)
+        if not ok:
+            return False, f"不安全的目标写入路径（{reason}），已安全拒绝写入"
+        elig = check_note_write_eligibility(
+            pred_path,
+            vault_dir=cfg.vault_dir,
+            expected_platform=item.platform.value,
+            expected_platform_id=item.platform_id,
+            allow_update_ai_zone=allow_update,
+        )
+        if elig != "ok":
+            return False, _skip_write_error_message(elig)
+        return True, ""
+
+    # 条目尚未分类：检查全部候选分类目录
+    candidate_folders = list(dict.fromkeys([*cat_dirs.values(), "00-Inbox-待复核"]))
+    any_safe_folder = False
+    first_unsafe_reason = ""
+    for folder in candidate_folders:
+        cand_path = cfg.vault_dir / folder / filename
+        path_ok, path_reason = validate_vault_note_target(cfg.vault_dir, cand_path)
+        if path_ok:
+            any_safe_folder = True
+            if cand_path.exists() or is_symlink_or_junction(cand_path):
+                elig = check_note_write_eligibility(
+                    cand_path,
+                    vault_dir=cfg.vault_dir,
+                    expected_platform=item.platform.value,
+                    expected_platform_id=item.platform_id,
+                    allow_update_ai_zone=allow_update,
+                )
+                if elig != "ok":
+                    return False, _skip_write_error_message(elig)
+        else:
+            if not first_unsafe_reason:
+                first_unsafe_reason = path_reason
+            # 若目标自身已存在且位于不安全路径（如同名 symlink），直接拒绝
+            if is_symlink_or_junction(cand_path):
+                return False, _skip_write_error_message("skipped_unsafe_path")
+
+    if not any_safe_folder:
+        return False, f"不安全的目标写入路径（{first_unsafe_reason or '无合法分类目录'}），已安全拒绝写入"
+    return True, ""
+
+
 def _analyze_pending(
     conn,
     cfg: Config,
@@ -236,9 +338,45 @@ def _analyze_pending(
                     conn.commit()
                     continue
 
-            transcript_text = ""
-            if item.transcript_path and Path(item.transcript_path).exists():
-                transcript_text = Path(item.transcript_path).read_text(encoding="utf-8", errors="ignore")
+            # 付费 LLM 调用前先执行目标笔记写入资格预检（含身份冲突、manual_lock、已存在、身份一致性、标记与路径安全）
+            existing = identity_map.get((item.platform.value, item.platform_id), [])
+            pre_ok, pre_err = _precheck_item_write_eligibility(cfg, item, existing, allow_update=allow_update)
+            if not pre_ok:
+                conn.execute(
+                    "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (redact_secrets(pre_err)[:200], _now(), platform, item.platform_id),
+                )
+                conn.commit()
+                continue
+
+            # 逐字稿存在性与有效内容 fail-closed 检查：缺失、空文件或仅含时间轴时绝不调用 LLM
+            if not item.transcript_path or not Path(item.transcript_path).is_file():
+                conn.execute(
+                    "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (
+                        "逐字稿文件缺失或不可读，已跳过 AI 生成；请重新转写后重试",
+                        _now(),
+                        platform,
+                        item.platform_id,
+                    ),
+                )
+                conn.commit()
+                continue
+            transcript_text = Path(item.transcript_path).read_text(encoding="utf-8", errors="ignore")
+            t_ok, t_reason = validate_transcript_text(transcript_text)
+            if not t_ok:
+                conn.execute(
+                    "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
+                    (
+                        redact_secrets(f"逐字稿内容无效（{t_reason}），已跳过 AI 生成；请修复或重新转写后重试")[:200],
+                        _now(),
+                        platform,
+                        item.platform_id,
+                    ),
+                )
+                conn.commit()
+                continue
+
             data = generate_note(
                 item,
                 transcript_text,
@@ -249,22 +387,11 @@ def _analyze_pending(
                 glossary=glossary,
             )
 
-            # 通过稳定身份定位已有笔记（platform + platform_id），支持移动/重命名
-            existing = identity_map.get((item.platform.value, item.platform_id), [])
-            if len(existing) > 1:
-                conn.execute(
-                    "UPDATE items SET note_status='failed', error=?, updated_at=? WHERE platform=? AND platform_id=?",
-                    (f"身份冲突：发现 {len(existing)} 个同身份笔记", _now(), platform, item.platform_id),
-                )
-                conn.commit()
-                continue
+            # 写入前再次确定最终路径并执行权威复检（防御 TOCTOU 与动态分类目录不安全配置）
             if len(existing) == 1:
                 note_path = existing[0]
             else:
-                safe_title = sanitize_filename(item.title)
-                raw_suffix = item.platform_id[-6:] if item.platform_id else "id"
-                safe_suffix = sanitize_filename(raw_suffix, max_len=16).replace(" ", "_")
-                note_path = cfg.vault_dir / data["folder"] / f"{safe_title}_{safe_suffix}.md"
+                note_path = cfg.vault_dir / data["folder"] / _default_note_filename(item)
 
             # 写入前独立 Vault 边界校验，确保绝不写入隐藏目录、符号链接或 Vault 外部
             target_ok, target_reason = validate_vault_note_target(cfg.vault_dir, note_path)
@@ -672,6 +799,21 @@ def run_moc(cfg: Config, topic: str, *, min_notes: int = 3, provider=None) -> Pa
         raise MocWriteSkippedError(
             f"MOC 目标路径不安全（{moc_reason}），已安全拒绝写入 ({moc_path})",
             reason="unsafe_note_path",
+            path=moc_path,
+        )
+
+    # 付费 LLM 汇总前先做精确目标路径写入资格预检（manual_lock / 身份一致性 / AI-SYNC 标记）
+    moc_elig = check_note_write_eligibility(
+        moc_path,
+        vault_dir=cfg.vault_dir,
+        expected_platform="moc",
+        expected_platform_id=moc_id,
+        allow_update_ai_zone=True,
+    )
+    if moc_elig != "ok":
+        raise MocWriteSkippedError(
+            f"MOC {_skip_write_error_message(moc_elig)} ({moc_path})",
+            reason=moc_elig,
             path=moc_path,
         )
 

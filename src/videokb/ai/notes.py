@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,56 @@ DEFAULT_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
 _TRANSIENT_BACKOFF = (1.0, 3.0, 6.0)
 _RATE_LIMIT_BACKOFF = (2.0, 6.0, 12.0)
 _MAX_RETRY_AFTER_SECS = 30.0
+
+
+class EmptyTranscriptError(ValueError):
+    """逐字稿为空或仅包含时间轴/格式标记、无有效文本时抛出，阻断无根据的 AI 生成。"""
+
+
+_VTT_HEADER_LINE_RE = re.compile(r"^\s*WEBVTT(?:\s+.*)?$", re.IGNORECASE)
+_VTT_META_LINE_RE = re.compile(r"^\s*(?:Kind|Language)\s*:\s*.*$", re.IGNORECASE)
+_SUBTITLE_TS_LINE_RE = re.compile(
+    r"^\s*(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}.*$"
+)
+_CUE_INDEX_LINE_RE = re.compile(r"^\s*\d+\s*$")
+_VTT_BLOCK_START_RE = re.compile(r"^\s*(?:NOTE(?:\s+.*)?|STYLE|REGION)\s*$", re.IGNORECASE)
+_CUE_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
+_MEANINGFUL_TEXT_RE = re.compile(r"[\w\u4e00-\u9fff]")
+
+
+def validate_transcript_text(transcript_text: str | None) -> tuple[bool, str]:
+    """校验逐字稿文本是否包含可分析的有效正文（确定性、纯内存、fail-closed）。
+
+    拒绝 None、空串、纯空白/BOM、仅包含 SRT/VTT 时间轴与序号/元数据的字幕以及纯标点噪声。
+    """
+    if transcript_text is None:
+        return False, "逐字稿内容为空"
+    raw = transcript_text.lstrip("\ufeff")
+    if not raw.strip():
+        return False, "逐字稿内容为空"
+
+    kept_lines: list[str] = []
+    in_vtt_meta_block = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            in_vtt_meta_block = False
+            continue
+        if in_vtt_meta_block:
+            continue
+        if _VTT_HEADER_LINE_RE.match(stripped) or _VTT_META_LINE_RE.match(stripped):
+            continue
+        if _VTT_BLOCK_START_RE.match(stripped):
+            in_vtt_meta_block = True
+            continue
+        if _SUBTITLE_TS_LINE_RE.match(stripped) or _CUE_INDEX_LINE_RE.match(stripped):
+            continue
+        kept_lines.append(stripped)
+
+    cleaned = _CUE_HTML_TAG_RE.sub("", " ".join(kept_lines))
+    if not _MEANINGFUL_TEXT_RE.search(cleaned):
+        return False, "逐字稿仅包含时间轴、格式标记或无有效文本内容"
+    return True, ""
 
 
 class LongTranscriptAnalysisError(RuntimeError):
@@ -584,6 +635,11 @@ def generate_note(
     返回 {category, folder, tags, ai_block, analysis_meta}。
     绝不静默截断，绝不把部分成功伪装为完整成功。
     """
+    # -1) 逐字稿 fail-closed 校验：缺失/空白/仅含时间轴或无效文本时绝不产生付费 LLM 调用
+    transcript_ok, transcript_reason = validate_transcript_text(transcript_text)
+    if not transcript_ok:
+        raise EmptyTranscriptError(f"{transcript_reason}，已拒绝调用 LLM 生成笔记")
+
     cfg = long_video_cfg or LongVideoConfig()
     eff_max_tokens = cfg.resolve_effective_max_input_tokens()
     cost_tracker = _CostTracker(

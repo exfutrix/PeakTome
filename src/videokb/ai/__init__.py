@@ -34,6 +34,7 @@ from .notes import (
     BudgetConfigurationError,
     CATEGORY_DIRS,
     CostLimitExceededError,
+    EmptyTranscriptError,
     LongTranscriptAnalysisError,
     LongVideoConfig,
     PromptBudgetExceededError,
@@ -43,6 +44,7 @@ from .notes import (
     build_user_prompt,
     compute_metadata_hash,
     generate_note,
+    validate_transcript_text,
 )
 from .moc import collect_topic_notes, synthesize_moc
 from .timestamps import (
@@ -68,7 +70,8 @@ __all__ = [
     "AnalysisCheckpoint", "CheckpointIOError", "checkpoint_path",
     "compute_fingerprint", "load_checkpoint", "save_checkpoint_atomic",
     "initialize_checkpoint", "clear_checkpoint",
-    "CATEGORY_DIRS", "LongVideoConfig", "LongTranscriptAnalysisError",
+    "CATEGORY_DIRS", "EmptyTranscriptError", "validate_transcript_text",
+    "LongVideoConfig", "LongTranscriptAnalysisError",
     "BudgetConfigurationError", "PromptBudgetExceededError",
     "CostLimitExceededError", "SynthesisBudgetError",
     "build_prompt_metadata_header", "compute_metadata_hash",

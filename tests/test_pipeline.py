@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from videokb.config import Config
 from videokb.pipeline import run_failures, run_search
 from videokb.storage import init_db, upsert_item
@@ -491,3 +493,218 @@ def test_f02_reanalyze_mixed_statuses_respects_limit(tmp_path):
     # 后两条未被触碰
     assert rows["m_done"] == ("done", "")
     assert rows["m_tail_failed"] == ("failed", "e2")
+
+
+# ---- Batch 2.2-C：F-04 逐字稿 Fail-Closed 与 F-06 LLM 付费前资格预检 ----
+
+
+@pytest.mark.parametrize(
+    "case_name,setup_mode,raw_text",
+    [
+        ("missing_path_empty_str", "empty_path", ""),
+        ("missing_file_on_disk", "missing_file", ""),
+        ("empty_file", "write", ""),
+        ("whitespace_and_bom_only", "write", "\ufeff   \r\n\t  \n"),
+        ("srt_timestamps_only", "write", "1\n00:00:01,000 --> 00:00:03,000\n\n2\n00:00:04,000 --> 00:00:06,000\n   \n"),
+        ("vtt_header_and_empty_cues", "write", "WEBVTT\nKind: captions\nLanguage: zh-CN\n\nNOTE 注释块\n说明文字\n\n00:00:01.000 --> 00:00:02.000\n<b>   </b>\n"),
+        ("punctuation_only", "write", "1\n00:00:01,000 --> 00:00:02,000\n... --- !!!\n"),
+    ],
+)
+def test_f04_missing_or_invalid_transcript_fails_closed_without_llm(tmp_path, case_name, setup_mode, raw_text):
+    """F-04: 逐字稿缺失、为空或仅含无效时间轴/标记时，0 次 LLM 调用、不写空笔记、不标 done 并记录清晰失败原因。"""
+    import sqlite3
+    from videokb.pipeline import run_incremental
+
+    cfg = _cfg(tmp_path)
+    if setup_mode == "empty_path":
+        t_path = ""
+    elif setup_mode == "missing_file":
+        t_path = str(cfg.archive_dir / "transcripts" / f"{case_name}_missing.srt")
+    else:
+        p = cfg.archive_dir / "transcripts" / f"{case_name}.srt"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(raw_text, encoding="utf-8")
+        t_path = str(p)
+
+    conn = init_db(cfg.db_path)
+    upsert_item(
+        conn,
+        {
+            "platform": "youtube",
+            "platform_id": f"bad_{case_name[:12]}",
+            "title": f"测试_{case_name}",
+            "asr_status": "done",
+            "note_status": "pending",
+            "transcript_path": t_path,
+        },
+    )
+    conn.close()
+
+    calls = 0
+
+    class _MustNotCallProvider:
+        name = "mock"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            nonlocal calls
+            calls += 1
+            raise AssertionError("逐字稿无效时绝不应调用 LLM")
+
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            nonlocal calls
+            calls += 1
+            raise AssertionError("绝不应调用 LLM")
+
+    stats = run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_MustNotCallProvider(), transcriber=None, limit=5)
+    assert stats["notes"] == 0
+    assert calls == 0
+    assert list(cfg.vault_dir.rglob("*.md")) == []
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    row = conn.execute("SELECT note_status, note_path, error FROM items").fetchone()
+    conn.close()
+    assert row[0] == "failed"
+    assert row[1] == ""
+    assert "逐字稿" in row[2]
+
+
+def test_f04_generate_note_api_rejects_empty_and_timestamp_only_transcript():
+    """F-04: 直接调用 generate_note() API 遇到空或仅含时间轴的逐字稿时，立即抛出 EmptyTranscriptError 且 0 次 LLM 调用。"""
+    from videokb.ai.notes import EmptyTranscriptError, generate_note
+    from videokb.models import Platform, VideoRecord
+
+    item = VideoRecord(platform=Platform.YOUTUBE, platform_id="api_empty", title="空逐字稿API测试")
+    calls = 0
+
+    class _SpyProvider:
+        name = "mock"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            nonlocal calls
+            calls += 1
+            return {}
+
+    for bad in ("", "   \n", "1\n00:00:01,000 --> 00:00:02,000\n\n", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n   "):
+        with pytest.raises(EmptyTranscriptError):
+            generate_note(item, bad, _SpyProvider())
+    assert calls == 0
+
+
+def test_f06_pre_llm_eligibility_skips_paid_calls_for_locked_exists_conflict_and_unindexed_target(tmp_path):
+    """F-06: manual_lock / skipped_exists / identity_conflict / 无身份碰撞文件均在 LLM 前被拦，0 次调用且保留 Checkpoint。"""
+    import sqlite3
+    from videokb.ai.checkpoint import checkpoint_path
+    from videokb.pipeline import run_incremental
+
+    cfg = _cfg(tmp_path)
+    cache_dir = cfg.archive_dir / "analysis_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. manual_lock（identity_map 命中）
+    _seed_pending(cfg, "v_lock", "锁定视频")
+    p_lock = cfg.vault_dir / "01-AI与大模型" / "任意名字.md"
+    p_lock.parent.mkdir(parents=True, exist_ok=True)
+    p_lock.write_text('---\nplatform: youtube\nplatform_id: v_lock\nmanual_lock: true\n---\n<!-- AI-SYNC-START -->\n旧\n<!-- AI-SYNC-END -->\n', encoding="utf-8")
+    cp_lock = checkpoint_path(cache_dir, "youtube", "v_lock")
+    cp_lock.write_text('{"keep": true}', encoding="utf-8")
+
+    # 2. 已存在且 allow_update=False（identity_map 命中）
+    _seed_pending(cfg, "v_exists", "已存在视频")
+    p_ex = cfg.vault_dir / "01-AI与大模型" / "已存在.md"
+    p_ex.write_text('---\nplatform: youtube\nplatform_id: v_exists\nmanual_lock: false\n---\n<!-- AI-SYNC-START -->\n旧\n<!-- AI-SYNC-END -->\n', encoding="utf-8")
+
+    # 3. 身份冲突（2 份同身份）
+    _seed_pending(cfg, "v_dup", "冲突视频")
+    for idx in (1, 2):
+        (cfg.vault_dir / "01-AI与大模型" / f"dup_{idx}.md").write_text(
+            '---\nplatform: youtube\nplatform_id: v_dup\nmanual_lock: false\n---\n<!-- AI-SYNC-START -->\n旧\n<!-- AI-SYNC-END -->\n',
+            encoding="utf-8",
+        )
+
+    # 4. identity_map 无命中，但精确默认目标路径上已存在无身份（或不同身份）的锁定/碰撞笔记
+    _seed_pending(cfg, "v_col1", "撞名视频")
+    p_col = cfg.vault_dir / "01-AI与大模型" / "撞名视频_v_col1.md"
+    p_col.write_text("# 纯手工笔记无 Frontmatter\n<!-- AI-SYNC-START -->\n手工\n<!-- AI-SYNC-END -->\n", encoding="utf-8")
+
+    calls = 0
+
+    class _ZeroCallProvider:
+        name = "mock"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            nonlocal calls
+            calls += 1
+            raise AssertionError("预检拦截后绝不应产生 LLM 调用")
+
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            nonlocal calls
+            calls += 1
+            raise AssertionError("绝不应产生 LLM 调用")
+
+    stats = run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_ZeroCallProvider(), transcriber=None, allow_update=False, limit=10)
+    assert stats["notes"] == 0
+    assert calls == 0
+    assert cp_lock.exists()  # 跳过写入必须保留 Checkpoint
+
+    # 即使开启 allow_update=True，manual_lock / 身份冲突 / 无身份目标仍必须 0 次调用拦截
+    conn = init_db(cfg.db_path)
+    conn.execute("UPDATE items SET note_status='pending', error='' WHERE platform_id IN ('v_lock', 'v_dup', 'v_col1')")
+    conn.commit()
+    conn.close()
+    stats2 = run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_ZeroCallProvider(), transcriber=None, allow_update=True, limit=10)
+    assert stats2["notes"] == 0
+    assert calls == 0
+    assert cp_lock.exists()
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    errs = {r[0]: r[1] for r in conn.execute("SELECT platform_id, error FROM items").fetchall()}
+    conn.close()
+    assert "skipped_locked" in errs["v_lock"]
+    assert "冲突" in errs["v_dup"]
+    assert "skipped_invalid_identity" in errs["v_col1"]
+
+
+def test_f06_final_write_still_protects_against_toctou_lock_during_llm(tmp_path):
+    """F-06: 即使预检时笔记未锁定，在 LLM 执行中途被用户改为 manual_lock: true，最终写入仍必须 fail-closed 拦截。"""
+    import sqlite3
+    from videokb.pipeline import run_incremental
+
+    cfg = _cfg(tmp_path)
+    _seed_pending(cfg, "v_toctou", "并发改锁测试")
+    note = cfg.vault_dir / "01-AI与大模型" / "并发改锁测试_v_toctou.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    initial_md = (
+        "---\nplatform: youtube\nplatform_id: v_toctou\nmanual_lock: false\n---\n"
+        "<!-- AI-SYNC-START -->\n旧AI\n<!-- AI-SYNC-END -->\n用户批注\n"
+    )
+    note.write_text(initial_md, encoding="utf-8")
+
+    class _ToctouProvider:
+        name = "mock"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            # 模拟 LLM 执行期间用户给笔记加上了 manual_lock: true
+            note.write_text(initial_md.replace("manual_lock: false", "manual_lock: true"), encoding="utf-8")
+            return {
+                "category": "AI与大模型",
+                "tags": ["RAG"],
+                "one_line_takeaway": "新AI",
+                "core_points": ["p"],
+                "actionable_steps_or_code": "c",
+                "structured_notes": "n",
+                "further_study": ["q"],
+            }
+
+        def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
+            return "MOC"
+
+    stats = run_incremental(cfg, platform="youtube", source=None, adapter=_noop_adapter(), provider=_ToctouProvider(), transcriber=None, allow_update=True, limit=5)
+    assert stats["notes"] == 0
+    assert "旧AI" in note.read_text(encoding="utf-8")
+    assert "新AI" not in note.read_text(encoding="utf-8")
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    row = conn.execute("SELECT note_status, error FROM items WHERE platform_id='v_toctou'").fetchone()
+    conn.close()
+    assert row[0] == "failed"
+    assert "skipped_locked" in row[1]

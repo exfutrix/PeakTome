@@ -290,16 +290,18 @@ def test_run_moc_locked_and_invalid_markers_and_conflict_fail_safe(tmp_path):
     moc_path = run_moc(cfg, "RAG", min_notes=3, provider=_MockMocProvider("初版 MOC"))
     assert moc_path is not None
 
-    # 1) 加锁 + UTF-8 BOM：必须不覆盖，并明确报 skipped_locked
+    # 1) 加锁 + UTF-8 BOM：必须不覆盖、0 次 LLM 调用，并明确报 skipped_locked
     locked_raw = "\ufeff" + moc_path.read_text(encoding="utf-8").replace("manual_lock: false", "manual_lock: true")
     moc_path.write_text(locked_raw, encoding="utf-8")
+    prov_locked = _MockMocProvider("试图覆盖")
     with pytest.raises(MocWriteSkippedError) as exc_info:
-        run_moc(cfg, "RAG", min_notes=3, provider=_MockMocProvider("试图覆盖"))
+        run_moc(cfg, "RAG", min_notes=3, provider=prov_locked)
     assert exc_info.value.reason == "skipped_locked"
     assert exc_info.value.path == moc_path
+    assert prov_locked.calls == 0
     assert moc_path.read_text(encoding="utf-8") == locked_raw
 
-    # 2) 解锁但破坏 AI-SYNC 为倒序：必须不覆盖，并明确报 skipped_invalid_markers
+    # 2) 解锁但破坏 AI-SYNC 为倒序：必须不覆盖、0 次 LLM 调用，并明确报 skipped_invalid_markers
     broken_raw = (
         "---\n"
         "platform: moc\n"
@@ -309,9 +311,11 @@ def test_run_moc_locked_and_invalid_markers_and_conflict_fail_safe(tmp_path):
         f"{AI_END}\n手写内容\n{AI_START}\n"
     )
     moc_path.write_text(broken_raw, encoding="utf-8")
+    prov_broken = _MockMocProvider("试图覆盖")
     with pytest.raises(MocWriteSkippedError) as exc_info2:
-        run_moc(cfg, "RAG", min_notes=3, provider=_MockMocProvider("试图覆盖"))
+        run_moc(cfg, "RAG", min_notes=3, provider=prov_broken)
     assert exc_info2.value.reason == "skipped_invalid_markers"
+    assert prov_broken.calls == 0
     assert moc_path.read_text(encoding="utf-8") == broken_raw
 
     # 3) 存在两份同身份 MOC（身份冲突）：0 次 LLM 调用即 fail-safe 拒绝
