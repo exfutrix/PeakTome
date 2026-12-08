@@ -36,20 +36,20 @@ KnowReel/
 │   └── workflows/ci.yml             # 双平台 CI（Ubuntu + Windows × Python 3.11/3.12）
 ├── src/
 │   └── videokb/                     # 核心 Python 包（保持 videokb 兼容命名）
-│   ├── __main__.py                  # python -m videokb 入口
-│   ├── config.py                    # 配置加载（跨平台默认值）
-│   ├── doctor.py                    # 只读环境/配置/数据库/Obsidian 诊断
-│   ├── pipeline.py                  # 编排器 + 管理操作
-│   ├── models/                      # 统一数据模型（enums.py / video.py）
-│   ├── adapters/                    # 平台适配器（base/douyin/youtube/bilibili/example/_ytdlp）
-│   ├── providers/                   # AI Provider（base/openai_compat/example）
-│   ├── transcription/               # 转写（base/videocaptioner/strategy）+ 内存 SRT Glossary（glossary.py）
-│   ├── ai/                          # 笔记生成 + 分段 Map-Reduce + 时间戳深链接（timestamps.py）+ MOC（moc.py）
-│   ├── knowledge/                   # Obsidian 防覆盖写入（obsidian.py）+ 只读 Note Validator（validator.py）
-│   ├── storage/                     # SQLite 持久化（db.py）+ 在线备份/安全恢复（backup.py）+ 迁移（migrations.py）
-│   ├── media/                       # yt-dlp 封装（ytdlp.py）
-│   ├── ui/                          # CLI（cli.py，18 个子命令）
-│   └── utils/                       # 日志脱敏（log.py）
+│       ├── __main__.py              # python -m videokb 入口
+│       ├── config.py                # 配置加载（跨平台默认值）
+│       ├── doctor.py                # 只读环境/配置/数据库/Obsidian 诊断
+│       ├── pipeline.py              # 编排器 + 管理操作
+│       ├── models/                  # 统一数据模型（enums.py / video.py）
+│       ├── adapters/                # 平台适配器（base/douyin/youtube/bilibili/example/_ytdlp）
+│       ├── providers/               # AI Provider（base/openai_compat/example）
+│       ├── transcription/           # 转写（base/videocaptioner/strategy）+ 内存 SRT Glossary（glossary.py）
+│       ├── ai/                      # 笔记生成 + 分段 Map-Reduce + Checkpoint（checkpoint.py）+ 时间戳（timestamps.py）+ MOC（moc.py）
+│       ├── knowledge/               # Vault 安全边界（vault_scan.py）+ Obsidian 防覆盖写入（obsidian.py）+ 只读 Note Validator（validator.py）
+│       ├── storage/                 # SQLite 持久化（db.py）+ 在线备份/安全恢复（backup.py）+ 迁移（migrations.py）
+│       ├── media/                   # yt-dlp 封装（ytdlp.py）
+│       ├── ui/                      # CLI（cli.py，18 个子命令）
+│       └── utils/                   # 日志脱敏（log.py）+ 路径安全与保留名防护（paths.py）
 ├── tests/                           # pytest 自动化测试套件
 ├── docs/                            # 本文档 / architecture.md / release-plan.md
 └── scripts/                         # secret_scan.py（发布前敏感信息扫描）
@@ -61,7 +61,7 @@ KnowReel/
 
 ## 3. 环境与配置（.env）
 
-**加载优先级**：显式传入的 `.env` > 当前目录 `.env` > 环境变量 > 内置默认值。
+**加载优先级**：系统环境变量 > 显式传入的 `.env` > 当前目录 `.env` > 内置默认值（`load_dotenv_file` 使用 `os.environ.setdefault`，不会覆盖已设置的系统环境变量）。
 
 **常用配置项**（新旧变量名均支持，旧名括号内为兼容别名；完整列表见 [.env.example](../.env.example)）：
 
@@ -331,11 +331,13 @@ python -m videokb migrate       # 旧库迁移（videos → items，幂等）
 
 - 每篇笔记含 YAML Frontmatter（`PyYAML` 安全序列化）与 `manual_lock` 字段（`false`/`true`）。
 - 正文分两块：`<!-- AI-SYNC-START -->...<!-- AI-SYNC-END -->` 内的 AI 区块，及外部的“我的批注与实践记录”人工区。
-- **写入规则**（`write_note_safely`）：
-  - 文件不存在 → 原子写入创建完整文档（含 Windows 保留设备名防护，含 `COM¹`–`COM³`、`LPT¹`–`LPT³`）；
-  - 存在且 `manual_lock=true` → 绝对跳过；
-  - 存在且未开 `--update-ai-zone` → 跳过；
-  - 开 `--update-ai-zone` 且未加锁 → 仅替换 AI-SYNC 区块，保留 YAML 人工字段与批注区。
+- **Vault 扫描与目标边界**（`videokb.knowledge.vault_scan`）：`build_identity_map`、`collect_topic_notes`、`validate_vault`、`run_show` 与写入前检查统一排除 Vault 内隐藏目录（`.trash`/`.obsidian`/`.git` 等），拒绝文件/目录符号链接与 Windows NTFS Junction（Python 3.12+），并阻止越出 Vault 根目录或历史不安全 `note_path` 的读写。
+- **写入规则**（`write_note_safely(..., *, vault_dir: Path)`）：
+  - **强制 `vault_dir` 契约**：调用方必须通过 keyword-only 参数 `vault_dir` 显式传入 Vault 根目录，省略或 `None`/空串将在任何文件操作前抛出 `TypeError`/`ValueError`；目标越界、位于隐藏目录或命中符号链接/NTFS Junction 时返回 `'skipped_unsafe_path'`；
+  - 文件不存在 → 使用 `.md.tmp` 临时文件原子写入创建完整文档（含 Windows 保留设备名防护，含 `COM¹`–`COM³`、`LPT¹`–`LPT³`）；
+  - 存在且 `manual_lock=true` → 绝对跳过（`'skipped_locked'`）；
+  - 存在且未开 `--update-ai-zone` → 跳过（`'skipped_exists'`）；
+  - 开 `--update-ai-zone` 且未加锁 → 先严格校验已有笔记 Frontmatter 身份（支持合法历史 `douyin_id`）与目标一致（不匹配返回 `'skipped_identity_mismatch'`，缺失/损坏/冲突返回 `'skipped_invalid_identity'`），再仅替换 AI-SYNC 区块，保留 YAML 人工字段与批注区；单视频与 MOC 流水线在付费 LLM 调用前即执行相同资格预检，跳过写入时保留 Checkpoint。
 - **只读 Note Validator**（`videokb.knowledge.validator`）：提供 `validate_note_text()`、`validate_note_file()` 与 `validate_vault()`，只读检测 Frontmatter 合法性、身份冲突与 AI-SYNC 标记完整性；`validate_vault()` 默认以 `managed_only` 模式扫描真实混合 Vault，自动跳过 `.obsidian` / `.trash` / `.git` 等隐藏目录，拒绝符号链接与越界路径。**当前入口与边界**：仅通过 Python API 使用，**尚无 `videokb validate` CLI 子命令**。
 
 ---

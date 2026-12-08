@@ -1,6 +1,6 @@
 """跨平台配置加载（无 Windows 盘符硬编码）。
 
-优先级：显式传入 .env > 当前目录 .env > 环境变量 > 内置默认值。
+优先级：系统环境变量 > 显式传入 .env > 当前目录 .env > 内置默认值（通过 os.environ.setdefault 加载 .env，不覆盖已有环境变量）。
 为兼容旧部署，同时识别旧的 DOUYIN_KB_ROOT / OBSIDIAN_VAULT_DIR 等变量名。
 """
 from __future__ import annotations

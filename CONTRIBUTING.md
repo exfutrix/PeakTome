@@ -12,7 +12,9 @@ python -m venv .venv
 .venv\Scripts\activate
 # macOS / Linux
 source .venv/bin/activate
-pip install -e ".[test,download,asr]"
+pip install -e ".[test,download]"
+# 如需开发或测试语音转写，可追加可选依赖 asr（包含 GPL-3.0 的外部 CLI 工具 videocaptioner，不在进程内 import）：
+# pip install -e ".[test,download,asr]"
 ```
 
 ## 开发流程

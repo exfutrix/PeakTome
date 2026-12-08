@@ -14,7 +14,7 @@ A Local-First Video Knowledge Engine that transforms videos from Douyin / YouTub
 - **In-memory SRT Glossary**: deterministic, non-fuzzy, single-pass longest-match-first terminology correction applied in memory before LLM prompt construction (currently passed via Python API `glossary` parameter; no `--glossary` CLI flag or persistent config/file loader yet); preserves UTF-8 BOM, line endings, timestamps, and VTT metadata byte-for-byte without touching raw `.srt` files, and integrates into Checkpoint fingerprints.
 - **Topic synthesis (MOC)**: reads full matching notes without silent truncation and uses token-budgeted hierarchical batch synthesis when inputs exceed context limits, with strict per-claim `[[note]]` source links.
 - **Local-first**: videos, transcripts, notes, and SQLite database **files** stay on your machine; under default settings, audio is sent to JianYing Cloud for ASR and transcripts are sent to the configured LLM API (see "Data boundary & privacy" below).
-- **Non-destructive writes & read-only validation**: `manual_lock` + `<!-- AI-SYNC-START/END -->` block isolation + Windows reserved filename protection never overwrite your manual edits; ships with a deterministic read-only Note Validator (Python API: `videokb.knowledge.validator`; no `videokb validate` CLI subcommand yet) and read-only environment diagnostics (`videokb doctor`).
+- **Non-destructive writes & read-only validation**: `manual_lock` + `<!-- AI-SYNC-START/END -->` block isolation + AI-zone identity verification + enforced Vault scan/write boundaries (hidden directory, symlink, and Windows NTFS Junction protection; mandatory `vault_dir` on `write_note_safely`) + Windows reserved filename protection never overwrite your manual edits; ships with a deterministic read-only Note Validator (Python API: `videokb.knowledge.validator`; no `videokb validate` CLI subcommand yet) and read-only environment diagnostics (`videokb doctor`).
 - **Model-agnostic**: works with any OpenAI-compatible provider (DeepSeek / Gemini / Claude / Ollama / Moonshot…), with strict fail-closed handling for leading `<think>...</think>` reasoning blocks.
 
 ## Supported platforms & collection boundaries
@@ -105,7 +105,7 @@ python -m videokb failures
 | `list` | List knowledge base items (supports `--platform`) |
 | `search [keyword]` | Search by keyword, `--platform`, `--category`, `--tag`, or `--author` |
 | `show <platform_id>` | Show metadata and AI summary preview for one item (`--platform`) |
-| `reanalyze [platform_id]` | Regenerate AI summary for one item or a platform (`--platform`, `--limit`), clearing stale chunk checkpoints |
+| `reanalyze [platform_id]` | Regenerate AI summary for one item or the first `--limit` eligible items (`--platform`, `--limit`), clearing only targeted checkpoints |
 | `failures` | List failed items |
 | `retry` | Reset failed items back to pending (`--platform`, `--stage asr|note|all`, `--limit`) |
 | `topics` | Count and recommend eligible topics for MOC (`--min-notes`) |

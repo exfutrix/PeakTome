@@ -14,7 +14,7 @@
 - **内存态 SRT 术语表（SRT Glossary）**：提供纯内存、确定性、非模糊的专业术语纠偏（当前通过 Python API 的 `glossary` 参数传入，尚无 `--glossary` CLI 参数与持久化配置文件；字节级保留 BOM、换行符、时间轴与 VTT 元数据，自动参与分段 Checkpoint 指纹）。
 - **专题整合（MOC）**：多条同主题视频无损读取完整笔记并在超预算时分批层级汇总，逐条附来源双链、严格溯源。
 - **本地优先**：视频、逐字稿、笔记、数据库等**文件**都保存在本地；但默认配置下，转写音频会发往剪映云、逐字稿会发往 LLM API（见下方「数据边界与隐私」）。
-- **防覆盖与只读校验**：`manual_lock` + AI-SYNC 区块隔离 + Windows 保留文件名保护，绝不覆盖你的手工批注；内置只读确定性 `Note Validator`（Python API：`videokb.knowledge.validator`，尚无 `videokb validate` CLI 命令）与只读环境诊断 `videokb doctor`。
+- **防覆盖与只读校验**：`manual_lock` + AI-SYNC 区块隔离 + AI 区更新身份校验 + 强制 Vault 边界（隐藏目录/符号链接/Windows NTFS Junction 防护、`write_note_safely` 必填 `vault_dir`）+ Windows 保留文件名保护，绝不覆盖你的手工批注；内置只读确定性 `Note Validator`（Python API：`videokb.knowledge.validator`，尚无 `videokb validate` CLI 命令）与只读环境诊断 `videokb doctor`。
 - **模型可切换**：任意 OpenAI 兼容供应商（DeepSeek / Gemini / Claude / Ollama / Moonshot…），并对前导 `<think>...</think>` 推理块做严格 fail-closed 解析。
 
 ## 支持的平台与采集边界
@@ -34,12 +34,12 @@
         │  统一 VideoRecord
         ▼
 转写（官方字幕优先 → 已有 .srt → ASR）
+        │  可选内存态 SRT Glossary
+        ▼
+AI 分析（结构化笔记 / 核验时间戳深链接 / MOC 专题整合）
         │
         ▼
-AI 分析（结构化笔记 / MOC 专题整合）
-        │
-        ▼
-Obsidian 知识库（防覆盖写入）
+Obsidian 知识库（Vault 边界防覆盖写入 + 只读 Note Validator）
 ```
 
 ## 快速开始
@@ -76,6 +76,9 @@ copy .env.example .env    # Linux/macOS: cp .env.example .env
 # 本地自检（不调用外部 API）
 python -m videokb selftest
 
+# 只读环境与数据库诊断
+python -m videokb doctor
+
 # 抖音增量（先运行 TikTokDownloader 完成采集下载）
 python -m videokb incremental --platform douyin --limit 25
 
@@ -92,22 +95,22 @@ python -m videokb show <platform_id> --platform douyin
 python -m videokb failures
 ```
 
-## 命令速查
+## 命令速查（18 个子命令）
 
 | 命令 | 说明 |
 |---|---|
 | `incremental` | 增量全流程：采集 → 转写 → AI 笔记（支持 `--platform` / `--source` / `--limit` / `--update-ai-zone`） |
-| `import <url>` | 手动导入 YouTube / Bilibili 视频或公开列表链接（仅入库） |
-| `add <url>` | 自动识别 YouTube / Bilibili 链接并导入处理（支持 `--queue-only`） |
+| `import <url>` | 手动导入 YouTube / Bilibili 视频或公开列表链接（仅入库，支持 `--platform`） |
+| `add <url>` | 自动识别 YouTube / Bilibili 链接并导入处理（支持 `--queue-only` / `--limit`；抖音需本地目录导入） |
 | `list` | 列出知识库条目（支持 `--platform`） |
-| `search <关键词>` | 按关键词/平台/分类/标签/作者检索 |
-| `show <id>` | 查看单条元数据 + AI 摘要预览 |
-| `reanalyze [id]` | 重新生成 AI 摘要（可指定单条或整平台，自动清理旧分段缓存） |
+| `search [关键词]` | 按关键词 / `--platform` / `--category` / `--tag` / `--author` 检索 |
+| `show <platform_id>` | 查看单条元数据 + AI 摘要预览（支持 `--platform`） |
+| `reanalyze [platform_id]` | 重新生成单条或按 `--limit` 受控重跑前 N 条的 AI 摘要（支持 `--platform` / `--limit`，仅清理目标条目旧缓存） |
 | `failures` | 查看失败记录 |
 | `retry` | 将失败条目重置为待处理（支持 `--platform` / `--stage asr|note|all` / `--limit`） |
-| `topics` | 统计并推荐可汇总的专题标签 |
-| `moc <主题>` | 跨视频专题汇总（无损读取完整笔记并在超预算时分批层级汇总） |
-| `backup` | 使用 SQLite Online Backup API 创建一致性单文件备份与 `.meta.json` |
+| `topics` | 统计并推荐可汇总的专题标签（支持 `--min-notes`） |
+| `moc <主题>` | 跨视频专题汇总（无损读取完整笔记并在超预算时分批层级汇总，支持 `--min-notes`） |
+| `backup` | 使用 SQLite Online Backup API 创建一致性单文件备份与 `.meta.json`（支持 `--output` / `--overwrite`） |
 | `verify-backup <path>` | 只读校验备份文件 SQLite 完整性、Schema 兼容性与 SHA-256 |
 | `restore <path>` | 恢复预检（不传 `--yes` 绝不修改正式数据库）；传 `--yes` 执行受 Journal 保护的安全恢复 |
 | `recover-restore` | 仅回滚或收尾未完成的数据库恢复事务（不应用任何新备份） |
@@ -204,6 +207,8 @@ python -m videokb doctor --json
 - `0`：`PASS` 或 `WARN`（无阻断性失败，系统可用或仅有非阻断警告）
 - `1`：`FAIL`（存在明确阻断性问题）
 - `2`：`UNKNOWN`（无 `FAIL`，但存在因安全或环境限制无法可靠判断的检查项，例如检测到未归档非空 WAL）
+
+### 自动化验证
 
 ```bash
 # 运行全部自动化测试（完全隔离在临时目录，不触碰真实个人数据）

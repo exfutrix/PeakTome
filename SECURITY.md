@@ -13,7 +13,7 @@
    - 手机号、邮箱、真实姓名等个人标识；
    - 用户的视频、逐字稿、笔记、数据库。
 2. 敏感配置仅保存在本地 `.env`（已被 `.gitignore` 排除），仓库只提供占位符 `.env.example`。
-3. 第三方工具不随仓库分发：TikTokDownloader（GPL-3.0）与 ffmpeg 二进制请用户自行安装。
+3. 第三方工具与可选 GPL 组件不随仓库分发：TikTokDownloader（GPL-3.0）、ffmpeg 二进制由用户自行安装；可选语音转写依赖 `videocaptioner`（GPL-3.0，位于 `[asr]` 分组）不在进程内 `import`，仅作为独立外部 CLI 子进程调用，用户按需安装并遵守 GPL-3.0 条款。
 4. 发布前运行敏感信息扫描：`python scripts/secret_scan.py`。
 
 ## 数据边界（默认模式）
@@ -35,4 +35,4 @@
 
 ## 日志脱敏
 
-程序内建日志脱敏（`utils/log.py`），会自动过滤 API Key / Cookie / Token 等敏感值。
+程序内建日志与错误脱敏（`utils/log.py`），会自动过滤 API Key、JSON 引号凭据、`Authorization: Bearer/Basic`、URL 凭据、GitHub/HuggingFace/Slack Token、Cookie 与 PEM 私钥块等敏感值，并覆盖 SQLite 错误记录、Checkpoint、CLI 错误输出与只读 `doctor` 诊断。

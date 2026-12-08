@@ -68,7 +68,7 @@ docs/                             # user-guide.md / architecture.md / release-pl
 仓库 `.gitignore` 必须持续覆盖以下本地产物（同时保留 `!.env.example` 例外）：
 - 敏感配置与 Cookie：`.env`、`.env.*`（除 `.env.example`）、`cookies.txt`、`*cookie*.txt`、`*cookies*.json`
 - 个人数据与知识库：`ObsidianVault/`、`archive/`、`data/`、`analysis_cache/`、`metadata.csv`
-- SQLite 及伴生/运维文件：`*.db`、`*.sqlite3`、`*-wal`、`*-shm`、`*-journal`、`*.videokb.lock`、`*.restore.journal.json`、`*.db.meta.json`、`*.sqlite3.meta.json`、`*.db.corrupt.*`、`*.sqlite3.corrupt.*`、`*.evidence.json`、`.videokb_tmp_*`、`.videokb_prev_*`、`.videokb_restore_*`
+- SQLite 及伴生/运维文件：`*.db`、`*.sqlite3`、`*.db-wal`、`*.db-shm`、`*.db-journal`、`*.sqlite3-wal`、`*.sqlite3-shm`、`*.sqlite3-journal`、`*.videokb.lock`、`*.restore_journal.json`、`*.db.meta.json`、`*.sqlite3.meta.json`、`*.db.corrupt.*`、`*.sqlite3.corrupt.*`、`*.corrupt_evidence`、`*.wal_evidence`、`*.shm_evidence`、`*.evidence.json`、`.videokb_tmp_*`、`.videokb_prev_*`、`.videokb_restore_*`、`.videokb_bak_*`、`.videokb_json_*`、`.videokb_cp_*`
 - 媒体与字幕：`*.mp4`、`*.mov`、`*.mkv`、`*.mp3`、`*.m4a`、`*.webm`、`*.wav`、`*.aac`、`*.flac`、`*.ogg`、`*.opus`、`*.wma`、`*.srt`、`*.vtt`
 - 第三方工具：`tools/`
 
@@ -106,11 +106,13 @@ docs/                             # user-guide.md / architecture.md / release-pl
 
 | 阶段 | 状态 | 核心交付物 |
 |---|---|---|
-| **v0.1 模块化重构与三平台基线** | ✅ 已完成 | 10 个模块包、统一 `VideoRecord` 与 SQLite `items` 表、抖音/YouTube/Bilibili 适配器、`migrate` 迁移、基础 CLI 与防覆盖写入 |
+| **v0.1 模块化重构与三平台基线** | ✅ 已完成 | 11 个模块包、统一 `VideoRecord` 与 SQLite `items` 表、抖音/YouTube/Bilibili 适配器、`migrate` 迁移、基础 CLI 与防覆盖写入 |
 | **Stage 0 可靠性收口** | ✅ 已完成 | 采集与 Provider 修复、PyYAML 安全 Frontmatter、长视频分段 Map-Reduce 与断点恢复、SQLite Online Backup 与 Restore Journal 安全恢复、无损预算分批 MOC、路径隔离与音视频字段分离、端到端可靠性验证套件 |
 | **Stage 1 Early A / A.1** | ✅ 已完成 | Obsidian 原子写入与故障保护、完整 Windows 保留设备名防护（含上标 `COM¹`–`COM³`/`LPT¹`–`LPT³`）、MOC 身份处理 |
 | **Stage 1 Early B / B.1** | ✅ 已完成 | Provider 前导 `<think>` fail-closed 解析、只读确定性 Note Validator（适配真实混合 Obsidian Vault、隐藏目录排除、符号链接与越界防护）、双平台 CI |
 | **Stage 1 Early C.1 / C.2 / C.3 / C.4** | ✅ 已完成 | 只读 `videokb doctor` 诊断、基于真实字幕区间核验的视频时间戳深链接、确定性纯内存 SRT Glossary 术语纠偏（Python API）、Linux CI 备份并发测试确定性修复（`041d8bb`，双平台 4/4 CI 全绿） |
+| **Closeout Batch 1 / 2.1 / 2.1.1** | ✅ 已完成 | KnowReel 品牌与公开文档对齐（`ae4d924`）、共享只读 `vault_scan.py` 边界加固与 NTFS Junction 防护（`0f97d8b`）、`write_note_safely` 强制必填 keyword-only `vault_dir` 安全契约（`2ea1cf2`，双平台 CI 4/4 全绿） |
+| **Closeout Batch 2.2** | ✅ 已完成 | Obsidian `.md.tmp` 临时文件隔离与 AI 区身份校验、`reanalyze` 范围与缓存隔离、空/无效逐字稿 fail-closed 与付费 LLM 前资格预检、SQLite 写锁在 ASR 前释放与游标物化、全量密钥脱敏与精准 CLI 错误退出码、文档与配置模板同步 |
 
 ### 5.2 后续规划（暂未实现，按验收排期推进）
 
