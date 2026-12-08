@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from videokb.models import VideoRecord
+from videokb.transcription.glossary import SrtGlossary, apply_srt_glossary
 from videokb.providers.base import (
     ProviderAuthError,
     ProviderBadRequestError,
@@ -536,8 +537,11 @@ def _compute_analysis_fingerprint(
     transcript_text: str,
     provider,
     cfg: LongVideoConfig,
+    *,
+    glossary_fingerprint: str | None = None,
+    original_transcript_text: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "transcript_sha256": hashlib.sha256(transcript_text.encode("utf-8")).hexdigest(),
         "metadata_hash": compute_metadata_hash(item),
         "provider_name": str(getattr(provider, "name", type(provider).__name__)),
@@ -548,6 +552,12 @@ def _compute_analysis_fingerprint(
         "chunking_algo_version": CHUNKING_ALGO_VERSION,
         "chunk_config": cfg.fingerprint_dict(),
     }
+    if glossary_fingerprint is not None:
+        payload["glossary_fingerprint"] = glossary_fingerprint
+    if original_transcript_text is not None:
+        payload["original_transcript_sha256"] = hashlib.sha256(
+            original_transcript_text.encode("utf-8")
+        ).hexdigest()
     return compute_fingerprint(payload)
 
 
@@ -565,9 +575,12 @@ def generate_note(
     long_video_cfg: LongVideoConfig | None = None,
     checkpoint_file: Path | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    glossary: SrtGlossary | None = None,
 ) -> dict:
     """调用 LLM 生成结构化笔记（短视频直通；长视频 SRT 分段提取 + 层级汇总）。
 
+    若提供内存 SrtGlossary，仅在内存中生成独立纠错文本供 AI 消费，绝不覆盖原始字幕，
+    并将 Glossary 指纹纳入长视频 Checkpoint 指纹；C.2 时间戳验证继续基于原始字幕时间轴。
     返回 {category, folder, tags, ai_block, analysis_meta}。
     绝不静默截断，绝不把部分成功伪装为完整成功。
     """
@@ -578,14 +591,31 @@ def generate_note(
         max_estimated_total_input_tokens=cfg.max_estimated_total_input_tokens,
     )
 
+    # 0) 原始字幕永久保留；仅在内存生成独立纠错产物供 AI 消费
+    original_transcript = transcript_text
+    effective_transcript = original_transcript
+    glossary_fp: str | None = None
+    glossary_meta: dict[str, Any] = {}
+    if glossary is not None:
+        gl = glossary if isinstance(glossary, SrtGlossary) else SrtGlossary(glossary)
+        if gl.has_enabled_rules:
+            correction = apply_srt_glossary(original_transcript, gl)
+            effective_transcript = correction.corrected_text
+            glossary_fp = correction.glossary_fingerprint
+            glossary_meta = {
+                "glossary_applied": correction.is_corrected,
+                "glossary_replacement_count": correction.replacement_count,
+                "glossary_fingerprint": glossary_fp,
+            }
+
     # 1) 短视频直通判断：字符数与完整可见 Prompt 估算 Token 双重满足
-    direct_user = build_user_prompt(item, transcript_text)
+    direct_user = build_user_prompt(item, effective_transcript)
     direct_messages = [
         {"role": "system", "content": SINGLE_VIDEO_SYSTEM_PROMPT},
         {"role": "user", "content": direct_user},
     ]
     direct_est_tokens = estimate_messages_tokens(direct_messages, response_format=cfg.response_format)
-    if len(transcript_text) <= cfg.direct_max_chars and direct_est_tokens <= eff_max_tokens:
+    if len(effective_transcript) <= cfg.direct_max_chars and direct_est_tokens <= eff_max_tokens:
         data, _ = _call_structured_json_with_retry(
             provider,
             direct_messages,
@@ -596,15 +626,18 @@ def generate_note(
             sleep_fn=sleep_fn,
             temperature=0.2,
         )
-        meta = {
+        meta: dict[str, Any] = {
             "mode": "direct",
             "chunk_count": 1,
             "reduce_levels": 0,
-            "total_chars": len(transcript_text),
+            "total_chars": len(effective_transcript),
             "llm_attempts": cost_tracker.attempts_used,
             "estimated_input_tokens": cost_tracker.estimated_input_tokens_used,
+            **glossary_meta,
         }
-        return _format_note_result(item, data, category_dirs, analysis_meta=meta, transcript_text=transcript_text)
+        return _format_note_result(
+            item, data, category_dirs, analysis_meta=meta, transcript_text=original_transcript
+        )
 
     # 2) 长视频：先按真实模板计算 Map 有效载荷预算（禁止强扩预算）
     sample_wrapper_chunk = TranscriptChunk(
@@ -630,7 +663,7 @@ def generate_note(
     )
 
     chunks = chunk_transcript(
-        transcript_text,
+        effective_transcript,
         max_chars=cfg.chunk_max_chars,
         max_tokens=eff_map_tokens,
         overlap_blocks=cfg.overlap_blocks,
@@ -648,7 +681,14 @@ def generate_note(
         )
 
     # 3) 计算全量强指纹并执行 Checkpoint 前置初始化（磁盘/权限异常在 0 次付费请求前终止）
-    fp = _compute_analysis_fingerprint(item, transcript_text, provider, cfg)
+    fp = _compute_analysis_fingerprint(
+        item,
+        effective_transcript,
+        provider,
+        cfg,
+        glossary_fingerprint=glossary_fp,
+        original_transcript_text=original_transcript if glossary_fp is not None else None,
+    )
     if checkpoint_file is not None:
         cp = initialize_checkpoint(
             checkpoint_file,
@@ -673,12 +713,16 @@ def generate_note(
                 "mode": "chunked",
                 "chunk_count": len(chunks),
                 "reduce_levels": 1,
-                "total_chars": len(transcript_text),
+                "total_chars": len(effective_transcript),
             }
         )
+        if glossary_meta:
+            meta.update(glossary_meta)
         meta["resumed_from_final_cache"] = True
         meta["llm_attempts"] = 0
-        return _format_note_result(item, cp.final_result, category_dirs, analysis_meta=meta, transcript_text=transcript_text)
+        return _format_note_result(
+            item, cp.final_result, category_dirs, analysis_meta=meta, transcript_text=original_transcript
+        )
 
     # 4) Map 阶段：顺序执行 + 统一 Fail-fast + 每段原子落盘
     for ch in chunks:
@@ -910,11 +954,14 @@ def generate_note(
         "mode": "chunked",
         "chunk_count": len(chunks),
         "reduce_levels": level + 1,
-        "total_chars": len(transcript_text),
+        "total_chars": len(effective_transcript),
         "llm_attempts": cost_tracker.attempts_used,
         "estimated_input_tokens": cost_tracker.estimated_input_tokens_used,
+        **glossary_meta,
     }
     cp.final_result = final_data
     cp.final_meta = meta
     _persist_if_needed(checkpoint_file, cp)
-    return _format_note_result(item, final_data, category_dirs, analysis_meta=meta, transcript_text=transcript_text)
+    return _format_note_result(
+        item, final_data, category_dirs, analysis_meta=meta, transcript_text=original_transcript
+    )

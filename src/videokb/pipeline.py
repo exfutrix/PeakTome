@@ -160,7 +160,16 @@ def _skip_write_error_message(write_result: str) -> str:
     return f"跳过写入: {write_result}"
 
 
-def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update: bool, provider, priority_ids: list[str] | None = None) -> int:
+def _analyze_pending(
+    conn,
+    cfg: Config,
+    platform: str,
+    limit: int,
+    allow_update: bool,
+    provider,
+    priority_ids: list[str] | None = None,
+    glossary=None,
+) -> int:
     """对 asr_status='done' 且 note_status='pending' 的条目生成笔记。返回生成数。
 
     逐条提交；单条失败只标记该条 note_status='failed'（错误经脱敏）并继续，
@@ -195,6 +204,7 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
                 category_dirs=cfg.category_dirs,
                 long_video_cfg=long_cfg,
                 checkpoint_file=cp_file,
+                glossary=glossary,
             )
 
             # 通过稳定身份定位已有笔记（platform + platform_id），支持移动/重命名
@@ -286,7 +296,8 @@ def _analyze_pending(conn, cfg: Config, platform: str, limit: int, allow_update:
 def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None = None,
                     limit: int = 15, allow_update: bool = False,
                     provider=None, transcriber=None, adapter=None,
-                    priority_ids: list[str] | None = None) -> dict:
+                    priority_ids: list[str] | None = None,
+                    glossary=None) -> dict:
     transcript_dir = cfg.archive_dir / "transcripts"
     media_dir = cfg.archive_dir / "media"
     stats = {"collected": 0, "transcribed": 0, "notes": 0}
@@ -340,7 +351,10 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                 conn.commit()
 
             # 3) AI 笔记
-            stats["notes"] = _analyze_pending(conn, cfg, platform, limit, allow_update, provider, priority_ids=priority_ids)
+            stats["notes"] = _analyze_pending(
+                conn, cfg, platform, limit, allow_update, provider,
+                priority_ids=priority_ids, glossary=glossary,
+            )
             conn.commit()
         finally:
             conn.close()
@@ -375,7 +389,7 @@ def detect_platform(url: str) -> str:
 
 
 def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
-            provider=None, transcriber=None) -> dict:
+            provider=None, transcriber=None, glossary=None) -> dict:
     """一键导入：按域名自动识别平台，导入后立即处理（优先刚导入的 id）。"""
     platform = detect_platform(url)
     adapter = get_adapter(platform)
@@ -392,7 +406,8 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
     if queue_only or not imported:
         return {"platform": platform, "imported": len(imported), "collected": 0, "transcribed": 0, "notes": 0}
     stats = run_incremental(cfg, platform=platform, source=None, limit=limit,
-                            priority_ids=imported, provider=provider, transcriber=transcriber, adapter=adapter)
+                            priority_ids=imported, provider=provider, transcriber=transcriber,
+                            adapter=adapter, glossary=glossary)
     return {"platform": platform, "imported": len(imported), **stats}
 
 
@@ -469,7 +484,7 @@ def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
     return d
 
 
-def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, provider=None, limit: int = 10) -> int:
+def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, provider=None, limit: int = 10, glossary=None) -> int:
     """重置 note_status 并重新生成 AI 摘要（可指定单条或整平台）；清理对应旧分段缓存。"""
     cache_dir = cfg.archive_dir / "analysis_cache"
     with DatabaseMaintenanceLock(cfg.db_path, operation="reanalyze", mode="shared"):
@@ -494,7 +509,9 @@ def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, pr
                     clear_checkpoint(checkpoint_path(cache_dir, platform, pid))
                 except OSError as e:
                     log.warning("reanalyze 清理旧缓存失败: %s/%s (%s)", platform, pid, e)
-            return _analyze_pending(conn, cfg, platform, limit=limit, allow_update=True, provider=provider)
+            return _analyze_pending(
+                conn, cfg, platform, limit=limit, allow_update=True, provider=provider, glossary=glossary
+            )
         finally:
             conn.close()
 
