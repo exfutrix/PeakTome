@@ -544,9 +544,13 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                         # 下载路径落盘后立即提交释放 SQLite 写锁，避免跨越耗时的字幕拉取/ASR 子进程持锁
                         conn.commit()
                     tp = obtain_transcript(item, adapter=adapter, transcriber=transcriber, out_dir=transcript_dir)
-                    nv = int(_check_transcript_density(tp.read_text(encoding="utf-8", errors="ignore")))
+                    transcript_text = tp.read_text(encoding="utf-8", errors="ignore")
+                    transcript_ok, transcript_reason = validate_transcript_text(transcript_text)
+                    if not transcript_ok:
+                        raise EmptyTranscriptError(f"转写结果校验失败: {transcript_reason}")
+                    nv = int(_check_transcript_density(transcript_text))
                     conn.execute(
-                        "UPDATE items SET subtitle_path=?, transcript_path=?, asr_status='done', needs_visual=?, updated_at=? WHERE platform=? AND platform_id=?",
+                        "UPDATE items SET subtitle_path=?, transcript_path=?, asr_status='done', needs_visual=?, error='', updated_at=? WHERE platform=? AND platform_id=?",
                         (item.subtitle_path, str(tp), nv, _now(), platform, item.platform_id),
                     )
                     conn.commit()

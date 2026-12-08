@@ -841,3 +841,75 @@ def test_f19_materialized_cursors_clean_across_commits_rollbacks_and_wal_checkpo
     conn.close()
     assert rows == {"c1": "done", "c2": "failed", "c3": "done"}
     assert busy == 0
+
+
+def test_wave0c_empty_asr_never_marked_done_and_retry_asr_recovers(tmp_path):
+    """Wave 0-C (NEW-P1-02): 空/无效 SRT 绝不标 asr_status='done'，且 retry --stage asr 可恢复。"""
+    import sqlite3
+    from pathlib import Path
+    from videokb.pipeline import run_incremental, run_retry
+
+    cfg = _cfg(tmp_path)
+    media = cfg.archive_dir / "media" / "sticky1.m4a"
+    media.parent.mkdir(parents=True, exist_ok=True)
+    media.write_bytes(b"fake-audio")
+
+    # 预置磁盘 0 字节坏 .srt
+    bad_srt = cfg.archive_dir / "transcripts" / "sticky1.srt"
+    bad_srt.parent.mkdir(parents=True, exist_ok=True)
+    bad_srt.write_bytes(b"")
+
+    conn = init_db(cfg.db_path)
+    upsert_item(conn, {
+        "platform": "youtube",
+        "platform_id": "sticky1",
+        "title": "粘性死锁防御测试",
+        "audio_path": str(media),
+        "transcript_path": str(bad_srt),
+        "asr_status": "pending",
+        "note_status": "pending",
+    })
+    conn.close()
+
+    class _FlakyTranscriber:
+        def __init__(self):
+            self.calls = 0
+
+        def transcribe(self, media_path: Path, *, language: str = "auto", out_dir: Path) -> Path:
+            self.calls += 1
+            p = out_dir / "sticky1.srt"
+            if self.calls == 1:
+                # 首次模拟产出纯时间轴无效字幕
+                p.write_text("1\n00:00:00,000 --> 00:00:02,000\n   \n", encoding="utf-8")
+            else:
+                p.write_text("1\n00:00:00,000 --> 00:00:05,000\n重试后正常转写文本\n", encoding="utf-8")
+            return p
+
+    tr = _FlakyTranscriber()
+    stats1 = run_incremental(
+        cfg, platform="youtube", source=None,
+        adapter=_noop_adapter(), transcriber=tr, provider=_mock_provider(), limit=5,
+    )
+    assert stats1["transcribed"] == 0
+    assert stats1["notes"] == 0
+    conn = sqlite3.connect(str(cfg.db_path))
+    row1 = conn.execute("SELECT asr_status, note_status, error FROM items WHERE platform_id='sticky1'").fetchone()
+    conn.close()
+    assert row1[0] == "failed"
+    assert row1[1] == "pending"
+    assert row1[2]
+
+    # retry --stage asr 必须能命中并重置为 pending（无死锁）
+    assert run_retry(cfg, platform="youtube", stage="asr") == 1
+    stats2 = run_incremental(
+        cfg, platform="youtube", source=None,
+        adapter=_noop_adapter(), transcriber=tr, provider=_mock_provider(), limit=5,
+    )
+    assert tr.calls == 2
+    assert stats2["transcribed"] == 1
+    assert stats2["notes"] == 1
+    conn = sqlite3.connect(str(cfg.db_path))
+    row2 = conn.execute("SELECT asr_status, note_status, error FROM items WHERE platform_id='sticky1'").fetchone()
+    conn.close()
+    assert row2 == ("done", "done", "")
+
