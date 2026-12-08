@@ -90,36 +90,71 @@ def _optional_str(data: dict[str, Any], field_name: str, *, default: str = "") -
     return cleaned if cleaned else default
 
 
+def _require_conclusion_str(data: dict[str, Any]) -> str:
+    """校验核心结论字段：支持 v2 `core_conclusion` 与 v1 兼容别名 `one_line_takeaway`。"""
+    has_v2 = "core_conclusion" in data
+    has_v1 = "one_line_takeaway" in data
+    if not has_v2 and not has_v1:
+        raise ProviderSchemaError("缺少必填字段 core_conclusion")
+
+    v2_cleaned = ""
+    if has_v2 and data["core_conclusion"] is not None:
+        val = data["core_conclusion"]
+        if not isinstance(val, str):
+            raise ProviderSchemaError(
+                f"字段 core_conclusion 期望 str，实际为 {type(val).__name__}"
+            )
+        v2_cleaned = val.strip()
+
+    v1_cleaned = ""
+    if has_v1 and data["one_line_takeaway"] is not None:
+        val = data["one_line_takeaway"]
+        if not isinstance(val, str):
+            raise ProviderSchemaError(
+                f"字段 one_line_takeaway 期望 str，实际为 {type(val).__name__}"
+            )
+        v1_cleaned = val.strip()
+
+    conclusion = v2_cleaned or v1_cleaned
+    if not conclusion:
+        field_label = "core_conclusion" if has_v2 else "one_line_takeaway"
+        raise ProviderSchemaError(f"必填字段 {field_label} 不能为空白")
+    return conclusion
+
+
 def validate_final_note_payload(
     data: Any,
     *,
     allowed_categories: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """校验并规整 Direct / Reduce-Final 最终笔记 JSON 载荷。
+    """校验并规整 Direct / Reduce-Final 最终笔记 JSON 载荷（v2 主规范，兼容 v1 历史载荷）。
 
     硬失败（抛 ProviderSchemaError）：
     - 非 dict 或空 dict；
-    - one_line_takeaway / structured_notes 缺失、非 str 或纯空白；
-    - core_points 缺失、非 list（防止 str 被逐字拆分）、清洗后为空或含非标量元素；
+    - core_conclusion（或 v1 兼容字段 one_line_takeaway）缺失、非 str 或纯空白；
+    - structured_notes 缺失、非 str 或纯空白；
+    - 若显式提供 core_points（v1 兼容字段），必须为非空 list[str]（防 str 逐字拆分/空壳）；
     - category / actionable_steps_or_code 非 None 且非 str；
-    - further_study / tags 非 None 且非 list，或含非标量元素。
+    - timeline / uncertainties / further_study / tags 非 None 且非 list，或含非标量元素。
 
     软规整：
     - category 缺失、空白或不在允许列表中时回退到 DEFAULT_FALLBACK_CATEGORY；
-    - actionable_steps_or_code 缺失或空白时回退默认占位文案；
-    - further_study / tags 缺失时默认 []，并清理空白与前导 #。
+    - timeline / uncertainties / further_study / tags 缺失时默认 []，并清理空白与前导 #；
+    - core_conclusion 与 one_line_takeaway 同步归一化，保证上下游兼容。
     """
     if not isinstance(data, dict) or not data:
         raise ProviderSchemaError("最终笔记输出必须为非空 JSON 对象")
 
-    one_line_takeaway = _require_non_empty_str(data, "one_line_takeaway")
+    core_conclusion = _require_conclusion_str(data)
     structured_notes = _require_non_empty_str(data, "structured_notes")
 
-    if "core_points" not in data or data["core_points"] is None:
-        raise ProviderSchemaError("缺少必填字段 core_points")
-    core_points = _clean_scalar_list(data["core_points"], field_name="core_points")
-    if not core_points:
-        raise ProviderSchemaError("必填字段 core_points 清洗后为空")
+    core_points: list[str] = []
+    if "core_points" in data:
+        if data["core_points"] is None:
+            raise ProviderSchemaError("字段 core_points 不能为 null")
+        core_points = _clean_scalar_list(data["core_points"], field_name="core_points")
+        if not core_points:
+            raise ProviderSchemaError("字段 core_points 清洗后为空")
 
     raw_cat = data.get("category")
     if raw_cat is not None and not isinstance(raw_cat, str):
@@ -139,6 +174,8 @@ def validate_final_note_payload(
         "actionable_steps_or_code",
         default=DEFAULT_ACTIONABLE_PLACEHOLDER,
     )
+    timeline = _clean_scalar_list(data.get("timeline"), field_name="timeline")
+    uncertainties = _clean_scalar_list(data.get("uncertainties"), field_name="uncertainties")
     further_study = _clean_scalar_list(data.get("further_study"), field_name="further_study")
     tags = _clean_scalar_list(
         data.get("tags"),
@@ -146,15 +183,20 @@ def validate_final_note_payload(
         strip_leading_hash=True,
     )
 
-    return {
+    result: dict[str, Any] = {
         "category": category,
         "tags": tags,
-        "one_line_takeaway": one_line_takeaway,
-        "core_points": core_points,
+        "core_conclusion": core_conclusion,
+        "one_line_takeaway": core_conclusion,
         "actionable_steps_or_code": actionable_steps_or_code,
         "structured_notes": structured_notes,
+        "timeline": timeline,
+        "uncertainties": uncertainties,
         "further_study": further_study,
     }
+    if core_points:
+        result["core_points"] = core_points
+    return result
 
 
 def validate_intermediate_payload(

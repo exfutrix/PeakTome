@@ -309,10 +309,9 @@ def test_generate_note_short_video_with_glossary_and_timestamp_links():
             return {
                 "category": "AI与大模型",
                 "tags": ["LangChain"],
-                "one_line_takeaway": "LangChain 与 FastAPI 集成 [00:10 #1]",
-                "core_points": ["要点 [00:12]"],
-                "actionable_steps_or_code": "pip install fastapi",
-                "structured_notes": "详见 [00:10 #1]",
+                "core_conclusion": "LangChain 与 FastAPI 集成 [00:10 #1]",
+                "structured_notes": "## 核心做法\n\n详见 [00:10 #1]，关键参数见 [00:12]。",
+                "timeline": ["[00:10 #1] 集成介绍"],
                 "further_study": ["进阶"],
             }
 
@@ -397,10 +396,9 @@ def test_long_video_chunked_checkpoint_resume_invalidation_and_final_cache(tmp_p
             return {
                 "category": "AI与大模型",
                 "tags": ["LangChain", "ChromaDB"],
-                "one_line_takeaway": "完整汇总 [00:00 #1]",
-                "core_points": ["向量检索 [00:10 #2]"],
-                "actionable_steps_or_code": "python app.py",
-                "structured_notes": "长视频深度笔记 [00:00 #1]",
+                "core_conclusion": "完整汇总 [00:00 #1]",
+                "structured_notes": "## 核心机制\n\n长视频深度笔记 [00:00 #1]",
+                "timeline": ["[00:10 #2] 向量检索"],
                 "further_study": ["扩展问题"],
             }
 

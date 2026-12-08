@@ -505,7 +505,8 @@ def test_13_long_video_full_success_markdown_and_cleanup(tmp_path):
     mds = list(cfg.vault_dir.rglob("*.md"))
     assert len(mds) == 1
     note_text = mds[0].read_text(encoding="utf-8")
-    assert "> [!info] 长视频分段分析：" in note_text
+    assert "> [!info]- 展开时间线与证据溯源" in note_text
+    assert "> 长视频分段分析：" in note_text
     assert "<!-- AI-SYNC-START -->" in note_text
     assert "## 我的批注与实践记录" in note_text
 
@@ -962,7 +963,8 @@ def test_25_sqlite_commit_failure_human_edit_protection_and_recovery_e2e(tmp_pat
     assert len(p_recover.calls) == 0  # 依然 0 LLM 调用
     final_text = note_file.read_text(encoding="utf-8")
     assert "用户在故障间隙补充的珍贵思考与实验记录。" in final_text
-    assert "> [!info] 长视频分段分析：" in final_text
+    assert "> [!info]- 展开时间线与证据溯源" in final_text
+    assert "> 长视频分段分析：" in final_text
 
     c = sqlite3.connect(str(cfg.db_path))
     row3 = c.execute("SELECT note_status, error FROM items WHERE platform='youtube' AND platform_id='commitfail'").fetchone()

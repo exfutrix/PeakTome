@@ -8,11 +8,11 @@ class MockProvider:
     def structured_json(self, messages, *, temperature=0.2):
         return {
             "category": "AI与大模型",
-            "tags": ["RAG", "检索"],
-            "one_line_takeaway": "一句话",
-            "core_points": ["观点1"],
-            "actionable_steps_or_code": "步骤",
-            "structured_notes": "正文",
+            "tags": ["RAG", "检索", "Super Agent"],
+            "core_conclusion": "核心结论：用分段检索替代全量上下文。",
+            "structured_notes": "## 核心做法\n\n**分段检索**显著降低成本。",
+            "timeline": ["[00:10] 背景与问题"],
+            "uncertainties": [],
             "further_study": ["问题1"],
         }
     def chat(self, messages, *, temperature=0.2, response_format=None, model=None):
@@ -29,7 +29,11 @@ def test_generate_note_structure():
     assert data["folder"] == "01-AI与大模型"
     assert data["tags"][0] == "视频知识库"
     assert "youtube" in data["tags"]
-    assert "一句话结论" in data["ai_block"]
+    assert "Super-Agent" in data["tags"]
+    assert "> [!abstract] 核心结论" in data["ai_block"]
+    assert "> [!info]- 展开时间线与证据溯源" in data["ai_block"]
+    assert "## 核心观点与知识点" not in data["ai_block"]
+    assert "## 工具、代码与实操参数" not in data["ai_block"]
 
 
 def test_collect_topic_notes(tmp_path):
@@ -268,10 +272,10 @@ def test_output_validator_final_note_rejects_empty_missing_and_wrong_types():
     valid_base = {
         "category": "AI与大模型",
         "tags": ["RAG", "#检索"],
-        "one_line_takeaway": "核心结论",
-        "core_points": ["观点1", "观点2"],
-        "actionable_steps_or_code": "步骤说明",
-        "structured_notes": "### 小节\n详细内容",
+        "core_conclusion": "核心结论",
+        "structured_notes": "## 核心做法\n\n详细内容",
+        "timeline": ["[00:10] 背景引入"],
+        "uncertainties": [],
         "further_study": ["问题1"],
     }
 
@@ -280,16 +284,16 @@ def test_output_validator_final_note_rejects_empty_missing_and_wrong_types():
         None,
         [],
         "not a dict",
-        {**valid_base, "one_line_takeaway": ""},
-        {**valid_base, "one_line_takeaway": "   "},
-        {**valid_base, "one_line_takeaway": None},
-        {**valid_base, "one_line_takeaway": 123},
-        {k: v for k, v in valid_base.items() if k != "one_line_takeaway"},
+        {**valid_base, "core_conclusion": ""},
+        {**valid_base, "core_conclusion": "   "},
+        {**valid_base, "core_conclusion": None},
+        {**valid_base, "core_conclusion": 123},
+        {k: v for k, v in valid_base.items() if k != "core_conclusion"},
         {**valid_base, "structured_notes": ""},
         {**valid_base, "structured_notes": "  \n "},
         {**valid_base, "structured_notes": ["list"]},
         {k: v for k, v in valid_base.items() if k != "structured_notes"},
-        # core_points 防止字符串被逐字拆分、None、空列表、非标量元素
+        # core_points（v1 兼容字段）显式提供时仍拒绝字符串逐字拆分、None、空列表、非标量元素
         {**valid_base, "core_points": "一条字符串观点"},
         {**valid_base, "core_points": None},
         {**valid_base, "core_points": 42},
@@ -297,7 +301,11 @@ def test_output_validator_final_note_rejects_empty_missing_and_wrong_types():
         {**valid_base, "core_points": ["   ", None]},
         {**valid_base, "core_points": [{"nested": "dict"}]},
         {**valid_base, "core_points": [True]},
-        # further_study 防止字符串被逐字拆分及非法元素
+        # timeline / uncertainties / further_study 防止字符串被逐字拆分及非法元素
+        {**valid_base, "timeline": "[00:10] 字符串而非列表"},
+        {**valid_base, "timeline": [{"t": "00:10"}]},
+        {**valid_base, "uncertainties": "单个疑点字符串"},
+        {**valid_base, "uncertainties": [True]},
         {**valid_base, "further_study": "延伸问题字符串"},
         {**valid_base, "further_study": 123},
         {**valid_base, "further_study": [["nested"]]},
@@ -323,21 +331,49 @@ def test_output_validator_final_note_soft_normalizes_optional_fields():
         DEFAULT_FALLBACK_CATEGORY,
         validate_final_note_payload,
     )
-    from videokb.ai.notes import LongVideoConfig
+    from videokb.ai.notes import LongVideoConfig, build_prompt_metadata_header
 
-    minimal = {
+    # v2 最小合法载荷（无需 core_points / actionable_steps_or_code）
+    minimal_v2 = {
         "category": "未知冷门分类",
-        "one_line_takeaway": "  核心结论  ",
+        "core_conclusion": "  核心结论  ",
+        "structured_notes": "## 核心做法\n\n细节",
+    }
+    norm_v2 = validate_final_note_payload(minimal_v2, allowed_categories=("AI与大模型", "其他学习资料"))
+    assert norm_v2["category"] == DEFAULT_FALLBACK_CATEGORY
+    assert norm_v2["core_conclusion"] == "核心结论"
+    assert norm_v2["one_line_takeaway"] == "核心结论"
+    assert "core_points" not in norm_v2
+    assert norm_v2["timeline"] == []
+    assert norm_v2["uncertainties"] == []
+    assert norm_v2["further_study"] == []
+    assert norm_v2["tags"] == []
+    # 校验器对已规整结果保持严格幂等（支撑 Checkpoint 恢复二次校验）
+    assert validate_final_note_payload(norm_v2, allowed_categories=("AI与大模型", "其他学习资料")) == norm_v2
+
+    # v1 历史载荷（one_line_takeaway + core_points）向后兼容
+    minimal_v1 = {
+        "category": "未知冷门分类",
+        "one_line_takeaway": "  旧版结论  ",
         "core_points": [" 观点1 ", 2026],
         "structured_notes": "### 笔记正文\n细节",
     }
-    norm = validate_final_note_payload(minimal, allowed_categories=("AI与大模型", "其他学习资料"))
-    assert norm["category"] == DEFAULT_FALLBACK_CATEGORY
-    assert norm["one_line_takeaway"] == "核心结论"
-    assert norm["core_points"] == ["观点1", "2026"]
-    assert norm["actionable_steps_or_code"] == DEFAULT_ACTIONABLE_PLACEHOLDER
-    assert norm["further_study"] == []
-    assert norm["tags"] == []
+    norm_v1 = validate_final_note_payload(minimal_v1, allowed_categories=("AI与大模型", "其他学习资料"))
+    assert norm_v1["core_conclusion"] == "旧版结论"
+    assert norm_v1["one_line_takeaway"] == "旧版结论"
+    assert norm_v1["core_points"] == ["观点1", "2026"]
+    assert norm_v1["actionable_steps_or_code"] == DEFAULT_ACTIONABLE_PLACEHOLDER
+
+    # 视频简介自动注入元数据头（辅助纠偏专有名词）且超长时确定性截断
+    item_with_desc = VideoRecord(
+        platform=Platform.BILIBILI,
+        platform_id="BV1kr4h6fExw",
+        title="Super Agent",
+        description="DeepSeek Harness 团队开源说明 " + ("字" * 600),
+    )
+    header = build_prompt_metadata_header(item_with_desc)
+    assert "DeepSeek Harness 团队开源说明" in header
+    assert header.endswith("…")
 
     class _UnknownCatProvider:
         name = "mock"

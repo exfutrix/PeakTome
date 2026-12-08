@@ -293,14 +293,16 @@ def test_end_to_end_note_generation_preserves_srt_bytes_and_manual_edits(tmp_pat
         def structured_json(self, messages, *, temperature=0.2):
             return {
                 "category": "AI与大模型",
-                "tags": ["RAG"],
-                "one_line_takeaway": "核心结论见 [00:10]",
-                "core_points": [
-                    "参数设置 [01:25 #2]",
-                    "编造时间 [08:00]",
-                ],
-                "actionable_steps_or_code": "```python\n# [01:25] 代码内不变\nprint('ok')\n```",
-                "structured_notes": "### 分块实战\n详见 [01:25] 以及长视频结尾 [01:02:05 #3]。",
+                "tags": ["RAG", "Super Agent"],
+                "core_conclusion": "核心结论见 [00:10]",
+                "structured_notes": (
+                    "## 分块实战\n\n"
+                    "参数设置 [01:25 #2]，编造时间 [08:00]。\n\n"
+                    "```python\n# [01:25] 代码内不变\nprint('ok')\n```\n\n"
+                    "长视频结尾 [01:02:05 #3]。"
+                ),
+                "timeline": ["[00:10 #1] 开场", "[01:25 #2] 参数演示"],
+                "uncertainties": [],
                 "further_study": ["为什么选该参数 [01:28]？"],
             }
 

@@ -271,15 +271,24 @@ def _norm_meta(val: str) -> str:
     return (val or "").replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
+_MAX_PROMPT_DESCRIPTION_CHARS = 500
+
+
 def build_prompt_metadata_header(item: VideoRecord) -> str:
-    """构造唯一真相来源的规范 Prompt 元数据头（仅含进入 Prompt 的 6 个字段）。"""
-    return (
+    """构造唯一真相来源的规范 Prompt 元数据头（含可选截断简介用于辅助专有名词纠偏）。"""
+    header = (
         f"视频标题：{_norm_meta(item.title)}\n"
         f"作者：{_norm_meta(item.author)}\n"
         f"来源平台：{_norm_meta(item.platform.value)}\n"
         f"来源类型：{_norm_meta(item.source_type.value)}（收藏夹：{_norm_meta(item.collection_name)}）\n"
         f"原链接：{_norm_meta(item.url)}"
     )
+    desc = _norm_meta(item.description)
+    if desc:
+        if len(desc) > _MAX_PROMPT_DESCRIPTION_CHARS:
+            desc = desc[:_MAX_PROMPT_DESCRIPTION_CHARS].rstrip() + "…"
+        header += f"\n视频简介（仅供辅助纠偏专有名词与语境）：{desc}"
+    return header
 
 
 def compute_metadata_hash(item: VideoRecord) -> str:
@@ -517,6 +526,16 @@ def _pack_reduce_batches(
     return batches
 
 
+def _format_callout(header: str, body_lines: list[str]) -> str:
+    """构造 Obsidian Callout 区块，保证所有内容行均带有 '> ' 前缀。"""
+    quoted: list[str] = [header]
+    for raw_line in body_lines:
+        for sub in str(raw_line).splitlines():
+            stripped = sub.rstrip()
+            quoted.append(f"> {stripped}" if stripped else ">")
+    return "\n".join(quoted)
+
+
 def build_ai_block(
     data: dict,
     *,
@@ -525,38 +544,59 @@ def build_ai_block(
     item: VideoRecord | None = None,
     transcript_text: str | None = None,
 ) -> str:
-    notices: list[str] = []
+    sections: list[str] = []
+
+    if needs_visual:
+        sections.append(
+            "> [!warning] 低口播密度提示：本视频口播文字较少，可能包含代码/PPT 画面，建议补充关键帧截图。"
+        )
+
+    conclusion = str(data.get("core_conclusion") or data.get("one_line_takeaway") or "").strip()
+    if conclusion:
+        sections.append(_format_callout("> [!abstract] 核心结论", [conclusion]))
+
+    structured_notes = str(data.get("structured_notes") or "").strip()
+    if structured_notes:
+        sections.append(structured_notes)
+
+    further_study = [str(q).strip() for q in (data.get("further_study") or []) if str(q).strip()]
+    if further_study:
+        further_md = "\n".join(f"- [ ] {q}" for q in further_study)
+        sections.append(f"## 延伸思考\n\n{further_md}")
+
+    # Obsidian 默认折叠块：收纳时间线、长视频分段元信息与确有必要的待核实项
+    evidence_lines: list[str] = []
     if analysis_meta and analysis_meta.get("mode") == "chunked":
         chunk_count = analysis_meta.get("chunk_count", 0)
         reduce_levels = analysis_meta.get("reduce_levels", 1)
         total_chars = analysis_meta.get("total_chars", 0)
-        notices.append(
-            f"\n> [!info] 长视频分段分析：本笔记基于完整逐字稿（{total_chars} 字符）拆分为 {chunk_count} 个字幕段提取"
-            f"并经 {reduce_levels} 层汇总生成，原始字幕完整保留未截断。\n"
+        evidence_lines.append(
+            f"长视频分段分析：本笔记基于完整逐字稿（{total_chars} 字符）拆分为 {chunk_count} 个字幕段提取"
+            f"并经 {reduce_levels} 层汇总生成，原始字幕完整保留未截断。"
         )
-    if needs_visual:
-        notices.append(
-            "\n> [!warning] 低口播密度提示：本视频口播文字较少，可能包含代码/PPT 画面，建议补充关键帧截图。\n"
-        )
-    top_notice = "".join(notices)
-    core_points_md = "\n".join(f"- {p}" for p in data.get("core_points", []))
-    further_md = "\n".join(f"- [ ] {q}" for q in data.get("further_study", []))
-    rendered = f"""{top_notice}
-## 一句话结论
-{data.get("one_line_takeaway", "")}
 
-## 核心观点与知识点
-{core_points_md}
+    timeline = [str(t).strip() for t in (data.get("timeline") or []) if str(t).strip()]
+    if timeline:
+        if evidence_lines:
+            evidence_lines.append("")
+        evidence_lines.append("**简明时间线**")
+        for entry in timeline:
+            cleaned_entry = entry[2:].strip() if entry.startswith("- ") else entry
+            evidence_lines.append(f"- {cleaned_entry}")
 
-## 工具、代码与实操参数
-{data.get("actionable_steps_or_code", "本视频未涉及具体实操步骤或代码")}
+    uncertainties = [str(u).strip() for u in (data.get("uncertainties") or []) if str(u).strip()]
+    if uncertainties:
+        if evidence_lines:
+            evidence_lines.append("")
+        evidence_lines.append("**待核实与画面依赖**")
+        for entry in uncertainties:
+            cleaned_entry = entry[2:].strip() if entry.startswith("- ") else entry
+            evidence_lines.append(f"- {cleaned_entry}")
 
-## 结构化学习笔记
-{data.get("structured_notes", "")}
+    if evidence_lines:
+        sections.append(_format_callout("> [!info]- 展开时间线与证据溯源", evidence_lines))
 
-## 值得进一步研究的问题
-{further_md}
-"""
+    rendered = "\n\n".join(sections) + ("\n" if sections else "")
     if item is not None and transcript_text:
         if build_platform_timestamp_url(item.platform, item.platform_id, 0, source_url=item.url) is not None:
             src_idx = build_timestamp_source_index(transcript_text)
