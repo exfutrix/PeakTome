@@ -283,6 +283,7 @@ def _analyze_pending(
     priority_ids: list[str] | None = None,
     only_ids: list[str] | None = None,
     glossary=None,
+    _outcome: dict | None = None,
 ) -> int:
     """对 asr_status='done' 且 note_status='pending' 的条目生成笔记。返回生成数。
 
@@ -290,6 +291,8 @@ def _analyze_pending(
     认证/额度类错误（401/402/403）则中止本轮剩余循环；429 限流仅标记该条继续。
     priority_ids 指定的条目优先处理；only_ids 若传入则严格限定仅处理该集合内的条目。
     """
+    if _outcome is not None:
+        _outcome.update({"succeeded": 0, "failed": 0, "aborted": False})
     if limit <= 0:
         return 0
     scoped_ids: list[str] | None = None
@@ -298,6 +301,7 @@ def _analyze_pending(
         if not scoped_ids:
             return 0
     count = 0
+    failed = 0
     abort = False
     long_cfg = _build_long_video_config(cfg)
     cache_dir = cfg.archive_dir / "analysis_cache"
@@ -337,6 +341,7 @@ def _analyze_pending(
                         ),
                     )
                     conn.commit()
+                    failed += 1
                     continue
 
             # 付费 LLM 调用前先执行目标笔记写入资格预检（含身份冲突、manual_lock、已存在、身份一致性、标记与路径安全）
@@ -348,6 +353,7 @@ def _analyze_pending(
                     (redact_secrets(pre_err)[:200], _now(), platform, item.platform_id),
                 )
                 conn.commit()
+                failed += 1
                 continue
 
             # 逐字稿存在性与有效内容 fail-closed 检查：缺失、空文件或仅含时间轴时绝不调用 LLM
@@ -362,6 +368,7 @@ def _analyze_pending(
                     ),
                 )
                 conn.commit()
+                failed += 1
                 continue
             transcript_text = Path(item.transcript_path).read_text(encoding="utf-8", errors="ignore")
             t_ok, t_reason = validate_transcript_text(transcript_text)
@@ -376,6 +383,7 @@ def _analyze_pending(
                     ),
                 )
                 conn.commit()
+                failed += 1
                 continue
 
             data = generate_note(
@@ -407,6 +415,7 @@ def _analyze_pending(
                     ),
                 )
                 conn.commit()
+                failed += 1
                 continue
 
             write_result = write_note_safely(
@@ -447,8 +456,10 @@ def _analyze_pending(
                     (_skip_write_error_message(write_result)[:200], _now(), platform, item.platform_id),
                 )
                 conn.commit()
+                failed += 1
         except ProviderRateLimitError as e:
             # 限流：应用层已退避重试仍失败则仅标记该条，保留已完成分段缓存
+            failed += 1
             try:
                 conn.rollback()
             except Exception:
@@ -460,6 +471,7 @@ def _analyze_pending(
             conn.commit()
         except Exception as e:
             # 认证/额度错误中止本轮；其他异常（含分段失败、汇总失败、SQLite commit 失败）只标记该条并继续
+            failed += 1
             if isinstance(e, ProviderAuthError):
                 abort = True
             try:
@@ -476,6 +488,8 @@ def _analyze_pending(
                 log.warning("记录失败状态时 SQLite 写入异常: %s", db_err)
         if abort:
             break
+    if _outcome is not None:
+        _outcome.update({"succeeded": count, "failed": failed, "aborted": abort})
     return count
 
 
@@ -483,10 +497,14 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                     limit: int = 15, allow_update: bool = False,
                     provider=None, transcriber=None, adapter=None,
                     priority_ids: list[str] | None = None,
-                    glossary=None) -> dict:
+                    glossary=None,
+                    _outcome: dict | None = None) -> dict:
     transcript_dir = cfg.archive_dir / "transcripts"
     media_dir = cfg.archive_dir / "media"
     stats = {"collected": 0, "transcribed": 0, "notes": 0}
+    asr_failed = 0
+    if _outcome is not None:
+        _outcome.update({"asr_failed": 0, "note_failed": 0, "aborted": False})
 
     with DatabaseMaintenanceLock(cfg.db_path, operation="incremental", mode="shared"):
         assert_no_incomplete_restore(cfg.db_path)
@@ -534,6 +552,7 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                     conn.commit()
                     stats["transcribed"] += 1
                 except Exception as e:
+                    asr_failed += 1
                     try:
                         conn.rollback()
                     except Exception:
@@ -545,10 +564,17 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
                     conn.commit()
 
             # 3) AI 笔记
+            note_outcome: dict = {}
             stats["notes"] = _analyze_pending(
                 conn, cfg, platform, limit, allow_update, provider,
-                priority_ids=priority_ids, glossary=glossary,
+                priority_ids=priority_ids, glossary=glossary, _outcome=note_outcome,
             )
+            if _outcome is not None:
+                _outcome.update({
+                    "asr_failed": asr_failed,
+                    "note_failed": int(note_outcome.get("failed", 0)),
+                    "aborted": bool(note_outcome.get("aborted", False)),
+                })
             conn.commit()
         finally:
             conn.close()
@@ -583,8 +609,11 @@ def detect_platform(url: str) -> str:
 
 
 def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
-            provider=None, transcriber=None, glossary=None) -> dict:
+            provider=None, transcriber=None, glossary=None,
+            _outcome: dict | None = None) -> dict:
     """一键导入：按域名自动识别平台，导入后立即处理（优先刚导入的 id）。"""
+    if _outcome is not None:
+        _outcome.update({"asr_failed": 0, "note_failed": 0, "aborted": False})
     platform = detect_platform(url)
     adapter = get_adapter(platform)
     imported: list[str] = []
@@ -601,7 +630,7 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
         return {"platform": platform, "imported": len(imported), "collected": 0, "transcribed": 0, "notes": 0}
     stats = run_incremental(cfg, platform=platform, source=None, limit=limit,
                             priority_ids=imported, provider=provider, transcriber=transcriber,
-                            adapter=adapter, glossary=glossary)
+                            adapter=adapter, glossary=glossary, _outcome=_outcome)
     return {"platform": platform, "imported": len(imported), **stats}
 
 
@@ -683,8 +712,19 @@ def run_show(cfg: Config, platform: str, platform_id: str) -> dict | None:
     return d
 
 
-def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, provider=None, limit: int = 10, glossary=None) -> int:
+def run_reanalyze(
+    cfg: Config,
+    platform: str,
+    platform_id: str | None = None,
+    provider=None,
+    limit: int = 10,
+    glossary=None,
+    *,
+    _outcome: dict | None = None,
+) -> int:
     """受控重置目标条目的 note_status 并重新生成 AI 摘要（单条或按 limit 限制的前 N 条）；仅清理目标条目的旧分段缓存。"""
+    if _outcome is not None:
+        _outcome.update({"succeeded": 0, "failed": 0, "aborted": False})
     if limit <= 0:
         return 0
     cache_dir = cfg.archive_dir / "analysis_cache"
@@ -735,6 +775,7 @@ def run_reanalyze(cfg: Config, platform: str, platform_id: str | None = None, pr
                 provider=provider,
                 only_ids=target_ids,
                 glossary=glossary,
+                _outcome=_outcome,
             )
         finally:
             conn.close()

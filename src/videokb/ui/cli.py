@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
+from videokb.ai.checkpoint import CheckpointIOError
 from videokb.config import load_config
 from videokb.doctor import format_doctor_json, format_doctor_text, run_doctor
+from videokb.media.ytdlp import MissingOptionalDependencyError
 from videokb.pipeline import (
+    MocWriteSkippedError,
     run_add,
     run_backup,
     run_failures,
@@ -26,12 +30,31 @@ from videokb.pipeline import (
     run_topics,
     run_verify_backup,
 )
+from videokb.providers.base import ProviderError
 from videokb.storage import (
     BackupError,
     BackupMetadataError,
     RestoreError,
     migrate_old_videos,
 )
+from videokb.utils.log import redact_secrets
+
+_EXPECTED_CLI_ERRORS = (
+    RestoreError,
+    BackupError,
+    BackupMetadataError,
+    MocWriteSkippedError,
+    ProviderError,
+    CheckpointIOError,
+    MissingOptionalDependencyError,
+    ValueError,
+    OSError,
+    sqlite3.Error,
+)
+
+
+def _print_cli_error(prefix: str, exc: BaseException) -> None:
+    print(f"{prefix}：{redact_secrets(str(exc))}", file=sys.stderr)
 
 
 def main(argv=None) -> int:
@@ -114,10 +137,10 @@ def main(argv=None) -> int:
         try:
             res = run_backup(cfg, output_path=Path(args.output) if args.output else None, overwrite=args.overwrite)
         except BackupMetadataError as e:
-            print(f"警告：{e}", file=sys.stderr)
+            _print_cli_error("警告", e)
             return 1
-        except (BackupError, RestoreError) as e:
-            print(f"备份失败：{e}", file=sys.stderr)
+        except (BackupError, RestoreError, OSError, sqlite3.Error) as e:
+            _print_cli_error("备份失败", e)
             return 1
         print(
             f"备份成功：{res.backup_path}\n"
@@ -128,8 +151,8 @@ def main(argv=None) -> int:
     if args.cmd == "verify-backup":
         try:
             ver = run_verify_backup(Path(args.backup_path))
-        except BackupError as e:
-            print(f"校验失败：{e}", file=sys.stderr)
+        except (BackupError, OSError, sqlite3.Error) as e:
+            _print_cli_error("校验失败", e)
             return 1
         meta_note = "已通过 SHA-256 校验" if ver.metadata_verified else "未找到 .meta.json（仅通过 SQLite 完整性与 Schema 校验）"
         print(
@@ -140,8 +163,8 @@ def main(argv=None) -> int:
     if args.cmd == "restore":
         try:
             res = run_restore(cfg, Path(args.backup_path), confirm=args.yes)
-        except (BackupError, RestoreError) as e:
-            print(f"恢复中止：{e}", file=sys.stderr)
+        except (BackupError, RestoreError, OSError, sqlite3.Error) as e:
+            _print_cli_error("恢复中止", e)
             return 1
         if not res.applied:
             print(
@@ -159,8 +182,8 @@ def main(argv=None) -> int:
     if args.cmd == "recover-restore":
         try:
             rec = run_recover_restore(cfg)
-        except RestoreError as e:
-            print(f"回滚中止：{e}", file=sys.stderr)
+        except (RestoreError, OSError, sqlite3.Error) as e:
+            _print_cli_error("回滚中止", e)
             return 1
         if rec is None:
             print(f"未检测到未完成的恢复事务（无需回滚）：{cfg.db_path}")
@@ -196,7 +219,7 @@ def main(argv=None) -> int:
         if args.cmd == "show":
             d = run_show(cfg, args.platform, args.platform_id)
             if d is None:
-                print(f"未找到：{args.platform} / {args.platform_id}")
+                print(f"未找到：{args.platform} / {args.platform_id}", file=sys.stderr)
                 return 1
             print(json.dumps({
                 "platform": d["platform"], "platform_id": d["platform_id"],
@@ -211,8 +234,15 @@ def main(argv=None) -> int:
                 print(d["note_preview"])
             return 0
         if args.cmd == "reanalyze":
-            n = run_reanalyze(cfg, args.platform, platform_id=args.platform_id, limit=args.limit)
+            outcome: dict = {}
+            n = run_reanalyze(cfg, args.platform, platform_id=args.platform_id, limit=args.limit, _outcome=outcome)
             print(f"重新生成完成：{n} 条")
+            if outcome.get("failed", 0) > 0 or outcome.get("aborted"):
+                print(
+                    f"警告：重新生成存在失败任务（失败 {outcome.get('failed', 0)} 条），请运行 videokb failures 查看详情。",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
         if args.cmd == "retry":
             n = run_retry(cfg, platform=args.platform, stage=args.stage, limit=args.limit)
@@ -230,8 +260,15 @@ def main(argv=None) -> int:
             print(f"导入完成：新增 {n} 条")
             return 0
         if args.cmd == "add":
-            result = run_add(cfg, args.url, queue_only=args.queue_only, limit=args.limit)
+            add_outcome: dict = {}
+            result = run_add(cfg, args.url, queue_only=args.queue_only, limit=args.limit, _outcome=add_outcome)
             print(f"已导入 {result['imported']} 条（平台 {result['platform']}）；生成笔记 {result.get('notes', 0)} 篇")
+            if add_outcome.get("asr_failed", 0) > 0 or add_outcome.get("note_failed", 0) > 0 or add_outcome.get("aborted"):
+                print(
+                    f"警告：导入处理存在失败任务（转写失败 {add_outcome.get('asr_failed', 0)}，笔记失败 {add_outcome.get('note_failed', 0)}），请运行 videokb failures 查看详情。",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
         if args.cmd == "topics":
             rows = run_topics(cfg, min_notes=args.min_notes)
@@ -248,11 +285,28 @@ def main(argv=None) -> int:
                 print(f"MOC 已生成：{path}")
             return 0
         if args.cmd == "incremental":
-            stats = run_incremental(cfg, platform=args.platform, source=args.source, limit=args.limit, allow_update=args.update_ai_zone)
+            inc_outcome: dict = {}
+            stats = run_incremental(
+                cfg,
+                platform=args.platform,
+                source=args.source,
+                limit=args.limit,
+                allow_update=args.update_ai_zone,
+                _outcome=inc_outcome,
+            )
             print(f"增量完成：新增采集 {stats['collected']}，转写 {stats['transcribed']}，生成笔记 {stats['notes']}")
+            if inc_outcome.get("asr_failed", 0) > 0 or inc_outcome.get("note_failed", 0) > 0 or inc_outcome.get("aborted"):
+                print(
+                    f"警告：增量处理存在失败任务（转写失败 {inc_outcome.get('asr_failed', 0)}，笔记失败 {inc_outcome.get('note_failed', 0)}），请运行 videokb failures 查看详情。",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
     except RestoreError as e:
-        print(f"操作被拒绝：{e}", file=sys.stderr)
+        _print_cli_error("操作被拒绝", e)
+        return 1
+    except _EXPECTED_CLI_ERRORS as e:
+        _print_cli_error("执行失败", e)
         return 1
     parser.print_help()
     return 2

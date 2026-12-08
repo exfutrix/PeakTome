@@ -21,6 +21,7 @@ from .base import (
     AIProvider,
     ProviderAuthError,
     ProviderBadRequestError,
+    ProviderConfigError,
     ProviderRateLimitError,
     ProviderRequestError,
     ProviderSchemaError,
@@ -113,7 +114,7 @@ class OpenAICompatProvider(AIProvider):
 
     def __init__(self, *, base_url: str, api_key: str, model: str, moc_model: str | None = None, **_: Any):
         if not api_key:
-            raise RuntimeError("未配置 LLM_API_KEY，请在 .env 中填写大模型 API Key。")
+            raise ProviderConfigError("未配置 LLM_API_KEY，请在 .env 中填写大模型 API Key。")
         # 固定 SDK max_retries=0，所有重试统一由应用层受控管理，避免双层重试与成本统计失真
         self._client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=0)
         self.sdk_max_retries = 0

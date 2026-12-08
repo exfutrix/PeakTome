@@ -9,6 +9,10 @@ class ProviderError(Exception):
     """AI Provider 通用异常基类（供应商无关）。"""
 
 
+class ProviderConfigError(ProviderError, RuntimeError):
+    """AI Provider 配置缺失或非法（例如未配置 LLM_API_KEY）。"""
+
+
 class ProviderAuthError(ProviderError):
     """认证失败 / 额度不足（如 401/402/403）。"""
 

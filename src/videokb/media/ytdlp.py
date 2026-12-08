@@ -7,8 +7,19 @@ from typing import Any
 from videokb.utils.paths import ensure_within_dir, platform_scoped_dir, safe_identity_stem
 
 
+class MissingOptionalDependencyError(RuntimeError):
+    """用户尚未安装所需的可选外部 Python 依赖（如 yt-dlp）时抛出。"""
+
+
 def _ytdlp():
-    import yt_dlp
+    try:
+        import yt_dlp
+    except ModuleNotFoundError as e:
+        if e.name == "yt_dlp":
+            raise MissingOptionalDependencyError(
+                '未安装可选下载依赖 yt-dlp，请先运行: pip install -e ".[download]"'
+            ) from e
+        raise
     return yt_dlp
 
 
