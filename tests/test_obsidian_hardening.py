@@ -365,3 +365,196 @@ def test_atomic_write_calls_fsync_and_preserves_original_on_failure(tmp_path, mo
         _atomic_write(target, "替换失败内容")
     assert target.read_text(encoding="utf-8") == "更新后内容-UPDATED"
     assert list(tmp_path.glob(".videokb_tmp_*")) == []
+
+
+# ---- 8. Stage 1 Early A.1：6 个上标数字 Windows 保留设备名 ----
+
+SUPERSCRIPT_WINDOWS_RESERVED = [
+    "COM\u00b9",
+    "COM\u00b2",
+    "COM\u00b3",
+    "LPT\u00b9",
+    "LPT\u00b2",
+    "LPT\u00b3",
+]
+
+
+@pytest.mark.parametrize("name", SUPERSCRIPT_WINDOWS_RESERVED)
+def test_windows_superscript_reserved_names_protected(tmp_path, name):
+    """6 个上标数字 Windows 保留设备名及大小写、扩展名、多重扩展名、尾随空格/点号均受防护。"""
+    variants = [
+        name,
+        name.lower(),
+        name.capitalize(),
+        f"{name}.txt",
+        f"{name.lower()}.srt",
+        f"{name}.tar.gz",
+        f"{name.lower()}.backup.md",
+        f"{name}   ",
+        f"{name}...",
+        f"{name} .txt",
+        f"{name.lower()} .srt",
+    ]
+    for v in variants:
+        assert is_windows_reserved_name(v) is True, f"未识别保留设备名: {v!r}"
+        sanitized = sanitize_filename(v)
+        assert not is_windows_reserved_name(sanitized), f"sanitize_filename({v!r}) -> {sanitized!r} 仍为保留名"
+        assert sanitized.startswith("_")
+        assert safe_legacy_flat_path(tmp_path, v) is None
+
+    stem = safe_identity_stem("youtube", name)
+    assert not is_windows_reserved_name(stem)
+    seg = safe_platform_segment(name)
+    assert not is_windows_reserved_name(seg)
+
+
+def test_windows_superscript_non_reserved_names_not_false_positive(tmp_path):
+    """与上标设备名相近但合法的名称不应被误判。"""
+    for safe_name in ("CONSOLE", "COM10", "LPT10", "COM\u2074", "LPT\u2070", "my_com\u00b9", "note_lpt\u00b2.md"):
+        assert is_windows_reserved_name(safe_name) is False
+        assert sanitize_filename(safe_name) == safe_name
+        assert safe_legacy_flat_path(tmp_path, safe_name) == tmp_path / safe_name
+
+
+# ---- 9. Stage 1 Early A.1：_atomic_write 全 6 类故障语义验证 ----
+
+def test_atomic_write_pre_replace_failures_preserve_original_and_close_handles(tmp_path, monkeypatch):
+    """替换前失败（mkstemp / fdopen / write / flush）均保证原文件完整、临时文件清理、句柄关闭并抛出异常。"""
+    import tempfile
+    import videokb.knowledge.obsidian as obs
+
+    target = tmp_path / "doc.md"
+    target.write_text("ORIGINAL-PRE-REPLACE", encoding="utf-8")
+
+    # 1) tempfile.mkstemp 失败
+    def _boom_mkstemp(**kwargs):
+        raise OSError("模拟 mkstemp 失败")
+
+    monkeypatch.setattr(tempfile, "mkstemp", _boom_mkstemp)
+    with pytest.raises(OSError, match="mkstemp"):
+        _atomic_write(target, "NEW-1")
+    assert target.read_text(encoding="utf-8") == "ORIGINAL-PRE-REPLACE"
+    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    monkeypatch.undo()
+
+    # 2) os.fdopen 失败：必须显式关闭原始 fd 并删除临时文件
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def _spy_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    def _boom_fdopen(fd, *args, **kwargs):
+        raise OSError("模拟 fdopen 失败")
+
+    monkeypatch.setattr(os, "close", _spy_close)
+    monkeypatch.setattr(os, "fdopen", _boom_fdopen)
+    with pytest.raises(OSError, match="fdopen"):
+        _atomic_write(target, "NEW-2")
+    assert len(closed_fds) == 1
+    assert target.read_text(encoding="utf-8") == "ORIGINAL-PRE-REPLACE"
+    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    monkeypatch.undo()
+
+    # 3) write() 失败：with 退出关闭句柄，删除临时文件，原文件不变
+    real_fdopen = os.fdopen
+    opened_files = []
+
+    class _WriteFailWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            opened_files.append(self._inner)
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._inner.close()
+            return False
+
+        def write(self, data):
+            raise OSError("模拟 write 失败")
+
+        def flush(self):
+            return self._inner.flush()
+
+        def fileno(self):
+            return self._inner.fileno()
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a, **kw: _WriteFailWrapper(real_fdopen(fd, *a, **kw)))
+    with pytest.raises(OSError, match="write"):
+        _atomic_write(target, "NEW-3")
+    assert len(opened_files) == 1 and opened_files[0].closed is True
+    assert target.read_text(encoding="utf-8") == "ORIGINAL-PRE-REPLACE"
+    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    monkeypatch.undo()
+
+    # 4) flush() 失败：with 退出关闭句柄，删除临时文件，原文件不变
+    opened_files_flush = []
+
+    class _FlushFailWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            opened_files_flush.append(self._inner)
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._inner.close()
+            return False
+
+        def write(self, data):
+            return self._inner.write(data)
+
+        def flush(self):
+            raise OSError("模拟 flush 失败")
+
+        def fileno(self):
+            return self._inner.fileno()
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a, **kw: _FlushFailWrapper(real_fdopen(fd, *a, **kw)))
+    with pytest.raises(OSError, match="flush"):
+        _atomic_write(target, "NEW-4")
+    assert len(opened_files_flush) == 1 and opened_files_flush[0].closed is True
+    assert target.read_text(encoding="utf-8") == "ORIGINAL-PRE-REPLACE"
+    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    monkeypatch.undo()
+
+    # 确认模块仍可正常写入
+    assert obs._atomic_write is _atomic_write
+
+
+def test_atomic_write_post_replace_fsync_dir_failure_semantics(tmp_path, monkeypatch):
+    """替换后 _fsync_dir 失败：新文件已替换目标路径（非原文件），无残留临时文件，异常向上抛出通知调用方。"""
+    import videokb.knowledge.obsidian as obs
+
+    target = tmp_path / "post_replace.md"
+    target.write_text("OLD-CONTENT", encoding="utf-8")
+
+    def _boom_fsync_dir(dir_path):
+        raise OSError("模拟 POSIX 父目录 fsync 失败")
+
+    monkeypatch.setattr(obs, "_fsync_dir", _boom_fsync_dir)
+    with pytest.raises(OSError, match="父目录 fsync"):
+        _atomic_write(target, "NEW-REPLACED-CONTENT")
+
+    # 关键语义：os.replace 已成功，目标文件已是新内容；仅目录项持久化未确认
+    assert target.read_text(encoding="utf-8") == "NEW-REPLACED-CONTENT"
+    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+
+
+def test_fsync_dir_posix_closes_dir_fd_on_fsync_failure(tmp_path, monkeypatch):
+    """模拟 POSIX 下 _fsync_dir 的 os.fsync 失败时，dir_fd 在 finally 中必定关闭并向上抛异常。"""
+    import videokb.knowledge.obsidian as obs
+
+    closed: list[int] = []
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "open", lambda path, flags: 98765)
+    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("dir fsync boom")))
+    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
+
+    with pytest.raises(OSError, match="dir fsync boom"):
+        obs._fsync_dir(tmp_path)
+    assert closed == [98765]

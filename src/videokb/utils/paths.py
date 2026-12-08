@@ -13,6 +13,9 @@ _WINDOWS_RESERVED = frozenset(
         "con", "prn", "aux", "nul",
         *(f"com{i}" for i in range(1, 10)),
         *(f"lpt{i}" for i in range(1, 10)),
+        # Windows 同时保留拉丁上标数字 ¹(\u00b9)/²(\u00b2)/³(\u00b3) 形式的串口/并口设备名
+        *(f"com{s}" for s in ("\u00b9", "\u00b2", "\u00b3")),
+        *(f"lpt{s}" for s in ("\u00b9", "\u00b2", "\u00b3")),
     }
 )
 

@@ -121,7 +121,14 @@ def _fsync_dir(dir_path: Path) -> None:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    """同目录写临时文件 -> flush + fsync -> os.replace 原子替换 -> POSIX 目录 fsync。"""
+    """同目录写临时文件 -> flush + fsync -> os.replace 原子替换 -> POSIX 目录 fsync。
+
+    故障语义：
+    - 替换前失败（mkstemp / write / flush / 文件 fsync / os.replace）：清理临时文件与句柄，
+      原目标文件完整保留，异常向上抛出。
+    - 替换后失败（os.replace 已成功，仅后续 POSIX 父目录 _fsync_dir 失败）：
+      新内容已原子替换成为目标文件，但目录项断电持久化未获确认，异常仍向上抛出通知调用方。
+    """
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".videokb_tmp_", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
