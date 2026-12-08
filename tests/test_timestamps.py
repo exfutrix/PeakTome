@@ -33,7 +33,7 @@ SAMPLE_SRT = """1
 YT_ID = "dQw4w9WgXcQ"
 BV_ID = "BV1xx411c7mD"
 AV_ID = "av170001"
-DY_ID = "7714466815681875241"
+DY_ID = "7000000000000000002"
 
 
 # ---- 1. 有效来源时间戳（YouTube / Bilibili，含 MM:SS、HH:MM:SS、#序号）----

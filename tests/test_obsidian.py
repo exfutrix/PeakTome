@@ -187,8 +187,8 @@ def test_fm_manual_lock_new_format(tmp_path):
 
 def test_fm_legacy_douyin_id(tmp_path):
     from videokb.knowledge import parse_frontmatter_identity
-    text = '---\ndouyin_id: "7714466815681875241"\ntitle: "T"\nmanual_lock: false\n---\n'
-    assert parse_frontmatter_identity(text) == ("douyin", "7714466815681875241")
+    text = '---\ndouyin_id: "7000000000000000002"\ntitle: "T"\nmanual_lock: false\n---\n'
+    assert parse_frontmatter_identity(text) == ("douyin", "7000000000000000002")
 
 
 def test_fm_ai_zone_update_preserves_frontmatter(tmp_path):

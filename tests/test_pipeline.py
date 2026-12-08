@@ -10,9 +10,9 @@ def _cfg(tmp_path):
 
 
 def _seed(conn):
-    upsert_item(conn, {"platform": "douyin", "platform_id": "1", "title": "RAG 实战", "author": "阿泽", "category": "AI与大模型", "tags_json": json.dumps(["RAG", "检索"])})
+    upsert_item(conn, {"platform": "douyin", "platform_id": "1", "title": "RAG 实战", "author": "示例作者", "category": "AI与大模型", "tags_json": json.dumps(["RAG", "检索"])})
     upsert_item(conn, {"platform": "youtube", "platform_id": "2", "title": "Agent 入门", "author": "博主", "category": "AI工具与Agent", "tags_json": json.dumps(["Agent"])})
-    upsert_item(conn, {"platform": "youtube", "platform_id": "3", "title": "RAG 进阶", "author": "阿泽", "category": "AI与大模型", "asr_status": "failed", "error": "下载失败"})
+    upsert_item(conn, {"platform": "youtube", "platform_id": "3", "title": "RAG 进阶", "author": "示例作者", "category": "AI与大模型", "asr_status": "failed", "error": "下载失败"})
 
 
 def test_run_search_keyword(tmp_path):

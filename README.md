@@ -7,11 +7,13 @@
 ## 特性
 
 - **多平台**：抖音、YouTube、Bilibili 统一采集，未来可按接口扩展新平台。
-- **自动知识提取**：视频 → 逐字稿 → AI 结构化笔记（一句话结论 / 核心观点 / 实操步骤与代码 / 延伸问题）。
-- **专题整合（MOC）**：多条同主题视频自动合并为系统化学习指南，逐条附来源双链、严格溯源。
+- **自动知识提取**：视频 → 逐字稿 → AI 结构化笔记（一句话结论 / 核心观点 / 实操步骤与代码 / 延伸问题），长视频自动分段 Map-Reduce 并支持断点恢复。
+- **可校验时间戳深链接**：按真实 SRT/VTT 字幕时间区间核验时间戳，为 YouTube / Bilibili 自动生成 Obsidian 兼容的可点击跳转链接；未核验或不支持平台（如抖音、MOC）保持纯文本，原始 `.srt` 不被修改。
+- **内存态 SRT 术语表（SRT Glossary）**：支持确定性、非模糊的纯内存专业术语纠偏（仅作用于送入 LLM 前的字幕文本，字节级保留 BOM、换行符、时间轴与 VTT 元数据，自动参与分段 Checkpoint 指纹）。
+- **专题整合（MOC）**：多条同主题视频无损读取完整笔记并在超预算时分批层级汇总，逐条附来源双链、严格溯源。
 - **本地优先**：视频、逐字稿、笔记、数据库等**文件**都保存在本地；但默认配置下，转写音频会发往剪映云、逐字稿会发往 LLM API（见下方「数据边界与隐私」）。
-- **防覆盖**：`manual_lock` + AI-SYNC 区块隔离，绝不覆盖你的手工批注。
-- **模型可切换**：任意 OpenAI 兼容供应商（DeepSeek / Gemini / Claude / Ollama / Moonshot…）。
+- **防覆盖与只读校验**：`manual_lock` + AI-SYNC 区块隔离 + Windows 保留文件名保护，绝不覆盖你的手工批注；内置只读确定性 `Note Validator`（`videokb.knowledge.validator`）与只读环境诊断 `videokb doctor`。
+- **模型可切换**：任意 OpenAI 兼容供应商（DeepSeek / Gemini / Claude / Ollama / Moonshot…），并对前导 `<think>...</think>` 推理块做严格 fail-closed 解析。
 
 ## 支持的平台与采集边界
 
@@ -147,14 +149,15 @@ videokb/
 ├── src/videokb/          # 核心包
 │   ├── adapters/         # 平台适配器（douyin/youtube/bilibili）
 │   ├── providers/        # AI Provider（openai_compat 等）
-│   ├── transcription/    # 转写（官方字幕 → ASR）
-│   ├── ai/               # 笔记生成 + MOC 整合
-│   ├── knowledge/        # Obsidian 防覆盖写入
-│   ├── storage/          # SQLite 持久化 + 迁移
+│   ├── transcription/    # 转写（官方字幕 → ASR）+ 内存 SRT Glossary
+│   ├── ai/               # 笔记生成 + 长视频 Map-Reduce + 时间戳深链接 + MOC 整合
+│   ├── knowledge/        # Obsidian 防覆盖写入 + 只读 Note Validator
+│   ├── storage/          # SQLite 持久化 + 在线备份/安全恢复 + 迁移
+│   ├── doctor.py         # 只读环境诊断（videokb doctor）
 │   ├── models/           # 统一数据模型
-│   └── ui/               # CLI
-├── tests/                # pytest
-├── docs/                 # 设计文档 / 开发文档
+│   └── ui/               # CLI（18 个子命令）
+├── tests/                # pytest（双平台 CI：Linux + Windows）
+├── docs/                 # 使用指南 / 架构说明 / 发布合规清单
 └── scripts/              # secret_scan.py 等
 ```
 
@@ -233,9 +236,15 @@ python scripts/secret_scan.py
 
 ## 许可证
 
-- 核心代码：**MIT**。
-- 第三方：TikTokDownloader（GPL-3.0，外部工具、不内置）；yt-dlp（Unlicense）；ffmpeg（用户自行安装）。
+- 核心代码：**MIT**（见 [LICENSE](LICENSE)）。
+- 第三方与外部工具：
+  - `openai`（Apache-2.0）、`json-repair`（MIT）、`PyYAML`（MIT）：核心运行依赖。
+  - `yt-dlp`（Unlicense）：可选下载依赖（`[download]`）。
+  - `videocaptioner`（**GPL-3.0**）：可选 ASR 依赖（`[asr]`），**仓库不内置、不分发其源码或二进制**，代码仅通过独立外部 CLI 子进程（`subprocess.run`）调用，不在进程内 `import`。用户自行按需安装并遵守 GPL-3.0 条款。
+  - `TikTokDownloader`（GPL-3.0）：外部独立工具，不内置、不分发，仅抖音场景由用户自行安装。
+  - `ffmpeg`（LGPL/GPL）：外部二进制，不随仓库分发，由用户自行安装。
 
-## 参与贡献
+## 文档与参与贡献
 
-见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+- 使用指南：[docs/user-guide.md](docs/user-guide.md) · 架构说明：[docs/architecture.md](docs/architecture.md) · 变更记录：[CHANGELOG.md](CHANGELOG.md) · 安全策略：[SECURITY.md](SECURITY.md)
+- 参与贡献：见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。

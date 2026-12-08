@@ -22,19 +22,19 @@ def test_bilibili_extract_id():
 
 def test_douyin_extract_id():
     dy = DouyinAdapter()
-    assert dy.extract_id("https://www.douyin.com/video/7704620780851563810") == "7704620780851563810"
+    assert dy.extract_id("https://www.douyin.com/video/7000000000000000001") == "7000000000000000001"
     with pytest.raises(ValueError):
         dy.extract_id("https://v.douyin.com/abc/")
 
 
 def test_parse_douyin_filename():
-    stem = "2026-11-05 17.43.42-视频-阿泽学长高中逆袭版-Vibe知识大赏 学习开挂的7个方法，...中 #干货分享 #逆袭_7704620780851563810"
+    stem = "2026-11-05 17.43.42-视频-示例作者A-示例学习方法分享 笔记整理技巧，...中 #学习方法 #知识管理_7000000000000000001"
     d = parse_douyin_filename(stem)
-    assert d["aweme_id"] == "7704620780851563810"
+    assert d["aweme_id"] == "7000000000000000001"
     assert d["publish_time"] == "2026-11-05 17:43:42"
-    assert d["author"] == "阿泽学长高中逆袭版"
-    assert d["title"] == "Vibe知识大赏 学习开挂的7个方法，...中"
-    assert d["tags"] == ["干货分享", "逆袭"]
+    assert d["author"] == "示例作者A"
+    assert d["title"] == "示例学习方法分享 笔记整理技巧，...中"
+    assert d["tags"] == ["学习方法", "知识管理"]
 
 
 def test_adapters_registered():
@@ -61,17 +61,17 @@ def test_douyin_collect_default_dir(monkeypatch, tmp_path):
     from videokb.adapters.douyin import DouyinAdapter
     dl = tmp_path / "Volume"
     dl.mkdir()
-    (dl / "2026-01-01 10.00.00-视频-作者-标题_7704620780851563810.mp4").write_bytes(b"x")
+    (dl / "2026-01-01 10.00.00-视频-作者-标题_7000000000000000001.mp4").write_bytes(b"x")
     monkeypatch.setenv("TIKTOK_DOWNLOAD_DIR", str(dl))
     recs = DouyinAdapter().collect(None)
-    assert len(recs) == 1 and recs[0].platform_id == "7704620780851563810"
+    assert len(recs) == 1 and recs[0].platform_id == "7000000000000000001"
 
 
 def test_douyin_collect_explicit_source(tmp_path):
     from videokb.adapters.douyin import DouyinAdapter
     dl = tmp_path / "custom"
     dl.mkdir()
-    (dl / "2026-01-01 10.00.00-视频-作者-标题_7704620780851563810.mp4").write_bytes(b"x")
+    (dl / "2026-01-01 10.00.00-视频-作者-标题_7000000000000000001.mp4").write_bytes(b"x")
     recs = DouyinAdapter().collect(str(dl))
     assert len(recs) == 1
 
@@ -87,7 +87,7 @@ def test_douyin_collect_url_raises():
     import pytest
     from videokb.adapters.douyin import DouyinAdapter
     with pytest.raises(ValueError, match="暂不支持 URL"):
-        DouyinAdapter().collect("https://www.douyin.com/video/7704620780851563810")
+        DouyinAdapter().collect("https://www.douyin.com/video/7000000000000000001")
 
 
 def test_douyin_collect_non_douyin_url_raises():

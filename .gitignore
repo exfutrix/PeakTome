@@ -1,7 +1,10 @@
-# 敏感配置
+# 敏感配置与 Cookie
 .env
 .env.*
 !.env.example
+cookies.txt
+*cookie*.txt
+*cookies*.json
 
 # Python
 .venv/
@@ -16,8 +19,27 @@ dist/
 ObsidianVault/
 archive/
 data/
+analysis_cache/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# 数据库备份 / 恢复 / 锁 / 原子写入临时产物
+*.videokb.lock
+*.restore.journal.json
+*.db.meta.json
+*.sqlite3.meta.json
+*.db.corrupt.*
+*.sqlite3.corrupt.*
+*.evidence.json
+.videokb_tmp_*
+.videokb_prev_*
+.videokb_restore_*
 
 # 媒体与逐字稿
 *.mp4
@@ -26,6 +48,12 @@ data/
 *.mp3
 *.m4a
 *.webm
+*.wav
+*.aac
+*.flac
+*.ogg
+*.opus
+*.wma
 *.srt
 *.vtt
 

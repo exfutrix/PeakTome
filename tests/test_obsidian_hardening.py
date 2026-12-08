@@ -71,13 +71,13 @@ def test_utf8_bom_frontmatter_identity_and_manual_lock(tmp_path):
         '\ufeff---\n'
         'title: "未闭合引号\n'
         'platform: douyin\n'
-        'platform_id: 7704620780851563810\n'
+        'platform_id: 7000000000000000001\n'
         'manual_lock: true\n'
         '---\n'
         '正文\n'
     )
     assert parse_frontmatter(bom_broken_yaml) == {}
-    assert parse_frontmatter_identity(bom_broken_yaml) == ("douyin", "7704620780851563810")
+    assert parse_frontmatter_identity(bom_broken_yaml) == ("douyin", "7000000000000000001")
     assert has_manual_lock(bom_broken_yaml) is True
 
     # build_identity_map 与 write_note_safely 在带 BOM + CRLF 原始字节文件上均保护 manual_lock

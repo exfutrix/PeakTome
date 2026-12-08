@@ -4,14 +4,31 @@
 
 ## [Unreleased]
 
+### Added
+- **长视频分段 Map-Reduce 处理**：支持按字符与估算 Token 预算自动分段、逐段提炼与层级归约，内置成本护栏（`NOTE_*` 配置项）及可断点续跑的 Checkpoint 缓存。
+- **SQLite 在线备份与安全恢复**：新增 `backup`、`verify-backup`、`restore`、`recover-restore` 四个子命令，基于 SQLite Online Backup API、跨平台内核文件锁（Windows `LockFileEx` / POSIX `flock`）、SHA-256 元数据校验、恢复前安全副本与 Restore Journal 实现崩溃可恢复的数据库运维。
+- **更多管理 CLI 子命令**：补齐 `add`、`retry`、`topics`、`doctor` 及上述备份恢复命令，CLI 子命令扩展至 18 个。
+- **只读确定性 Note Validator（`videokb.knowledge.validator`）**：只读校验 Markdown Frontmatter、平台身份冲突与 AI-SYNC 区块边界；`validate_vault()` 默认以 `managed_only` 模式适配真实混合内容 Obsidian Vault，自动跳过隐藏目录（`.obsidian` / `.trash` / `.git` 等），拒绝符号链接与越界路径，并在 `manual_lock: true` 时对缺失 AI-SYNC 标记降级为 warning。
+- **只读环境诊断（`videokb doctor`）**：新增 `videokb doctor [--json]`，只读检查运行环境、配置、目录、SQLite（`mode=ro&immutable=1`，先检 Restore Journal 与非空 WAL）和 Obsidian 状态，提供稳定退出码（`0`/`1`/`2`），绝不输出密钥/Token/Cookie 值。
+- **可校验视频时间戳深链接（`videokb.ai.timestamps`）**：基于真实解析的 SRT/VTT 字幕区间 `[start_sec, end_sec]` 核验时间戳，为 YouTube 与 Bilibili 生成 Obsidian 兼容跳转链接；不支持平台与未核验时间戳保持纯文本，跳过代码块与已有链接，严格幂等且不改写原始 `.srt`。
+- **内存态 SRT 术语表（`videokb.transcription.glossary`）**：新增确定性、非模糊、单遍最长优先非重叠匹配的纯内存术语纠偏（支持 `exact` / `word` / `literal`），字节级保留 BOM、换行符、字幕时间轴与 VTT 元数据，不落盘改写 `.srt`，并参与长视频 Checkpoint 指纹计算。
+- **双平台 CI 矩阵**：`.github/workflows/ci.yml` 覆盖 `ubuntu-latest` 与 `windows-latest` × Python `3.11` / `3.12`，自动执行 `pytest -ra`、`python -m videokb selftest` 与 `python scripts/secret_scan.py`。
+- **Stage 0 端到端可靠性验证套件与 Stage 1 Early A/B/C 自动化测试**，全程在隔离临时目录运行，不触碰真实个人数据或外部付费 API。
+
+### Fixed & Hardened
+- **采集与 AI Provider 可靠性**：修复核心采集边界（明确抖音仅支持本地目录导入、拒绝抖音 URL 直传），加固 OpenAI 兼容 Provider 重试/超时逻辑，并对输出开头 `<think>...</think>` 推理块实施严格 fail-closed 剥离（阻断未闭合或畸形标签被 `json_repair` 误修复）。
+- **Obsidian 防覆盖与写入安全**：改用 `PyYAML` 安全序列化 YAML Frontmatter，增强 BOM/CRLF 兼容、原子写入故障保护、平台身份映射与完整 Windows 保留设备名防护（含 `CON`/`PRN`/`AUX`/`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9` 及上标 `COM¹`–`COM³`、`LPT¹`–`LPT³`）。
+- **MOC 专题汇总可靠性**：修复损坏 YAML 笔记的标签正则兜底解析；移除静默的 2500/3200 字截断限制，改为无损读取完整笔记并在超出 Token 预算时自动分批层级汇总。
+- **路径隔离与媒体字段分离**：按稳定平台身份隔离媒体与逐字稿归档路径；分离 `audio_path` 与 `video_path` 写入并补充只读审计辅助函数。
+- **公开发布准备与安全加固**：扩展 `.gitignore`（覆盖 SQLite WAL/SHM/Journal、备份/恢复锁与临时产物、`analysis_cache/`、更多音频格式及常见 Cookie 文件），增强 `scripts/secret_scan.py`（新增 `github_pat_`、PEM 私钥头等检测），替换测试与文档中的公开抖音样例为纯合成占位符，并同步中英文文档与第三方许可证说明（核实 `videocaptioner` 为 GPL-3.0 外部 CLI 可选依赖）。
+
 ## [0.1.0] - 2026-12-07
 ### Added
-- 模块化重构：单文件胶水脚本拆分为 10 个模块包（models/config/storage/adapters/providers/transcription/ai/knowledge/media/ui/utils）。
-- 统一数据模型 `VideoRecord` + 多平台 `items` 表（以 platform + platform_id 为主键）。
-- 三个平台适配器：抖音（TikTokDownloader 本地扫描）、YouTube / Bilibili（yt-dlp）。
-- 转写层：官方字幕优先 → 已有 .srt → ASR 回退（bijian/jianying/whisper-api/whisper-cpp）。
+- 模块化重构：单文件胶水脚本拆分为 10 个模块包（`models`/`config`/`storage`/`adapters`/`providers`/`transcription`/`ai`/`knowledge`/`media`/`ui`/`utils`）。
+- 统一数据模型 `VideoRecord` + 多平台 `items` 表（以 `(platform, platform_id)` 为主键）。
+- 三个平台适配器：抖音（TikTokDownloader 本地扫描）、YouTube / Bilibili（`yt-dlp`）。
+- 转写层：官方字幕优先 → 已有 `.srt` → ASR 回退（`bijian`/`jianying`/`whisper-api`/`whisper-cpp`）。
 - AI 处理层：单视频结构化笔记 + 跨视频 MOC 专题整合（严格溯源、来源双链）。
-- 命令行：incremental / import / list / search / show / reanalyze / failures / moc / migrate / selftest。
+- 初始命令行：`incremental` / `import` / `list` / `search` / `show` / `reanalyze` / `failures` / `moc` / `migrate` / `selftest`。
 - 防覆盖写入：`manual_lock` + `<!-- AI-SYNC-START/END -->` 区块隔离。
-- pytest 单元测试（23 个）+ 三平台端到端验证。
-- 跨平台配置（Windows / macOS / Linux，无硬编码盘符路径）。
+- 初始 `pytest` 单元测试与跨平台配置（Windows / macOS / Linux，无硬编码盘符路径）。

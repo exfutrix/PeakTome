@@ -22,7 +22,7 @@ def _make_old_db(path: Path):
     )
     conn.execute(
         "INSERT INTO videos (aweme_id, title, author, asr_status, note_status, category) VALUES (?,?,?,?,?,?)",
-        ("7704620780851563810", "Vibe知识大赏", "阿泽学长", "done", "done", "其他学习资料"),
+        ("7000000000000000001", "示例知识分享", "示例作者", "done", "done", "其他学习资料"),
     )
     conn.commit()
     conn.close()
@@ -38,8 +38,8 @@ def test_migrate_and_idempotent(tmp_path):
     conn = sqlite3.connect(str(new))
     row = conn.execute("SELECT * FROM items").fetchone()
     assert row[0] == "douyin"
-    assert row[1] == "7704620780851563810"
-    assert row[2] == "Vibe知识大赏"
+    assert row[1] == "7000000000000000001"
+    assert row[2] == "示例知识分享"
     conn.close()
 
     # 幂等：再跑一次不新增行

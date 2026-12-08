@@ -77,7 +77,7 @@ def test_legacy_notes_and_bom_crlf_compatibility(tmp_path):
     # 1. 旧 douyin_id 字符串格式 + 未加引号日期 + 空 tags + 字符串 manual_lock
     legacy_str = (
         "---\n"
-        'douyin_id: "7714466815681875241"\n'
+        'douyin_id: "7000000000000000002"\n'
         "title: 历史抖音笔记\n"
         "publish_time: 2026-01-15\n"
         "synced_at: 2026-01-16\n"
@@ -88,20 +88,20 @@ def test_legacy_notes_and_bom_crlf_compatibility(tmp_path):
     )
     res1 = validate_note_text(legacy_str)
     assert res1.ok is True
-    assert res1.identity == ("douyin", "7714466815681875241")
+    assert res1.identity == ("douyin", "7000000000000000002")
     assert res1.is_legacy_format is True
 
     # 2. 旧 douyin_id 未加引号整数格式 + 逗号分隔 tags 字符串
     legacy_int = (
         "---\n"
-        "douyin_id: 7714466815681875242\n"
+        "douyin_id: 7000000000000000003\n"
         "tags: RAG, Agent\n"
         "---\n\n"
         f"{AI_START}\n旧摘要\n{AI_END}\n"
     )
     res2 = validate_note_text(legacy_int)
     assert res2.ok is True
-    assert res2.identity == ("douyin", "7714466815681875242")
+    assert res2.identity == ("douyin", "7000000000000000003")
     assert res2.is_legacy_format is True
 
     # 3. UTF-8 BOM + CRLF 笔记文件
@@ -730,15 +730,15 @@ def test_broken_yaml_fallback_identity_rules():
 
     # 5) 合法历史 douyin_id（字符串 & 整数 + 行内注释）
     r_leg_str = validate_note_text(
-        f'---\ntitle: "未闭合\ndouyin_id: "7714466815681875241" # 旧ID\n---\n\n{AI_START}\nx\n{AI_END}\n'
+        f'---\ntitle: "未闭合\ndouyin_id: "7000000000000000002" # 旧ID\n---\n\n{AI_START}\nx\n{AI_END}\n'
     )
-    assert r_leg_str.identity == ("douyin", "7714466815681875241")
+    assert r_leg_str.identity == ("douyin", "7000000000000000002")
     assert r_leg_str.is_legacy_format is True
 
     r_leg_int = validate_note_text(
-        f'---\ntitle: "未闭合\ndouyin_id: 7714466815681875242 # 旧数字ID\n---\n\n{AI_START}\nx\n{AI_END}\n'
+        f'---\ntitle: "未闭合\ndouyin_id: 7000000000000000003 # 旧数字ID\n---\n\n{AI_START}\nx\n{AI_END}\n'
     )
-    assert r_leg_int.identity == ("douyin", "7714466815681875242")
+    assert r_leg_int.identity == ("douyin", "7000000000000000003")
     assert r_leg_int.is_legacy_format is True
 
 

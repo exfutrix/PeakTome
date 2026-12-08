@@ -42,14 +42,14 @@ def test_douyin_collect_separates_video_and_audio_files(tmp_path):
     """抖音目录扫描：.mp4 进入 video_path，.mp3/.m4a 进入 audio_path，互不串写。"""
     dl = tmp_path / "Volume"
     dl.mkdir()
-    (dl / "2026-01-01 10.00.00-视频-作者A-视频标题_7704620780851563811.mp4").write_bytes(b"v")
-    (dl / "2026-01-01 10.00.00-视频-作者B-音频标题_7704620780851563812.m4a").write_bytes(b"a")
+    (dl / "2026-01-01 10.00.00-视频-作者A-视频标题_7000000000000000011.mp4").write_bytes(b"v")
+    (dl / "2026-01-01 10.00.00-视频-作者B-音频标题_7000000000000000012.m4a").write_bytes(b"a")
 
     recs = {r.platform_id: r for r in DouyinAdapter().collect(str(dl))}
-    assert recs["7704620780851563811"].video_path.endswith(".mp4")
-    assert recs["7704620780851563811"].audio_path == ""
-    assert recs["7704620780851563812"].audio_path.endswith(".m4a")
-    assert recs["7704620780851563812"].video_path == ""
+    assert recs["7000000000000000011"].video_path.endswith(".mp4")
+    assert recs["7000000000000000011"].audio_path == ""
+    assert recs["7000000000000000012"].audio_path.endswith(".m4a")
+    assert recs["7000000000000000012"].video_path == ""
 
 
 def test_pipeline_persists_audio_path_and_skips_redownload_on_retry(tmp_path):

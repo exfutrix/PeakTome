@@ -51,7 +51,7 @@ def parse_douyin_filename(stem: str) -> dict:
 
 
 def _collection_from_parent(parent_name: str) -> str:
-    # 形如 "CID7715222342191896335_Ai与学习_收藏夹作品"
+    # 形如 "CID7000000000000000001_示例收藏夹_收藏夹作品"
     parts = parent_name.split("_")
     if len(parts) >= 2 and parts[0].upper().startswith("CID"):
         return parts[1]
