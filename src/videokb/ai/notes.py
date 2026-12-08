@@ -43,6 +43,7 @@ from .prompts import (
     SINGLE_VIDEO_SYSTEM_PROMPT,
     compute_prompt_hash,
 )
+from .timestamps import linkify_verified_timestamps
 
 CATEGORY_DIRS = {
     "AI与大模型": "01-AI与大模型",
@@ -449,6 +450,8 @@ def build_ai_block(
     *,
     needs_visual: bool = False,
     analysis_meta: dict[str, Any] | None = None,
+    item: VideoRecord | None = None,
+    transcript_text: str | None = None,
 ) -> str:
     notices: list[str] = []
     if analysis_meta and analysis_meta.get("mode") == "chunked":
@@ -466,7 +469,7 @@ def build_ai_block(
     top_notice = "".join(notices)
     core_points_md = "\n".join(f"- {p}" for p in data.get("core_points", []))
     further_md = "\n".join(f"- [ ] {q}" for q in data.get("further_study", []))
-    return f"""{top_notice}
+    rendered = f"""{top_notice}
 ## 一句话结论
 {data.get("one_line_takeaway", "")}
 
@@ -482,6 +485,16 @@ def build_ai_block(
 ## 值得进一步研究的问题
 {further_md}
 """
+    if item is not None and transcript_text:
+        return linkify_verified_timestamps(
+            rendered,
+            platform=item.platform,
+            platform_id=item.platform_id,
+            transcript_text=transcript_text,
+            source_url=item.url,
+            video_duration=item.duration,
+        )
+    return rendered
 
 
 def _format_note_result(
@@ -490,6 +503,7 @@ def _format_note_result(
     category_dirs: dict[str, str] | None,
     *,
     analysis_meta: dict[str, Any],
+    transcript_text: str | None = None,
 ) -> dict[str, Any]:
     dirs = category_dirs or CATEGORY_DIRS
     category = data.get("category", "其他学习资料")
@@ -506,7 +520,13 @@ def _format_note_result(
         "category": category,
         "folder": dirs.get(category, "00-Inbox-待复核"),
         "tags": tags,
-        "ai_block": build_ai_block(data, needs_visual=item.needs_visual, analysis_meta=analysis_meta),
+        "ai_block": build_ai_block(
+            data,
+            needs_visual=item.needs_visual,
+            analysis_meta=analysis_meta,
+            item=item,
+            transcript_text=transcript_text,
+        ),
         "analysis_meta": analysis_meta,
     }
 
@@ -584,7 +604,7 @@ def generate_note(
             "llm_attempts": cost_tracker.attempts_used,
             "estimated_input_tokens": cost_tracker.estimated_input_tokens_used,
         }
-        return _format_note_result(item, data, category_dirs, analysis_meta=meta)
+        return _format_note_result(item, data, category_dirs, analysis_meta=meta, transcript_text=transcript_text)
 
     # 2) 长视频：先按真实模板计算 Map 有效载荷预算（禁止强扩预算）
     sample_wrapper_chunk = TranscriptChunk(
@@ -658,7 +678,7 @@ def generate_note(
         )
         meta["resumed_from_final_cache"] = True
         meta["llm_attempts"] = 0
-        return _format_note_result(item, cp.final_result, category_dirs, analysis_meta=meta)
+        return _format_note_result(item, cp.final_result, category_dirs, analysis_meta=meta, transcript_text=transcript_text)
 
     # 4) Map 阶段：顺序执行 + 统一 Fail-fast + 每段原子落盘
     for ch in chunks:
@@ -897,4 +917,4 @@ def generate_note(
     cp.final_result = final_data
     cp.final_meta = meta
     _persist_if_needed(checkpoint_file, cp)
-    return _format_note_result(item, final_data, category_dirs, analysis_meta=meta)
+    return _format_note_result(item, final_data, category_dirs, analysis_meta=meta, transcript_text=transcript_text)

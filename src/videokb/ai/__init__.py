@@ -45,6 +45,17 @@ from .notes import (
     generate_note,
 )
 from .moc import collect_topic_notes, synthesize_moc
+from .timestamps import (
+    SUPPORTED_DEEP_LINK_PLATFORMS,
+    TimestampSourceIndex,
+    VerifiedCueSpan,
+    build_platform_timestamp_url,
+    build_timestamp_source_index,
+    is_verified_timestamp,
+    linkify_verified_timestamps,
+    parse_display_timestamp,
+    parse_srt_time_to_seconds,
+)
 
 __all__ = [
     "PROMPT_VERSION", "NOTE_SCHEMA_VERSION", "CHUNKING_ALGO_VERSION",
@@ -63,4 +74,8 @@ __all__ = [
     "build_prompt_metadata_header", "compute_metadata_hash",
     "build_ai_block", "build_user_prompt", "generate_note",
     "collect_topic_notes", "synthesize_moc",
+    "SUPPORTED_DEEP_LINK_PLATFORMS", "VerifiedCueSpan", "TimestampSourceIndex",
+    "parse_srt_time_to_seconds", "parse_display_timestamp",
+    "build_timestamp_source_index", "is_verified_timestamp",
+    "build_platform_timestamp_url", "linkify_verified_timestamps",
 ]
