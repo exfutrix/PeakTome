@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-from videokb.storage import migrate_old_videos
+from peaktome.storage import migrate_old_videos
 
 
 def _make_old_db(path: Path):

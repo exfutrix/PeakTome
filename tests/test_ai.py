@@ -1,6 +1,6 @@
-from videokb.ai.moc import collect_topic_notes, synthesize_moc
-from videokb.ai.notes import generate_note
-from videokb.models import Platform, VideoRecord
+from peaktome.ai.moc import collect_topic_notes, synthesize_moc
+from peaktome.ai.notes import generate_note
+from peaktome.models import Platform, VideoRecord
 
 
 class MockProvider:
@@ -50,7 +50,7 @@ def test_synthesize_moc():
 
 
 def test_collect_topic_notes_matches_tags(tmp_path):
-    from videokb.ai.moc import collect_topic_notes
+    from peaktome.ai.moc import collect_topic_notes
 
     # 仅标签含 RAG，标题与正文都不含"RAG"
     content = """---
@@ -66,7 +66,7 @@ tags:
 
 
 def test_note_tags_valid_yaml():
-    from videokb.ai.moc import _note_tags
+    from peaktome.ai.moc import _note_tags
 
     block_yaml = """---
 title: 正常笔记
@@ -106,8 +106,8 @@ title: |
 
 
 def test_note_tags_broken_yaml_fallback():
-    from videokb.ai.moc import _note_tags
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.ai.moc import _note_tags
+    from peaktome.knowledge import parse_frontmatter
 
     # 旧笔记因手工拼接含未转义引号导致 YAML 解析失败，应走正则兜底
     broken_quotes = """---
@@ -134,7 +134,7 @@ tags:
 
 
 def test_collect_topic_notes_matches_tags_with_broken_yaml(tmp_path):
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.knowledge import parse_frontmatter
 
     # YAML 损坏且标题/正文均不含主题词，仅靠正则兜底命中 tags
     content = """---
@@ -185,7 +185,7 @@ def test_collect_topic_notes_no_2500_or_3200_truncation(tmp_path):
 
 def test_collect_topic_notes_many_tags_special_chars_and_bom(tmp_path):
     """支持大量标签、特殊字符标签、字符串标量标签、空值过滤及 UTF-8 BOM。"""
-    from videokb.ai.moc import _note_tags
+    from peaktome.ai.moc import _note_tags
 
     many_tags = [f"tag-{i}" for i in range(60)] + ["C++", "AI/ML", "#中文标签", "", None]
     tags_yaml = "\n".join(f"  - {repr(t) if t is not None else 'null'}" for t in many_tags)
@@ -266,8 +266,8 @@ def test_synthesize_moc_hierarchical_batching_preserves_all_content():
 
 def test_output_validator_final_note_rejects_empty_missing_and_wrong_types():
     import pytest
-    from videokb.ai import validate_final_note_payload
-    from videokb.providers.base import ProviderSchemaError
+    from peaktome.ai import validate_final_note_payload
+    from peaktome.providers.base import ProviderSchemaError
 
     valid_base = {
         "category": "AI与大模型",
@@ -326,12 +326,12 @@ def test_output_validator_final_note_rejects_empty_missing_and_wrong_types():
 
 
 def test_output_validator_final_note_soft_normalizes_optional_fields():
-    from videokb.ai import (
+    from peaktome.ai import (
         DEFAULT_ACTIONABLE_PLACEHOLDER,
         DEFAULT_FALLBACK_CATEGORY,
         validate_final_note_payload,
     )
-    from videokb.ai.notes import LongVideoConfig, build_prompt_metadata_header
+    from peaktome.ai.notes import LongVideoConfig, build_prompt_metadata_header
 
     # v2 最小合法载荷（无需 core_points / actionable_steps_or_code）
     minimal_v2 = {
@@ -406,11 +406,11 @@ def test_output_validator_final_note_soft_normalizes_optional_fields():
 def test_generate_note_retries_on_schema_violation_and_fails_closed(tmp_path):
     import sqlite3
     import pytest
-    from videokb.ai.notes import LongVideoConfig
-    from videokb.config import Config
-    from videokb.pipeline import run_incremental
-    from videokb.providers.base import ProviderSchemaError
-    from videokb.storage import init_db, upsert_item
+    from peaktome.ai.notes import LongVideoConfig
+    from peaktome.config import Config
+    from peaktome.pipeline import run_incremental
+    from peaktome.providers.base import ProviderSchemaError
+    from peaktome.storage import init_db, upsert_item
 
     # 1) 首次返回空壳 {}，第 2 次重试返回合法结构 -> 自动恢复成功
     class _FlakySchemaProvider:

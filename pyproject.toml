@@ -3,13 +3,13 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "videokb"
+name = "peaktome"
 version = "0.1.0"
-description = "KnowReel — Local-First Video Knowledge Engine that transforms videos into structured, searchable, evidence-linked Obsidian knowledge notes"
+description = "PeakTome — Local-First Video Knowledge Engine that transforms videos into structured, searchable, evidence-linked Obsidian knowledge notes"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "VideoKB Contributors" }]
+authors = [{ name = "PeakTome Contributors" }]
 dependencies = ["openai>=1.0", "json-repair>=0.9", "PyYAML>=6.0"]
 
 [project.optional-dependencies]
@@ -18,12 +18,12 @@ download = ["yt-dlp"]
 test = ["pytest>=7"]
 
 [project.scripts]
-videokb = "videokb.ui.cli:main"
+peaktome = "peaktome.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/exfutrix/KnowReel"
-Repository = "https://github.com/exfutrix/KnowReel"
-Issues = "https://github.com/exfutrix/KnowReel/issues"
+Homepage = "https://github.com/exfutrix/PeakTome"
+Repository = "https://github.com/exfutrix/PeakTome"
+Issues = "https://github.com/exfutrix/PeakTome/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

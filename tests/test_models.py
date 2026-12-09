@@ -1,4 +1,4 @@
-from videokb.models import Platform, ItemStatus, SourceType, VideoRecord
+from peaktome.models import Platform, ItemStatus, SourceType, VideoRecord
 
 
 def test_platform_values():

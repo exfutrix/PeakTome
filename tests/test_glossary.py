@@ -6,15 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from videokb.ai.checkpoint import checkpoint_path, load_checkpoint
-from videokb.ai.notes import LongVideoConfig, generate_note
-from videokb.ai.prompts import CHUNK_EXTRACT_SYSTEM_PROMPT, SINGLE_VIDEO_SYSTEM_PROMPT
-from videokb.ai.timestamps import build_timestamp_source_index
-from videokb.config import Config
-from videokb.models import Platform, VideoRecord
-from videokb.pipeline import run_incremental, run_retry
-from videokb.providers.base import ProviderTransientError
-from videokb.transcription import (
+from peaktome.ai.checkpoint import checkpoint_path, load_checkpoint
+from peaktome.ai.notes import LongVideoConfig, generate_note
+from peaktome.ai.prompts import CHUNK_EXTRACT_SYSTEM_PROMPT, SINGLE_VIDEO_SYSTEM_PROMPT
+from peaktome.ai.timestamps import build_timestamp_source_index
+from peaktome.config import Config
+from peaktome.models import Platform, VideoRecord
+from peaktome.pipeline import run_incremental, run_retry
+from peaktome.providers.base import ProviderTransientError
+from peaktome.transcription import (
     GlossaryRule,
     SrtGlossary,
     apply_srt_glossary,

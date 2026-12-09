@@ -6,8 +6,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from videokb.local_server import DEFAULT_LOCAL_PORT, validate_ingest_request
-from videokb.pipeline import normalize_subtitles_to_srt
+from peaktome.local_server import DEFAULT_LOCAL_PORT, validate_ingest_request
+from peaktome.pipeline import normalize_subtitles_to_srt
 
 EXT_DIR = Path(__file__).resolve().parent.parent / "browser-extension"
 
@@ -50,8 +50,8 @@ def test_browser_extension_endpoints_and_ui_copy_contract():
     popup_js = (EXT_DIR / "popup.js").read_text(encoding="utf-8")
     extractor_js = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
 
-    assert "收进 KnowReel" in popup_html
-    assert "本地 KnowReel 未运行" in popup_html
+    assert "收进 PeakTome" in popup_html
+    assert "本地 PeakTome 未运行" in popup_html
     assert f"http://127.0.0.1:{DEFAULT_LOCAL_PORT}" in popup_js
     assert "/api/health" in popup_js
     assert "/api/ingest" in popup_js
@@ -62,7 +62,7 @@ def test_browser_extension_endpoints_and_ui_copy_contract():
     assert "已通过播放器拦截直投字幕" in popup_js
     assert "已通过播放器字幕直投" in popup_js
     assert "已通过页面转录稿直投字幕" in popup_js
-    assert "__KNOWREEL_EXTRACT__" in extractor_js
+    assert "__PEAKTOME_EXTRACT__" in extractor_js
     assert "ytInitialPlayerResponse" in extractor_js
     assert "/youtubei/v1/get_transcript" in extractor_js
     assert "getTranscriptEndpoint" in extractor_js
@@ -236,7 +236,7 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 
 (async () => {
-  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  const res = await sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
   console.log(JSON.stringify({ res, fetchCalls }));
 })();
 """
@@ -332,7 +332,7 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 
 (async () => {
-  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  const res = await sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
   console.log(JSON.stringify({ res, fetched }));
 })();
 """
@@ -429,7 +429,7 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 
 (async () => {
-  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  const res = await sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
   console.log(JSON.stringify({ res, closedBack }));
 })();
 """
@@ -523,12 +523,12 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 
 (async () => {
-  const hashVal = await sandbox.window.__KNOWREEL_HELPERS__.computeSapisidHash(
+  const hashVal = await sandbox.window.__PEAKTOME_HELPERS__.computeSapisidHash(
     "TEST_SID_VALUE",
     "https://www.youtube.com",
     1700000000
   );
-  const srt = await sandbox.window.__KNOWREEL_HELPERS__.fetchYouTubeInnertubeTranscriptSrt("KRPaYW5KEO8");
+  const srt = await sandbox.window.__PEAKTOME_HELPERS__.fetchYouTubeInnertubeTranscriptSrt("KRPaYW5KEO8");
   console.log(JSON.stringify({ hashVal, srt, sentHeaders }));
 })();
 """
@@ -620,7 +620,7 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 
 (async () => {
-  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  const res = await sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
   console.log(JSON.stringify({ res, calls }));
 })();
 """
@@ -732,8 +732,8 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
     x.send();
   }
   await new Promise((r) => setTimeout(r, 30));
-  const cacheKeys = Object.keys(sandbox.window.__KNOWREEL_SUBTITLE_CACHE__);
-  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  const cacheKeys = Object.keys(sandbox.window.__PEAKTOME_SUBTITLE_CACHE__);
+  const res = await sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
   console.log(JSON.stringify({ cacheKeys, res }));
 })();
 """
@@ -794,7 +794,7 @@ async function runCase(href, videoSrc, renderDataObj, perfEntries) {
   sandbox.location = sandbox.window.location;
   vm.createContext(sandbox);
   vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
-  return sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  return sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
 }
 
 (async () => {
@@ -911,7 +911,7 @@ async function runTikTok(withSubs) {
   sandbox.location = sandbox.window.location;
   vm.createContext(sandbox);
   vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
-  return sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  return sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
 }
 
 (async () => {

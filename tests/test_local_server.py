@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 
-from videokb import __version__
-from videokb.config import Config
-from videokb.local_server import LocalIngestServer, is_allowed_cors_origin, validate_ingest_request
-from videokb.pipeline import normalize_subtitles_to_srt, run_ingest_payload
-from videokb.watch import WatchTask, run_watch
+from peaktome import __version__
+from peaktome.config import Config
+from peaktome.local_server import LocalIngestServer, is_allowed_cors_origin, validate_ingest_request
+from peaktome.pipeline import normalize_subtitles_to_srt, run_ingest_payload
+from peaktome.watch import WatchTask, run_watch
 
 
 def _cfg(tmp_path: Path) -> Config:
@@ -69,7 +69,7 @@ def test_local_server_health_cors_ingest_validation_and_clean_shutdown():
         status, headers, body = _request(port, "GET", "/api/health", headers={"Origin": ext_origin})
         assert status == 200
         assert headers.get("access-control-allow-origin") == ext_origin
-        assert json.loads(body) == {"status": "ok", "service": "knowreel", "version": __version__}
+        assert json.loads(body) == {"status": "ok", "service": "peaktome", "version": __version__}
 
         # 2) 第三方恶意网站 Origin 不返回 CORS 允许头
         status_evil, headers_evil, _ = _request(
@@ -144,8 +144,8 @@ def test_subtitle_direct_ingest_skips_download_and_asr_and_generates_v2_note(tmp
     cfg = _cfg(tmp_path)
 
     # 若意外触发 yt-dlp / get_adapter / run_add，立即报错以证明直投路径 0 下载、0 ASR、0 yt-dlp
-    import videokb.media.ytdlp as ytdlp_mod
-    import videokb.pipeline as pl
+    import peaktome.media.ytdlp as ytdlp_mod
+    import peaktome.pipeline as pl
 
     monkeypatch.setattr(pl, "run_add", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call run_add")))
     monkeypatch.setattr(pl, "get_adapter", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call get_adapter")))
@@ -218,7 +218,7 @@ def test_subtitle_direct_ingest_skips_download_and_asr_and_generates_v2_note(tmp
 
 def test_ingest_without_valid_subtitles_falls_back_to_run_add(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
-    import videokb.pipeline as pl
+    import peaktome.pipeline as pl
 
     called_urls: list[str] = []
 
@@ -371,7 +371,7 @@ def test_watch_http_direct_ingest_observability_logs(tmp_path):
 # ---- 4. Goal 5 子批次 A：media_url SSRF 防护、白名单头、流式拉流转写与抖音/TikTok 去重 ----
 
 def test_media_url_ssrf_and_headers_whitelist_validation():
-    from videokb.local_server import sanitize_media_headers, validate_media_url
+    from peaktome.local_server import sanitize_media_headers, validate_media_url
 
     # 拒绝非法协议与本机/内网地址
     blocked_urls = [
@@ -452,8 +452,8 @@ def test_media_url_ssrf_and_headers_whitelist_validation():
 def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     import urllib.request
-    import videokb.pipeline as pl
-    from videokb.storage import init_db, upsert_item
+    import peaktome.pipeline as pl
+    from peaktome.storage import init_db, upsert_item
 
     # 封死 run_add / get_adapter，证明媒体直链路径绝不走平台解析或 yt-dlp
     monkeypatch.setattr(pl, "run_add", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call run_add")))
@@ -592,7 +592,7 @@ def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(
 def test_media_url_redirect_ssrf_interception():
     import urllib.request
 
-    from videokb.pipeline import _SafeMediaRedirectHandler
+    from peaktome.pipeline import _SafeMediaRedirectHandler
 
     handler = _SafeMediaRedirectHandler(max_redirects=5)
     req = urllib.request.Request("https://v26-web.douyinvod.com/stream.mp4")
@@ -607,7 +607,7 @@ def test_media_url_redirect_ssrf_interception():
 def test_media_url_redirect_max_hops_limit():
     import urllib.request
 
-    from videokb.pipeline import _SafeMediaRedirectHandler
+    from peaktome.pipeline import _SafeMediaRedirectHandler
 
     handler = _SafeMediaRedirectHandler(max_redirects=3)
     req = urllib.request.Request("https://v26-web.douyinvod.com/stream.mp4")

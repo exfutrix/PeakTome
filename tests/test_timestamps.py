@@ -5,8 +5,8 @@ import time
 
 import pytest
 
-from videokb.ai.notes import LongVideoConfig, build_ai_block, generate_note
-from videokb.ai.timestamps import (
+from peaktome.ai.notes import LongVideoConfig, build_ai_block, generate_note
+from peaktome.ai.timestamps import (
     build_platform_timestamp_url,
     build_timestamp_source_index,
     format_display_timestamp,
@@ -16,8 +16,8 @@ from videokb.ai.timestamps import (
     parse_display_timestamp,
     parse_srt_time_to_seconds,
 )
-from videokb.knowledge.obsidian import write_note_safely
-from videokb.models import Platform, VideoRecord
+from peaktome.knowledge.obsidian import write_note_safely
+from peaktome.models import Platform, VideoRecord
 
 SAMPLE_SRT = """1
 00:00:10,000 --> 00:00:15,500

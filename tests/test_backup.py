@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from videokb.config import Config
-from videokb.storage import (
+from peaktome.config import Config
+from peaktome.storage import (
     BackupError,
     BackupIntegrityError,
     BackupMetadataError,
@@ -33,7 +33,7 @@ from videokb.storage import (
     upsert_item,
     verify_backup,
 )
-from videokb.ui.cli import main as cli_main
+from peaktome.cli import main as cli_main
 
 
 def _seed_items(db_path: Path, ids: list[str], *, journal_mode: str = "WAL") -> None:
@@ -201,7 +201,7 @@ def test_05_corrupted_backup_rejected_without_touching_live_db(tmp_path):
 
 # 6. 恢复失败时自动回滚，原数据库毫发无损
 def test_06_restore_failure_rolls_back_original_db_intact(tmp_path, monkeypatch):
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["orig1", "orig2"])
@@ -374,7 +374,7 @@ def test_11_multiple_backups_and_roundtrip_restores(tmp_path):
 
 # 12. 备份中途异常零半成品残留
 def test_12_backup_interruption_leaves_no_partial_file(tmp_path, monkeypatch):
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["v1"])
@@ -383,7 +383,7 @@ def test_12_backup_interruption_leaves_no_partial_file(tmp_path, monkeypatch):
     real_verify = bak_mod.verify_backup
 
     def _fail_tmp_verify(p: Path):
-        if p.name.startswith(".videokb_bak_"):
+        if p.name.startswith(".peaktome_bak_"):
             raise BackupIntegrityError("simulated interrupted backup")
         return real_verify(p)
 
@@ -393,7 +393,7 @@ def test_12_backup_interruption_leaves_no_partial_file(tmp_path, monkeypatch):
 
     assert not out_file.exists()
     assert not backup_meta_path(out_file).exists()
-    assert list((tmp_path / "out").glob(".videokb_bak_*")) == []
+    assert list((tmp_path / "out").glob(".peaktome_bak_*")) == []
 
 
 # 13. Restore Journal 崩溃/断电恢复（强制约束 #1）：未完成事务优先安全回滚
@@ -407,8 +407,8 @@ def test_13_restore_journal_crash_recovery_rolls_back_incomplete_restore(tmp_pat
     target_bak = backup_database(db_path)
 
     # 模拟进程在 swapped_new 阶段突然崩溃：旧库被移至 prev_db，staged_db 已替换至线上库（不再存在），线上库未校验，Journal 残留
-    prev_db = tmp_path / ".videokb_prev_crash.db"
-    staged_db = tmp_path / ".videokb_restore_crash.tmp.db"
+    prev_db = tmp_path / ".peaktome_prev_crash.db"
+    staged_db = tmp_path / ".peaktome_restore_crash.tmp.db"
     os.replace(orig_bak.backup_path, prev_db)
     db_path.write_bytes(b"UNVERIFIED_PARTIAL_AFTER_CRASH")
 
@@ -426,8 +426,8 @@ def test_13_restore_journal_crash_recovery_rolls_back_incomplete_restore(tmp_pat
                 "original_db_was_healthy": True,
                 "original_item_count": 2,
                 "prev_db": str(prev_db),
-                "prev_wal": str(tmp_path / ".videokb_prev_crash.db-wal"),
-                "prev_shm": str(tmp_path / ".videokb_prev_crash.db-shm"),
+                "prev_wal": str(tmp_path / ".peaktome_prev_crash.db-wal"),
+                "prev_shm": str(tmp_path / ".peaktome_prev_crash.db-shm"),
                 "staged_db": str(staged_db),
             }
         ),
@@ -443,7 +443,7 @@ def test_13_restore_journal_crash_recovery_rolls_back_incomplete_restore(tmp_pat
     assert _read_ids(db_path) == ["orig1", "orig2"]
 
     # (b) 再次模拟 moved_old 阶段崩溃，随后直接执行 restore_database -> 先回滚旧库并保留为 safety backup，再完成新恢复
-    prev_db2 = tmp_path / ".videokb_prev_crash2.db"
+    prev_db2 = tmp_path / ".peaktome_prev_crash2.db"
     os.replace(db_path, prev_db2)
     jpath.write_text(
         json.dumps(
@@ -508,7 +508,7 @@ def test_14_restore_exclusivity_lock_and_busy_probe(tmp_path):
 
 # 15. DB 与 .meta.json 独立提交语义（强制约束 #3）：元数据失败报错但保留已验证 .db 且仍可校验/恢复
 def test_15_db_and_metadata_commit_semantics(tmp_path, monkeypatch):
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["m1", "m2"])
@@ -543,7 +543,7 @@ def test_15_db_and_metadata_commit_semantics(tmp_path, monkeypatch):
 
 # 16. CLI backup / verify-backup / restore（无 --yes 预检，有 --yes 正式恢复）
 def test_16_cli_backup_verify_restore_dry_run_and_confirm(tmp_path, monkeypatch, capsys):
-    import videokb.ui.cli as cli_mod
+    import peaktome.cli as cli_mod
 
     cfg = Config(
         data_dir=tmp_path,

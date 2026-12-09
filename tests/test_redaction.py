@@ -7,9 +7,9 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from videokb.config import Config
-from videokb.doctor import format_doctor_json, run_doctor
-from videokb.utils.log import redact_secrets
+from peaktome.config import Config
+from peaktome.doctor import format_doctor_json, run_doctor
+from peaktome.utils.log import redact_secrets
 
 
 def _fake_secrets() -> dict[str, str]:
@@ -134,7 +134,7 @@ def test_f07_doctor_json_never_leaks_url_creds_or_error_tokens(tmp_path, monkeyp
     cfg.db_path.write_bytes(b"not-a-valid-sqlite-header")
 
     # 模拟 SQLite 报错里携带 Bearer / 引号密钥
-    import videokb.doctor as doctor_mod
+    import peaktome.doctor as doctor_mod
 
     def _boom_open(_p):
         raise sqlite3.DatabaseError(f'Authorization: Bearer {s["bearer"]} "api_key": "{s["github_pat"]}"')

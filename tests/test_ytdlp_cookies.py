@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from videokb.config import Config, load_config
-from videokb.doctor import format_doctor_json, format_doctor_text, run_doctor
-from videokb.media import ytdlp
-from videokb.pipeline import run_add
-from videokb.utils.log import redact_secrets
+from peaktome.config import Config, load_config
+from peaktome.doctor import format_doctor_json, format_doctor_text, run_doctor
+from peaktome.media import ytdlp
+from peaktome.pipeline import run_add
+from peaktome.utils.log import redact_secrets
 
 
 class _RecordingYDL:
@@ -230,7 +230,7 @@ def test_doctor_ytdlp_cookie_checks_are_readonly_and_never_leak_content_or_path(
 
 def test_ytdlp_download_error_wrapped_redacted_and_does_not_swallow_bugs(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from videokb.media.ytdlp import MediaDownloadError
+    from peaktome.media.ytdlp import MediaDownloadError
 
     monkeypatch.delenv("YTDLP_COOKIES_FROM_BROWSER", raising=False)
     monkeypatch.delenv("YTDLP_COOKIEFILE", raising=False)

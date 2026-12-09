@@ -1,4 +1,4 @@
-"""Goal 3 子批次 B：videokb watch 剪贴板监听、双重去重、错误隔离与 CLI 单元测试。"""
+"""Goal 3 子批次 B：peaktome watch 剪贴板监听、双重去重、错误隔离与 CLI 单元测试。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,11 +6,11 @@ from typing import Any
 
 import pytest
 
-from videokb.config import Config
-from videokb.media.ytdlp import MediaDownloadError
-from videokb.storage import init_db, upsert_item
-from videokb.ui import cli
-from videokb.watch import MSG_STARTED, run_watch
+from peaktome.config import Config
+from peaktome.media.ytdlp import MediaDownloadError
+from peaktome.storage import init_db, upsert_item
+from peaktome import cli
+from peaktome.watch import MSG_STARTED, run_watch
 
 
 def _cfg(tmp_path: Path) -> Config:
@@ -87,8 +87,8 @@ def test_watch_ignores_initial_clipboard_and_processes_new_share_text(tmp_path):
         "dry_run": 0,
     }
     assert notifications == [
-        ("KnowReel", MSG_STARTED, True),
-        ("KnowReel", "KnowReel 笔记已生成：《DeepSeek Super Agent 解析》", True),
+        ("PeakTome", MSG_STARTED, True),
+        ("PeakTome", "PeakTome 笔记已生成：《DeepSeek Super Agent 解析》", True),
     ]
 
 
@@ -177,11 +177,11 @@ def test_watch_error_isolation_continues_listening_after_failure(tmp_path):
     assert stats["failed"] == 1
     assert stats["processed"] == 1
     # 失败通知必须脱敏且未中断后续监听
-    fail_notifs = [m for m in notifications if m.startswith("KnowReel 处理失败：")]
+    fail_notifs = [m for m in notifications if m.startswith("PeakTome 处理失败：")]
     assert len(fail_notifs) == 1
     assert "abcdef1234567890abcd" not in fail_notifs[0]
     assert "***" in fail_notifs[0]
-    assert "KnowReel 笔记已生成：《第二条成功》" in notifications
+    assert "PeakTome 笔记已生成：《第二条成功》" in notifications
 
 
 def test_watch_dry_run_and_keyboard_interrupt_graceful_exit(tmp_path):

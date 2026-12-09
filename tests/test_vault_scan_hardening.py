@@ -11,21 +11,21 @@ from pathlib import Path
 
 import pytest
 
-import videokb.knowledge.obsidian as obsidian_mod
-from videokb.ai.moc import collect_topic_notes
-from videokb.config import Config
-from videokb.knowledge.obsidian import (
+import peaktome.knowledge.obsidian as obsidian_mod
+from peaktome.ai.moc import collect_topic_notes
+from peaktome.config import Config
+from peaktome.knowledge.obsidian import (
     AI_END,
     AI_START,
     build_identity_map,
     write_note_safely,
 )
-from videokb.knowledge.vault_scan import (
+from peaktome.knowledge.vault_scan import (
     is_symlink_or_junction,
     iter_vault_markdown_files,
     validate_vault_note_target,
 )
-from videokb.pipeline import (
+from peaktome.pipeline import (
     MocWriteSkippedError,
     _analyze_pending,
     run_moc,
@@ -33,7 +33,7 @@ from videokb.pipeline import (
     run_selftest,
     run_show,
 )
-from videokb.storage.db import init_db, upsert_item
+from peaktome.storage.db import init_db, upsert_item
 
 
 class _MockProvider:
@@ -566,7 +566,7 @@ def test_write_note_safely_rejects_symlink_and_hidden_vault_target(tmp_path, mon
     res_parent_sym = write_note_safely(sym_dir_note, fm, "新正文", vault_dir=vault)
     assert res_parent_sym == "skipped_unsafe_path"
     assert not sym_dir.exists()
-    assert list(tmp_path.rglob(".videokb_tmp_*")) == []
+    assert list(tmp_path.rglob(".peaktome_tmp_*")) == []
 
 
 def test_write_note_safely_requires_vault_dir_before_any_filesystem_write(tmp_path, monkeypatch):
@@ -615,7 +615,7 @@ def test_write_note_safely_requires_vault_dir_before_any_filesystem_write(tmp_pa
     assert not new_target.exists()
     assert not new_target.parent.exists()
     assert existing_target.read_text(encoding="utf-8") == existing_sentinel
-    assert list(tmp_path.rglob(".videokb_tmp_*")) == []
+    assert list(tmp_path.rglob(".peaktome_tmp_*")) == []
 
 
 def test_write_note_safely_creates_nested_nonexistent_target_and_protects_lifecycle(tmp_path):
@@ -684,7 +684,7 @@ def test_write_note_safely_windows_ntfs_junction_parent_rejected(tmp_path):
         )
         assert res_upd == "skipped_unsafe_path"
         assert existing_ext.read_text(encoding="utf-8") == sentinel
-        assert list(outside.glob(".videokb_tmp_*")) == []
+        assert list(outside.glob(".peaktome_tmp_*")) == []
     finally:
         subprocess.run(["cmd", "/c", "rmdir", str(junction_dir)], capture_output=True, check=False)
 
@@ -715,7 +715,7 @@ def test_write_note_safely_real_os_symlinks_rejected(tmp_path):
     res_dir = write_note_safely(dir_link / "via_dir_link.md", fm, "写入尝试", vault_dir=vault)
     assert res_dir == "skipped_unsafe_path"
     assert not (outside / "via_dir_link.md").exists()
-    assert list(outside.glob(".videokb_tmp_*")) == []
+    assert list(outside.glob(".peaktome_tmp_*")) == []
 
 
 def test_run_selftest_passes_with_mandatory_vault_dir():

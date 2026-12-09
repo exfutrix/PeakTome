@@ -1,10 +1,10 @@
 import pytest
 
-from videokb.adapters import get_adapter
-from videokb.adapters.douyin import DouyinAdapter, parse_douyin_filename
-from videokb.adapters.youtube import YouTubeAdapter
-from videokb.adapters.bilibili import BilibiliAdapter
-from videokb.models import Platform
+from peaktome.adapters import get_adapter
+from peaktome.adapters.douyin import DouyinAdapter, parse_douyin_filename
+from peaktome.adapters.youtube import YouTubeAdapter
+from peaktome.adapters.bilibili import BilibiliAdapter
+from peaktome.models import Platform
 
 
 def test_youtube_extract_id():
@@ -58,7 +58,7 @@ def test_ytdlp_info_to_record():
 
 
 def test_douyin_collect_default_dir(monkeypatch, tmp_path):
-    from videokb.adapters.douyin import DouyinAdapter
+    from peaktome.adapters.douyin import DouyinAdapter
     dl = tmp_path / "Volume"
     dl.mkdir()
     (dl / "2026-01-01 10.00.00-视频-作者-标题_7000000000000000001.mp4").write_bytes(b"x")
@@ -68,7 +68,7 @@ def test_douyin_collect_default_dir(monkeypatch, tmp_path):
 
 
 def test_douyin_collect_explicit_source(tmp_path):
-    from videokb.adapters.douyin import DouyinAdapter
+    from peaktome.adapters.douyin import DouyinAdapter
     dl = tmp_path / "custom"
     dl.mkdir()
     (dl / "2026-01-01 10.00.00-视频-作者-标题_7000000000000000001.mp4").write_bytes(b"x")
@@ -77,40 +77,40 @@ def test_douyin_collect_explicit_source(tmp_path):
 
 
 def test_youtube_bilibili_collect_none_safe():
-    from videokb.adapters.bilibili import BilibiliAdapter
-    from videokb.adapters.youtube import YouTubeAdapter
+    from peaktome.adapters.bilibili import BilibiliAdapter
+    from peaktome.adapters.youtube import YouTubeAdapter
     assert YouTubeAdapter().collect(None) == []
     assert BilibiliAdapter().collect(None) == []
 
 
 def test_douyin_collect_url_raises():
     import pytest
-    from videokb.adapters.douyin import DouyinAdapter
+    from peaktome.adapters.douyin import DouyinAdapter
     with pytest.raises(ValueError, match="暂不支持 URL"):
         DouyinAdapter().collect("https://www.douyin.com/video/7000000000000000001")
 
 
 def test_douyin_collect_non_douyin_url_raises():
     import pytest
-    from videokb.adapters.douyin import DouyinAdapter
+    from peaktome.adapters.douyin import DouyinAdapter
     with pytest.raises(ValueError):
         DouyinAdapter().collect("https://www.youtube.com/watch?v=abc")
 
 
 def test_douyin_collect_nonexistent_dir(tmp_path):
-    from videokb.adapters.douyin import DouyinAdapter
+    from peaktome.adapters.douyin import DouyinAdapter
     assert DouyinAdapter().collect(str(tmp_path / "nope")) == []
 
 
 def test_douyin_collect_empty_input(monkeypatch, tmp_path):
-    from videokb.adapters.douyin import DouyinAdapter
+    from peaktome.adapters.douyin import DouyinAdapter
     monkeypatch.setenv("TIKTOK_DOWNLOAD_DIR", str(tmp_path / "empty"))
     assert DouyinAdapter().collect(None) == []
 
 
 def test_wave0e_f21_playlist_flat_metadata_url_empty_id_and_duration(monkeypatch):
     """Wave 0-E (F-21): flat=True 播放列表 URL 兜底、空 ID 过滤及异常 duration 安全解析。"""
-    from videokb.media import ytdlp
+    from peaktome.media import ytdlp
 
     yt_payload = {
         "entries": [

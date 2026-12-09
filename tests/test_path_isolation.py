@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from videokb.media import ytdlp
-from videokb.models import Platform, VideoRecord
-from videokb.transcription.strategy import obtain_transcript
-from videokb.utils.paths import (
+from peaktome.media import ytdlp
+from peaktome.models import Platform, VideoRecord
+from peaktome.transcription.strategy import obtain_transcript
+from peaktome.utils.paths import (
     ensure_within_dir,
     platform_scoped_dir,
     safe_identity_stem,

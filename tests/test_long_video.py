@@ -10,19 +10,19 @@ from typing import Any
 
 import pytest
 
-from videokb.ai.checkpoint import (
+from peaktome.ai.checkpoint import (
     CheckpointIOError,
     checkpoint_path,
     load_checkpoint,
 )
-from videokb.ai.chunking import (
+from peaktome.ai.chunking import (
     SrtBlock,
     chunk_transcript,
     estimate_tokens,
     parse_srt_blocks,
     split_oversized_block,
 )
-from videokb.ai.notes import (
+from peaktome.ai.notes import (
     BudgetConfigurationError,
     CostLimitExceededError,
     LongTranscriptAnalysisError,
@@ -31,16 +31,16 @@ from videokb.ai.notes import (
     compute_metadata_hash,
     generate_note,
 )
-from videokb.ai.prompts import (
+from peaktome.ai.prompts import (
     CHUNK_EXTRACT_SYSTEM_PROMPT,
     REDUCE_FINAL_SYSTEM_PROMPT,
     REDUCE_INTERMEDIATE_SYSTEM_PROMPT,
     SINGLE_VIDEO_SYSTEM_PROMPT,
 )
-from videokb.config import Config
-from videokb.models import Platform, VideoRecord
-from videokb.pipeline import run_incremental, run_retry
-from videokb.providers.base import (
+from peaktome.config import Config
+from peaktome.models import Platform, VideoRecord
+from peaktome.pipeline import run_incremental, run_retry
+from peaktome.providers.base import (
     ProviderAuthError,
     ProviderBadRequestError,
     ProviderRateLimitError,
@@ -48,8 +48,8 @@ from videokb.providers.base import (
     ProviderTimeoutError,
     ProviderTransientError,
 )
-from videokb.providers.openai_compat import OpenAICompatProvider
-from videokb.storage import init_db, upsert_item
+from peaktome.providers.openai_compat import OpenAICompatProvider
+from peaktome.storage import init_db, upsert_item
 
 
 def _make_srt_block(idx: int, sec_start: int, sec_end: int, text: str) -> str:
@@ -107,7 +107,7 @@ def _final_note_json(tag: str = "长视频", notes: str = "汇总后的完整结
         "tags": ["RAG", tag],
         "one_line_takeaway": "完整覆盖全片的结论",
         "core_points": ["观点1 [00:10 #1]", "观点2 [10:00 #60]"],
-        "actionable_steps_or_code": "python -m videokb selftest",
+        "actionable_steps_or_code": "python -m peaktome selftest",
         "structured_notes": notes,
         "further_study": ["深入研究问题1"],
     }
@@ -599,7 +599,7 @@ def test_16_checkpoint_fingerprint_invalidation_and_identity_collision_safety(tm
 
 # 17. Checkpoint 损坏 JSON 自愈 + SQLite commit 后清理失败不影响 done
 def test_17_checkpoint_corrupt_json_and_cleanup_failure(tmp_path, monkeypatch):
-    import videokb.pipeline as pl
+    import peaktome.pipeline as pl
 
     # (a) 损坏 JSON 自动重建不崩溃
     srt = _make_srt(6, chars_per_block=120)
@@ -710,7 +710,7 @@ def test_20_response_format_included_in_visible_budget():
 
 # 21. Checkpoint 前置初始化失败（磁盘满/无权限）严格 0 次 LLM 调用
 def test_21_checkpoint_preflight_init_failure_zero_llm_calls(tmp_path, monkeypatch):
-    import videokb.ai.checkpoint as cp_mod
+    import peaktome.ai.checkpoint as cp_mod
 
     srt = _make_srt(6, chars_per_block=120)
     cfg = LongVideoConfig(direct_max_chars=250, chunk_max_chars=420, overlap_blocks=0)
@@ -854,7 +854,7 @@ def test_24_reduce_cost_math_15_and_16_chunks():
 
 # 25. SQLite commit 失败 + 故障间隙人工编辑 + 默认 incremental 保护 + --update-ai-zone 0调用恢复 & manual_lock 保护
 def test_25_sqlite_commit_failure_human_edit_protection_and_recovery_e2e(tmp_path, monkeypatch):
-    import videokb.pipeline as pl
+    import peaktome.pipeline as pl
 
     cfg = _cfg(tmp_path, note_direct_max_chars=250, note_chunk_max_chars=420)
     srt_path = cfg.archive_dir / "transcripts" / "commitfail.srt"
@@ -1065,7 +1065,7 @@ def test_26_wave0a_map_reduce_and_checkpoint_validation(tmp_path):
 
 # 27. Wave 0-D (F-12)：VTT 元数据过滤、密度判断、长视频分块与可验证时间戳深链接
 def test_27_wave0d_vtt_metadata_filtering_density_chunking_and_deeplinks():
-    from videokb.pipeline import _check_transcript_density
+    from peaktome.pipeline import _check_transcript_density
 
     # 1) 含多行 WEBVTT 头、NOTE、STYLE、REGION、行内时间戳与 <c> 标签的短 VTT：
     #    元数据绝不能拉高口播字数导致误判为高密度（needs_visual 必须为 True）

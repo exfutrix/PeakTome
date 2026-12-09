@@ -1,4 +1,4 @@
-"""Stage 1 Early C.1：videokb doctor 只读诊断命令单元测试与子进程测试。"""
+"""Stage 1 Early C.1：peaktome doctor 只读诊断命令单元测试与子进程测试。"""
 from __future__ import annotations
 
 import json
@@ -11,15 +11,15 @@ from pathlib import Path
 
 import pytest
 
-from videokb.config import Config
-from videokb.doctor import (
+from peaktome.config import Config
+from peaktome.doctor import (
     DOCTOR_SCHEMA_VERSION,
     format_doctor_json,
     format_doctor_text,
     run_doctor,
 )
-from videokb.storage.backup import restore_journal_path
-from videokb.storage.db import init_db, upsert_item
+from peaktome.storage.backup import restore_journal_path
+from peaktome.storage.db import init_db, upsert_item
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _SRC_DIR = _PROJECT_ROOT / "src"
@@ -432,12 +432,12 @@ def test_doctor_never_leaks_secrets_in_text_or_json(tmp_path):
 
 def _run_cli_doctor(cwd: Path, env_overrides: dict[str, str], extra_args: list[str] | None = None) -> subprocess.CompletedProcess:
     env = os.environ.copy()
-    # 清理可能从宿主继承的 VideoKB 配置变量，确保完全隔离
+    # 清理可能从宿主继承的 PeakTome 配置变量，确保完全隔离
     for k in (
-        "VIDEOKB_DATA_DIR", "DOUYIN_KB_ROOT",
-        "VIDEOKB_ARCHIVE_DIR", "DOUYIN_ARCHIVE_DIR",
-        "VIDEOKB_VAULT_DIR", "OBSIDIAN_VAULT_DIR",
-        "VIDEOKB_DB_PATH", "SYNC_DB_PATH",
+        "PEAKTOME_DATA_DIR", "DOUYIN_KB_ROOT",
+        "PEAKTOME_ARCHIVE_DIR", "DOUYIN_ARCHIVE_DIR",
+        "PEAKTOME_VAULT_DIR", "OBSIDIAN_VAULT_DIR",
+        "PEAKTOME_DB_PATH", "SYNC_DB_PATH",
         "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "MOC_LLM_MODEL", "AI_PROVIDER",
     ):
         env.pop(k, None)
@@ -445,17 +445,17 @@ def _run_cli_doctor(cwd: Path, env_overrides: dict[str, str], extra_args: list[s
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env.update(env_overrides)
-    cmd = [sys.executable, "-m", "videokb", "doctor", *(extra_args or [])]
+    cmd = [sys.executable, "-m", "peaktome", "doctor", *(extra_args or [])]
     return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", timeout=30)
 
 
 def test_doctor_cli_subprocess_json_schema_and_exit_codes(tmp_path):
     cfg, env_file = _make_healthy_env(tmp_path)
     base_env = {
-        "VIDEOKB_DATA_DIR": str(cfg.data_dir),
-        "VIDEOKB_ARCHIVE_DIR": str(cfg.archive_dir),
-        "VIDEOKB_VAULT_DIR": str(cfg.vault_dir),
-        "VIDEOKB_DB_PATH": str(cfg.db_path),
+        "PEAKTOME_DATA_DIR": str(cfg.data_dir),
+        "PEAKTOME_ARCHIVE_DIR": str(cfg.archive_dir),
+        "PEAKTOME_VAULT_DIR": str(cfg.vault_dir),
+        "PEAKTOME_DB_PATH": str(cfg.db_path),
     }
 
     # 1) PASS -> exit_code 0 + 稳定 JSON 结构
@@ -479,7 +479,7 @@ def test_doctor_cli_subprocess_json_schema_and_exit_codes(tmp_path):
     # 文本输出同样正常退出 0 且不泄露 API Key
     proc_txt = _run_cli_doctor(tmp_path, base_env)
     assert proc_txt.returncode == 0
-    assert "KnowReel Doctor" in proc_txt.stdout
+    assert "PeakTome Doctor" in proc_txt.stdout
     assert "LLM_API_KEY: configured" in proc_txt.stdout
     assert _fake_api_key() not in proc_txt.stdout
 
@@ -507,10 +507,10 @@ def test_wave0b_broken_env_doctor_degraded_and_selftest_reachable(tmp_path, monk
     """Wave 0-B (NEW-P1-03): 非 UTF-8 / 不可读 / 目录型 .env 时 doctor 降级报告 FAIL，selftest 仍可达，且绝不修改 .env。"""
     cfg, env_file = _make_healthy_env(tmp_path)
     base_env = {
-        "VIDEOKB_DATA_DIR": str(cfg.data_dir),
-        "VIDEOKB_ARCHIVE_DIR": str(cfg.archive_dir),
-        "VIDEOKB_VAULT_DIR": str(cfg.vault_dir),
-        "VIDEOKB_DB_PATH": str(cfg.db_path),
+        "PEAKTOME_DATA_DIR": str(cfg.data_dir),
+        "PEAKTOME_ARCHIVE_DIR": str(cfg.archive_dir),
+        "PEAKTOME_VAULT_DIR": str(cfg.vault_dir),
+        "PEAKTOME_DB_PATH": str(cfg.db_path),
     }
 
     # 1) 非 UTF-8 (GBK) .env（含敏感字面量，严禁泄露且严禁被改写）
@@ -545,7 +545,7 @@ def test_wave0b_broken_env_doctor_degraded_and_selftest_reachable(tmp_path, monk
     env_st["PYTHONUTF8"] = "1"
     env_st["PYTHONIOENCODING"] = "utf-8"
     proc_st = subprocess.run(
-        [sys.executable, "-m", "videokb", "selftest"],
+        [sys.executable, "-m", "peaktome", "selftest"],
         cwd=str(tmp_path),
         env=env_st,
         capture_output=True,

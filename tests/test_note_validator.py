@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from videokb.knowledge import (
+from peaktome.knowledge import (
     AI_END,
     AI_START,
     validate_note_file,
@@ -545,7 +545,7 @@ def test_managed_only_vs_strict_all_on_mixed_vault(tmp_path):
     vault = tmp_path / "mixed_vault"
     vault.mkdir()
 
-    # 1) 正常 VideoKB 托管笔记
+    # 1) 正常 PeakTome 托管笔记
     managed_ok = vault / "managed_ok.md"
     managed_ok.write_text(_valid_note_md(platform="youtube", platform_id="yt_1"), encoding="utf-8")
 
@@ -553,18 +553,18 @@ def test_managed_only_vs_strict_all_on_mixed_vault(tmp_path):
     manual_plain = vault / "manual_plain.md"
     manual_plain.write_text("# 个人读书笔记\n\n纯手工记录，不含任何同步标记。\n", encoding="utf-8")
 
-    # 3) 普通手工笔记（含普通 frontmatter 与 manual_lock: true，但无 VideoKB 身份）
+    # 3) 普通手工笔记（含普通 frontmatter 与 manual_lock: true，但无 PeakTome 身份）
     manual_with_lock = vault / "manual_with_lock.md"
     manual_with_lock.write_text(
         "---\ntitle: 日记\ntags: [日常]\nmanual_lock: true\n---\n\n# 今天复盘\n",
         encoding="utf-8",
     )
 
-    # 4) 普通技术笔记（仅含非 VideoKB 的 platform: linux，不含 platform_id）
+    # 4) 普通技术笔记（仅含非 PeakTome 的 platform: linux，不含 platform_id）
     manual_tech = vault / "manual_tech.md"
     manual_tech.write_text("---\ntitle: Linux\nplatform: linux\n---\n\n笔记正文\n", encoding="utf-8")
 
-    # 5) 普通模板（损坏 YAML 但不含任何 VideoKB 身份）
+    # 5) 普通模板（损坏 YAML 但不含任何 PeakTome 身份）
     manual_tpl = vault / "manual_tpl.md"
     manual_tpl.write_text('---\ntitle: "模板草稿\n---\n\n内容\n', encoding="utf-8")
 
@@ -623,7 +623,7 @@ def test_manual_lock_missing_vs_malformed_ai_sync_and_readonly(tmp_path):
     vault = tmp_path / "lock_vault"
     vault.mkdir()
 
-    # 1) 有效 VideoKB 身份 + manual_lock: true + 缺少 AI-SYNC 标记 -> 降级 warning，不报 error
+    # 1) 有效 PeakTome 身份 + manual_lock: true + 缺少 AI-SYNC 标记 -> 降级 warning，不报 error
     locked_no_markers = vault / "locked_no_markers.md"
     raw_locked = (
         "---\n"
@@ -641,7 +641,7 @@ def test_manual_lock_missing_vs_malformed_ai_sync_and_readonly(tmp_path):
     assert locked_str_res.errors == ()
     assert [w.code for w in locked_str_res.warnings] == ["ai_sync_markers_missing"]
 
-    # 2) 有效 VideoKB 身份 + manual_lock: true + 畸形 AI-SYNC 标记 -> 仍报 error
+    # 2) 有效 PeakTome 身份 + manual_lock: true + 畸形 AI-SYNC 标记 -> 仍报 error
     locked_bad_markers = vault / "locked_bad_markers.md"
     raw_bad = (
         "---\n"
@@ -653,7 +653,7 @@ def test_manual_lock_missing_vs_malformed_ai_sync_and_readonly(tmp_path):
     )
     locked_bad_markers.write_text(raw_bad, encoding="utf-8")
 
-    # 3) 有效 VideoKB 身份 + manual_lock: true + 字段类型错误 -> 仍报 error
+    # 3) 有效 PeakTome 身份 + manual_lock: true + 字段类型错误 -> 仍报 error
     locked_bad_type = vault / "locked_bad_type.md"
     locked_bad_type.write_text(
         "---\nplatform: youtube\nplatform_id: vid_lock_3\nmanual_lock: true\ntags: 123\n---\n\n正文\n",

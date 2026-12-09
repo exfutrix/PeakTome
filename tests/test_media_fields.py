@@ -4,13 +4,13 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from videokb.adapters.douyin import DouyinAdapter
-from videokb.adapters.youtube import YouTubeAdapter
-from videokb.config import Config
-from videokb.media import ytdlp
-from videokb.models import Platform, VideoRecord
-from videokb.pipeline import run_incremental, run_retry
-from videokb.storage import (
+from peaktome.adapters.douyin import DouyinAdapter
+from peaktome.adapters.youtube import YouTubeAdapter
+from peaktome.config import Config
+from peaktome.media import ytdlp
+from peaktome.models import Platform, VideoRecord
+from peaktome.pipeline import run_incremental, run_retry
+from peaktome.storage import (
     detect_misplaced_audio_paths,
     init_db,
     migrate_old_videos,

@@ -1,4 +1,4 @@
-from videokb.knowledge import has_manual_lock, sanitize_filename, write_note_safely
+from peaktome.knowledge import has_manual_lock, sanitize_filename, write_note_safely
 
 FM = {
     "platform": "youtube",
@@ -52,7 +52,7 @@ def test_write_created_then_lock(tmp_path):
 
 def test_ai_zone_preserves_special_chars(tmp_path):
     import re
-    win_path = "D:" + "\\" + "Projects" + "\\" + "VideoKB"  # 构造 Windows 路径，避免源码字面量
+    win_path = "D:" + "\\" + "Projects" + "\\" + "PeakTome"  # 构造 Windows 路径，避免源码字面量
     content = (
         r"反斜杠 \1 反向引用" + "\n"
         r"命名组 \g<1>" + "\n"
@@ -83,7 +83,7 @@ def test_ai_zone_empty_content(tmp_path):
 
 
 def test_parse_frontmatter_identity():
-    from videokb.knowledge import parse_frontmatter_identity
+    from peaktome.knowledge import parse_frontmatter_identity
     assert parse_frontmatter_identity("---\nplatform: youtube\nplatform_id: abc\n---\n") == ("youtube", "abc")
     assert parse_frontmatter_identity('---\ndouyin_id: "123"\n---\n') == ("douyin", "123")
     assert parse_frontmatter_identity("---\ntitle: x\n---\n") == ("", "")
@@ -91,7 +91,7 @@ def test_parse_frontmatter_identity():
 
 
 def test_build_identity_map(tmp_path):
-    from videokb.knowledge import build_identity_map
+    from peaktome.knowledge import build_identity_map
     (tmp_path / "a.md").write_text("---\nplatform: youtube\nplatform_id: v1\n---\n", encoding="utf-8")
     (tmp_path / "b.md").write_text("---\nplatform: youtube\nplatform_id: v2\n---\n", encoding="utf-8")
     (tmp_path / "c.md").write_text("无 frontmatter", encoding="utf-8")
@@ -104,7 +104,7 @@ def test_build_identity_map(tmp_path):
 # ---- Batch 3-B：YAML 安全序列化（写入—读取闭环）----
 
 def _write_note(tmp_path, title, tags, **extra):
-    from videokb.knowledge import write_note_safely
+    from peaktome.knowledge import write_note_safely
     p = tmp_path / "n.md"
     fm = {"platform": "youtube", "platform_id": "abc", "title": title, "tags": tags}
     fm.update(extra)
@@ -113,7 +113,7 @@ def _write_note(tmp_path, title, tags, **extra):
 
 
 def test_fm_chinese_title_roundtrip(tmp_path):
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.knowledge import parse_frontmatter
     p = _write_note(tmp_path, "学习笔记", ["RAG"])
     fm = parse_frontmatter(p.read_text(encoding="utf-8"))
     assert fm["title"] == "学习笔记"
@@ -121,22 +121,22 @@ def test_fm_chinese_title_roundtrip(tmp_path):
 
 
 def test_fm_title_with_quotes(tmp_path):
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.knowledge import parse_frontmatter
     title = "他说\"你好\"和'世界'"
     p = _write_note(tmp_path, title, [])
     assert parse_frontmatter(p.read_text(encoding="utf-8"))["title"] == title
 
 
 def test_fm_title_with_backslash_and_path(tmp_path):
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.knowledge import parse_frontmatter
     BS = chr(92)  # 反斜杠
-    title = f"路径 D:{BS}Projects{BS}VideoKB"
+    title = f"路径 D:{BS}Projects{BS}PeakTome"
     p = _write_note(tmp_path, title, [])
     assert parse_frontmatter(p.read_text(encoding="utf-8"))["title"] == title
 
 
 def test_fm_title_with_newline(tmp_path):
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.knowledge import parse_frontmatter
     title = "第一行\n第二行"
     p = _write_note(tmp_path, title, [])
     text = p.read_text(encoding="utf-8")
@@ -148,14 +148,14 @@ def test_fm_title_with_newline(tmp_path):
 
 
 def test_fm_title_with_special_chars(tmp_path):
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.knowledge import parse_frontmatter
     title = "标题: 含冒号 #含井号 &含and *星号 @at"
     p = _write_note(tmp_path, title, [])
     assert parse_frontmatter(p.read_text(encoding="utf-8"))["title"] == title
 
 
 def test_fm_tags_numeric_strings(tmp_path):
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.knowledge import parse_frontmatter
     p = _write_note(tmp_path, "T", ["123", "456"])
     tags = parse_frontmatter(p.read_text(encoding="utf-8"))["tags"]
     assert tags == ["123", "456"]
@@ -163,7 +163,7 @@ def test_fm_tags_numeric_strings(tmp_path):
 
 
 def test_fm_tags_bool_null_strings(tmp_path):
-    from videokb.knowledge import parse_frontmatter
+    from peaktome.knowledge import parse_frontmatter
     p = _write_note(tmp_path, "T", ["true", "false", "null"])
     tags = parse_frontmatter(p.read_text(encoding="utf-8"))["tags"]
     assert tags == ["true", "false", "null"]
@@ -171,13 +171,13 @@ def test_fm_tags_bool_null_strings(tmp_path):
 
 
 def test_fm_platform_identity_new_format(tmp_path):
-    from videokb.knowledge import parse_frontmatter_identity
+    from peaktome.knowledge import parse_frontmatter_identity
     p = _write_note(tmp_path, "T", [])
     assert parse_frontmatter_identity(p.read_text(encoding="utf-8")) == ("youtube", "abc")
 
 
 def test_fm_manual_lock_new_format(tmp_path):
-    from videokb.knowledge import has_manual_lock
+    from peaktome.knowledge import has_manual_lock
     p = _write_note(tmp_path, "T", [])
     text = p.read_text(encoding="utf-8")
     assert has_manual_lock(text) is False
@@ -186,13 +186,13 @@ def test_fm_manual_lock_new_format(tmp_path):
 
 
 def test_fm_legacy_douyin_id(tmp_path):
-    from videokb.knowledge import parse_frontmatter_identity
+    from peaktome.knowledge import parse_frontmatter_identity
     text = '---\ndouyin_id: "7000000000000000002"\ntitle: "T"\nmanual_lock: false\n---\n'
     assert parse_frontmatter_identity(text) == ("douyin", "7000000000000000002")
 
 
 def test_fm_ai_zone_update_preserves_frontmatter(tmp_path):
-    from videokb.knowledge import parse_frontmatter, write_note_safely
+    from peaktome.knowledge import parse_frontmatter, write_note_safely
     p = tmp_path / "n.md"
     fm = {"platform": "youtube", "platform_id": "abc", "title": "原始标题", "tags": ["RAG"]}
     assert write_note_safely(p, fm, "第一版", vault_dir=tmp_path) == "created"
@@ -204,7 +204,7 @@ def test_fm_ai_zone_update_preserves_frontmatter(tmp_path):
 
 
 def test_fm_user_content_not_overwritten(tmp_path):
-    from videokb.knowledge import write_note_safely
+    from peaktome.knowledge import write_note_safely
     p = tmp_path / "n.md"
     fm = {"platform": "youtube", "platform_id": "abc", "title": "T", "tags": []}
     write_note_safely(p, fm, "第一版", vault_dir=tmp_path)
@@ -218,7 +218,7 @@ def test_fm_user_content_not_overwritten(tmp_path):
 # ---- Goal 2 子批次 A：Obsidian YAML 标签确定性清洗 ----
 
 def test_sanitize_obsidian_tags_rules():
-    from videokb.knowledge import sanitize_obsidian_tag, sanitize_obsidian_tags
+    from peaktome.knowledge import sanitize_obsidian_tag, sanitize_obsidian_tags
 
     assert sanitize_obsidian_tag("Super Agent") == "Super-Agent"
     assert sanitize_obsidian_tag("  ##AI  编程  ") == "AI-编程"
@@ -245,7 +245,7 @@ def test_sanitize_obsidian_tags_rules():
 
 
 def test_write_note_safely_sanitizes_frontmatter_tags(tmp_path):
-    from videokb.knowledge import parse_frontmatter, write_note_safely
+    from peaktome.knowledge import parse_frontmatter, write_note_safely
 
     p = tmp_path / "tags_clean.md"
     fm = {

@@ -1,4 +1,4 @@
-from videokb.storage import init_db, upsert_item
+from peaktome.storage import init_db, upsert_item
 
 
 def test_upsert_item_idempotent(tmp_path):

@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from videokb.config import Config
-from videokb.knowledge.obsidian import (
+from peaktome.config import Config
+from peaktome.knowledge.obsidian import (
     AI_END,
     AI_START,
     _atomic_write,
@@ -19,8 +19,8 @@ from videokb.knowledge.obsidian import (
     sanitize_filename,
     write_note_safely,
 )
-from videokb.pipeline import MocWriteSkippedError, run_moc
-from videokb.utils.paths import (
+from peaktome.pipeline import MocWriteSkippedError, run_moc
+from peaktome.utils.paths import (
     is_windows_reserved_name,
     safe_identity_stem,
     safe_legacy_flat_path,
@@ -347,7 +347,7 @@ def test_atomic_write_calls_fsync_and_preserves_original_on_failure(tmp_path, mo
     _atomic_write(target, "更新后内容-UPDATED")
     assert len(fsync_calls) >= 1
     assert target.read_text(encoding="utf-8") == "更新后内容-UPDATED"
-    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    assert list(tmp_path.glob(".peaktome_tmp_*")) == []
 
     # 注入 os.fsync 失败：原文件完好且临时文件被清理
     def _boom_fsync(fd):
@@ -357,7 +357,7 @@ def test_atomic_write_calls_fsync_and_preserves_original_on_failure(tmp_path, mo
     with pytest.raises(OSError, match="fsync"):
         _atomic_write(target, "半截损坏内容")
     assert target.read_text(encoding="utf-8") == "更新后内容-UPDATED"
-    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    assert list(tmp_path.glob(".peaktome_tmp_*")) == []
 
     # 恢复 fsync，注入 os.replace 失败：原文件完好且临时文件被清理
     monkeypatch.setattr(os, "fsync", real_fsync)
@@ -369,7 +369,7 @@ def test_atomic_write_calls_fsync_and_preserves_original_on_failure(tmp_path, mo
     with pytest.raises(OSError, match="os.replace"):
         _atomic_write(target, "替换失败内容")
     assert target.read_text(encoding="utf-8") == "更新后内容-UPDATED"
-    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    assert list(tmp_path.glob(".peaktome_tmp_*")) == []
 
 
 # ---- 8. Stage 1 Early A.1：6 个上标数字 Windows 保留设备名 ----
@@ -426,7 +426,7 @@ def test_windows_superscript_non_reserved_names_not_false_positive(tmp_path):
 def test_atomic_write_pre_replace_failures_preserve_original_and_close_handles(tmp_path, monkeypatch):
     """替换前失败（mkstemp / fdopen / write / flush）均保证原文件完整、临时文件清理、句柄关闭并抛出异常。"""
     import tempfile
-    import videokb.knowledge.obsidian as obs
+    import peaktome.knowledge.obsidian as obs
 
     target = tmp_path / "doc.md"
     target.write_text("ORIGINAL-PRE-REPLACE", encoding="utf-8")
@@ -439,7 +439,7 @@ def test_atomic_write_pre_replace_failures_preserve_original_and_close_handles(t
     with pytest.raises(OSError, match="mkstemp"):
         _atomic_write(target, "NEW-1")
     assert target.read_text(encoding="utf-8") == "ORIGINAL-PRE-REPLACE"
-    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    assert list(tmp_path.glob(".peaktome_tmp_*")) == []
     monkeypatch.undo()
 
     # 2) os.fdopen 失败：必须显式关闭原始 fd 并删除临时文件
@@ -459,7 +459,7 @@ def test_atomic_write_pre_replace_failures_preserve_original_and_close_handles(t
         _atomic_write(target, "NEW-2")
     assert len(closed_fds) == 1
     assert target.read_text(encoding="utf-8") == "ORIGINAL-PRE-REPLACE"
-    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    assert list(tmp_path.glob(".peaktome_tmp_*")) == []
     monkeypatch.undo()
 
     # 3) write() 失败：with 退出关闭句柄，删除临时文件，原文件不变
@@ -492,7 +492,7 @@ def test_atomic_write_pre_replace_failures_preserve_original_and_close_handles(t
         _atomic_write(target, "NEW-3")
     assert len(opened_files) == 1 and opened_files[0].closed is True
     assert target.read_text(encoding="utf-8") == "ORIGINAL-PRE-REPLACE"
-    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    assert list(tmp_path.glob(".peaktome_tmp_*")) == []
     monkeypatch.undo()
 
     # 4) flush() 失败：with 退出关闭句柄，删除临时文件，原文件不变
@@ -524,7 +524,7 @@ def test_atomic_write_pre_replace_failures_preserve_original_and_close_handles(t
         _atomic_write(target, "NEW-4")
     assert len(opened_files_flush) == 1 and opened_files_flush[0].closed is True
     assert target.read_text(encoding="utf-8") == "ORIGINAL-PRE-REPLACE"
-    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    assert list(tmp_path.glob(".peaktome_tmp_*")) == []
     monkeypatch.undo()
 
     # 确认模块仍可正常写入
@@ -533,7 +533,7 @@ def test_atomic_write_pre_replace_failures_preserve_original_and_close_handles(t
 
 def test_atomic_write_post_replace_fsync_dir_failure_semantics(tmp_path, monkeypatch):
     """替换后 _fsync_dir 失败：新文件已替换目标路径（非原文件），无残留临时文件，异常向上抛出通知调用方。"""
-    import videokb.knowledge.obsidian as obs
+    import peaktome.knowledge.obsidian as obs
 
     target = tmp_path / "post_replace.md"
     target.write_text("OLD-CONTENT", encoding="utf-8")
@@ -547,12 +547,12 @@ def test_atomic_write_post_replace_fsync_dir_failure_semantics(tmp_path, monkeyp
 
     # 关键语义：os.replace 已成功，目标文件已是新内容；仅目录项持久化未确认
     assert target.read_text(encoding="utf-8") == "NEW-REPLACED-CONTENT"
-    assert list(tmp_path.glob(".videokb_tmp_*")) == []
+    assert list(tmp_path.glob(".peaktome_tmp_*")) == []
 
 
 def test_fsync_dir_posix_closes_dir_fd_on_fsync_failure(tmp_path, monkeypatch):
     """模拟 POSIX 下 _fsync_dir 的 os.fsync 失败时，dir_fd 在 finally 中必定关闭并向上抛异常。"""
-    import videokb.knowledge.obsidian as obs
+    import peaktome.knowledge.obsidian as obs
 
     closed: list[int] = []
     monkeypatch.setattr(os, "name", "posix")
@@ -571,9 +571,9 @@ def test_fsync_dir_posix_closes_dir_fd_on_fsync_failure(tmp_path, monkeypatch):
 def test_f01_atomic_write_uses_md_tmp_suffix_and_crash_leftover_ignored_by_vault_scans(tmp_path, monkeypatch):
     """F-01: _atomic_write 使用 .md.tmp 后缀；模拟崩溃残留后不被扫描、身份映射、MOC 或 Validator 误认。"""
     import tempfile as _tf
-    from videokb.ai.moc import collect_topic_notes
-    from videokb.knowledge.validator import validate_vault
-    from videokb.knowledge.vault_scan import iter_vault_markdown_files
+    from peaktome.ai.moc import collect_topic_notes
+    from peaktome.knowledge.validator import validate_vault
+    from peaktome.knowledge.vault_scan import iter_vault_markdown_files
 
     vault = tmp_path / "vault"
     note = vault / "01-AI与大模型" / "rag_vid1.md"
@@ -588,12 +588,12 @@ def test_f01_atomic_write_uses_md_tmp_suffix_and_crash_leftover_ignored_by_vault
     monkeypatch.setattr(_tf, "mkstemp", _spy_mkstemp)
     assert write_note_safely(note, FM, "正常 AI 内容", vault_dir=vault) == "created"
     assert len(seen_tmp_names) == 1
-    assert seen_tmp_names[0].startswith(".videokb_tmp_")
+    assert seen_tmp_names[0].startswith(".peaktome_tmp_")
     assert seen_tmp_names[0].endswith(".md.tmp")
     assert not seen_tmp_names[0].endswith(".md")
 
     # 模拟进程在 os.replace 前被硬杀后残留的同目录 .md.tmp 临时文件（含完整同身份 Frontmatter）
-    leftover = note.parent / ".videokb_tmp_crash_leftover.md.tmp"
+    leftover = note.parent / ".peaktome_tmp_crash_leftover.md.tmp"
     leftover.write_text(note.read_text(encoding="utf-8"), encoding="utf-8")
 
     assert iter_vault_markdown_files(vault) == [note]

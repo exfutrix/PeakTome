@@ -30,7 +30,7 @@ analysis_cache/
 *.sqlite3-journal
 
 # 数据库备份 / 恢复 / 锁 / 原子写入临时产物
-*.videokb.lock
+*.peaktome.lock
 *.restore_journal.json
 *.restore.journal.json
 *.db.meta.json
@@ -41,12 +41,12 @@ analysis_cache/
 *.wal_evidence
 *.shm_evidence
 *.evidence.json
-.videokb_tmp_*
-.videokb_prev_*
-.videokb_restore_*
-.videokb_bak_*
-.videokb_json_*
-.videokb_cp_*
+.peaktome_tmp_*
+.peaktome_prev_*
+.peaktome_restore_*
+.peaktome_bak_*
+.peaktome_json_*
+.peaktome_cp_*
 
 # 媒体与逐字稿
 *.mp4

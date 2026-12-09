@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import subprocess
 
-from videokb.utils import (
+from peaktome.utils import (
     canonicalize_url_key,
     extract_supported_urls,
     extract_video_identity_hint,
@@ -12,8 +12,8 @@ from videokb.utils import (
     read_clipboard_text,
     send_desktop_notification,
 )
-from videokb.utils import clipboard as clipboard_mod
-from videokb.utils import notify as notify_mod
+from peaktome.utils import clipboard as clipboard_mod
+from peaktome.utils import notify as notify_mod
 
 
 # ---- 1. 分享文案 URL 提取与边界字符清理 ----
@@ -137,13 +137,13 @@ def test_clipboard_posix_graceful_fallback_without_tools(monkeypatch):
 # ---- 3. 桌面通知无黑框传参、脱敏与优雅降级 ----
 
 def test_desktop_notification_disabled_and_linux_headless_fallback(monkeypatch, caplog):
-    assert send_desktop_notification("KnowReel", "hello", enabled=False) is False
+    assert send_desktop_notification("PeakTome", "hello", enabled=False) is False
 
     monkeypatch.setattr(notify_mod.sys, "platform", "linux")
     monkeypatch.delenv("DISPLAY", raising=False)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     with caplog.at_level(logging.INFO):
-        ok = send_desktop_notification("KnowReel", "处理失败 sk-" + "abcdef1234567890abcd")
+        ok = send_desktop_notification("PeakTome", "处理失败 sk-" + "abcdef1234567890abcd")
     assert ok is False
     assert "abcdef1234567890abcd" not in caplog.text
     assert "***" in caplog.text
@@ -162,7 +162,7 @@ def test_desktop_notification_windows_silent_popen_and_secret_redaction(monkeypa
 
     monkeypatch.setattr(notify_mod.subprocess, "Popen", _fake_popen)
     ok = send_desktop_notification(
-        "KnowReel",
+        "PeakTome",
         "失败原因：token sk-" + "abcdef1234567890abcd\n换行测试",
         enabled=True,
     )
@@ -170,13 +170,13 @@ def test_desktop_notification_windows_silent_popen_and_secret_redaction(monkeypa
     assert "-WindowStyle" in recorded["cmd"]
     assert "Hidden" in recorded["cmd"]
     env = recorded["kwargs"]["env"]
-    assert env["KNOWREEL_NOTIFY_TITLE"] == "KnowReel"
-    assert "abcdef1234567890abcd" not in env["KNOWREEL_NOTIFY_MSG"]
-    assert "***" in env["KNOWREEL_NOTIFY_MSG"]
-    assert "\n" not in env["KNOWREEL_NOTIFY_MSG"]
+    assert env["PEAKTOME_NOTIFY_TITLE"] == "PeakTome"
+    assert "abcdef1234567890abcd" not in env["PEAKTOME_NOTIFY_MSG"]
+    assert "***" in env["PEAKTOME_NOTIFY_MSG"]
+    assert "\n" not in env["PEAKTOME_NOTIFY_MSG"]
     if hasattr(subprocess, "CREATE_NO_WINDOW"):
         assert recorded["kwargs"]["creationflags"] == subprocess.CREATE_NO_WINDOW
 
     # Popen 抛 OSError 时优雅降级返回 False，绝不抛异常
     monkeypatch.setattr(notify_mod.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(OSError("no ps")))
-    assert send_desktop_notification("KnowReel", "测试") is False
+    assert send_desktop_notification("PeakTome", "测试") is False

@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-import videokb.ui.cli as cli_mod
-from videokb.config import Config
-from videokb.media.ytdlp import MissingOptionalDependencyError, _ytdlp
-from videokb.providers.base import ProviderAuthError, ProviderConfigError
-from videokb.storage import init_db, upsert_item
+import peaktome.cli as cli_mod
+from peaktome.config import Config
+from peaktome.media.ytdlp import MissingOptionalDependencyError, _ytdlp
+from peaktome.providers.base import ProviderAuthError, ProviderConfigError
+from peaktome.storage import init_db, upsert_item
 
 
 def _make_cfg(tmp_path: Path, *, api_key: str = "") -> Config:
@@ -82,7 +82,7 @@ def test_f09_cli_redacts_secrets_in_provider_error_and_handles_moc_skip(tmp_path
     assert "***" in captured.err
 
     # MocWriteSkippedError 也应优雅转 stderr + 退出码 1
-    from videokb.pipeline import MocWriteSkippedError
+    from peaktome.pipeline import MocWriteSkippedError
 
     def _skip_moc(*args, **kwargs):
         raise MocWriteSkippedError("MOC 已加锁跳过", reason="skipped_locked")
@@ -221,7 +221,7 @@ def test_f09_cli_batch_partial_failure_returns_nonzero_while_success_keeps_stdou
 
 def test_f09_cli_incremental_real_pipeline_partial_failure_exits_1_and_keeps_dict_contract(tmp_path, monkeypatch, capsys):
     """验证真实 pipeline._outcome 联动：run_incremental 返回 dict 契约不变，且 CLI 在部分失败时返回 1。"""
-    import videokb.pipeline as pl
+    import peaktome.pipeline as pl
 
     cfg = _make_cfg(tmp_path, api_key="sk-" + "fakekey1234567890")
     srt_ok = cfg.archive_dir / "transcripts" / "ok1.srt"
@@ -270,10 +270,10 @@ def test_wave0b_cli_broken_env_selftest_doctor_and_normal_commands(tmp_path, mon
     import json
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("VIDEOKB_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("VIDEOKB_ARCHIVE_DIR", str(tmp_path / "archive"))
-    monkeypatch.setenv("VIDEOKB_VAULT_DIR", str(tmp_path / "vault"))
-    monkeypatch.setenv("VIDEOKB_DB_PATH", str(tmp_path / "archive" / "sync_state.db"))
+    monkeypatch.setenv("PEAKTOME_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PEAKTOME_ARCHIVE_DIR", str(tmp_path / "archive"))
+    monkeypatch.setenv("PEAKTOME_VAULT_DIR", str(tmp_path / "vault"))
+    monkeypatch.setenv("PEAKTOME_DB_PATH", str(tmp_path / "archive" / "sync_state.db"))
 
     env_file = tmp_path / ".env"
     secret_val = "sk-" + "cliBrokenEnvSecret123456"
@@ -347,7 +347,7 @@ def test_wave0e_cli_add_iesdouyin_and_duplicate_message(tmp_path, monkeypatch, c
 
 def test_goal1_cli_handles_ytdlp_download_error_cleanly_and_preserves_unexpected_bugs(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
-    from videokb.media import ytdlp
+    from peaktome.media import ytdlp
 
     cfg = _make_cfg(tmp_path)
     monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)

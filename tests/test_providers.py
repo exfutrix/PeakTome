@@ -1,7 +1,7 @@
-from videokb.ai.moc import synthesize_moc
-from videokb.ai.notes import generate_note
-from videokb.models import Platform, VideoRecord
-from videokb.providers.openai_compat import OpenAICompatProvider
+from peaktome.ai.moc import synthesize_moc
+from peaktome.ai.notes import generate_note
+from peaktome.models import Platform, VideoRecord
+from peaktome.providers.openai_compat import OpenAICompatProvider
 
 
 class _FakeCompletions:
@@ -51,8 +51,8 @@ def test_note_uses_note_model_and_moc_uses_moc_model():
 
 def test_provider_exception_mapping(monkeypatch):
     import pytest
-    import videokb.providers.openai_compat as oc
-    from videokb.providers.base import (
+    import peaktome.providers.openai_compat as oc
+    from peaktome.providers.base import (
         ProviderAuthError,
         ProviderRateLimitError,
         ProviderRequestError,
@@ -125,7 +125,7 @@ def test_provider_exception_mapping(monkeypatch):
 
 def test_pipeline_does_not_import_openai():
     from pathlib import Path
-    src = Path(__file__).resolve().parent.parent / "src" / "videokb" / "pipeline.py"
+    src = Path(__file__).resolve().parent.parent / "src" / "peaktome" / "pipeline.py"
     text = src.read_text(encoding="utf-8")
     assert "from openai" not in text
     assert "import openai" not in text
@@ -135,8 +135,8 @@ def test_pipeline_does_not_import_openai():
 
 def test_provider_granular_exception_classification_and_sdk_retries(monkeypatch):
     import pytest
-    import videokb.providers.openai_compat as oc
-    from videokb.providers.base import (
+    import peaktome.providers.openai_compat as oc
+    from peaktome.providers.base import (
         ProviderBadRequestError,
         ProviderSchemaError,
         ProviderTransientError,
@@ -209,7 +209,7 @@ def test_provider_granular_exception_classification_and_sdk_retries(monkeypatch)
 # ---- Stage 1 Early B：Provider <think> 安全解析与 fail-closed 边界测试 ----
 
 def _make_provider_with_content(content: str | None):
-    import videokb.providers.openai_compat as oc
+    import peaktome.providers.openai_compat as oc
 
     class _Msg:
         def __init__(self, c):
@@ -244,7 +244,7 @@ def _make_provider_with_content(content: str | None):
 
 
 def test_strip_leading_think_block_valid_markdown_and_json():
-    from videokb.providers import strip_leading_think_block
+    from peaktome.providers import strip_leading_think_block
 
     # 1. 标准前导 <think> + JSON（含前导空白与换行）
     raw_json = '  \n<think>\n先分析字幕，草稿 {"draft": 1}\n</think>\n\n{"category": "AI与大模型", "tags": ["RAG"]}'
@@ -264,7 +264,7 @@ def test_strip_leading_think_block_valid_markdown_and_json():
 
 
 def test_strip_leading_think_block_preserves_body_think_mentions():
-    from videokb.providers import strip_leading_think_block
+    from peaktome.providers import strip_leading_think_block
 
     # 正文 Markdown 中出现 <think>...</think> 或未闭合 <think> 绝不能全局删除或误杀
     md_with_think = "# 提示词工程\n\n推理模型会输出 <think>思维链</think>，若截断可能只剩 <think>。"
@@ -285,7 +285,7 @@ def test_strip_leading_think_block_preserves_body_think_mentions():
 
 def test_strip_leading_think_block_fail_closed_cases():
     import pytest
-    from videokb.providers import ProviderSchemaError, strip_leading_think_block
+    from peaktome.providers import ProviderSchemaError, strip_leading_think_block
 
     bad_inputs = [
         # 未闭合前导 <think>（即使内部包含 JSON 也必须 fail-closed）
@@ -319,7 +319,7 @@ def test_strip_leading_think_block_fail_closed_cases():
 
 def test_provider_chat_and_structured_json_with_think_blocks():
     import pytest
-    from videokb.providers.base import ProviderSchemaError
+    from peaktome.providers.base import ProviderSchemaError
 
     # 1. chat() 清理合法前导 <think> 并保留正文中的 <think> 说明
     p = _make_provider_with_content("<think>分析主题</think>\n## 专题指南\n\n文中提到 <think> 标签。")
@@ -366,7 +366,7 @@ def test_provider_chat_and_structured_json_with_think_blocks():
     assert moc_text == "# RAG 学习指南\n\n保留 <think> 说明"
 
     # 6. generate_note 面对未闭合 <think> 必须 fail-closed（绝不利用内部伪 JSON 生成笔记）
-    from videokb.ai.notes import LongVideoConfig
+    from peaktome.ai.notes import LongVideoConfig
     p_bad_note = _make_provider_with_content(
         '<think>截断草稿 {"category":"AI与大模型","tags":["RAG"],"one_line_takeaway":"fake"}'
     )
@@ -376,8 +376,8 @@ def test_provider_chat_and_structured_json_with_think_blocks():
 
 def test_provider_chat_empty_choices_and_invalid_message_raise_schema_error():
     import pytest
-    import videokb.providers.openai_compat as oc
-    from videokb.providers.base import ProviderSchemaError
+    import peaktome.providers.openai_compat as oc
+    from peaktome.providers.base import ProviderSchemaError
 
     def _make_provider(resp_obj):
         class _Completions:

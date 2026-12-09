@@ -8,10 +8,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-from videokb.ai.checkpoint import checkpoint_path
-from videokb.config import Config
-from videokb.media import ytdlp
-from videokb.pipeline import (
+from peaktome.ai.checkpoint import checkpoint_path
+from peaktome.config import Config
+from peaktome.media import ytdlp
+from peaktome.pipeline import (
     run_backup,
     run_failures,
     run_import,
@@ -22,7 +22,7 @@ from videokb.pipeline import (
     run_retry,
     run_verify_backup,
 )
-from videokb.storage import (
+from peaktome.storage import (
     IncompleteRestoreError,
     init_db,
     restore_journal_path,
@@ -33,10 +33,10 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
     env = dict(os.environ)
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    env["VIDEOKB_DATA_DIR"] = str(tmp_path)
-    env["VIDEOKB_ARCHIVE_DIR"] = str(tmp_path / "archive")
-    env["VIDEOKB_VAULT_DIR"] = str(tmp_path / "vault")
-    env["VIDEOKB_DB_PATH"] = str(tmp_path / "archive" / "sync_state.db")
+    env["PEAKTOME_DATA_DIR"] = str(tmp_path)
+    env["PEAKTOME_ARCHIVE_DIR"] = str(tmp_path / "archive")
+    env["PEAKTOME_VAULT_DIR"] = str(tmp_path / "vault")
+    env["PEAKTOME_DB_PATH"] = str(tmp_path / "archive" / "sync_state.db")
     env["TIKTOK_DOWNLOAD_DIR"] = str(tmp_path / "douyin_vol")
     return env
 
@@ -279,10 +279,10 @@ def test_stage0_full_end_to_end_workflow(tmp_path, monkeypatch):
                 "journal_version": 2,
                 "stage": "prepared",
                 "target_db": str(cfg.db_path.resolve()),
-                "prev_db": str(cfg.db_path.parent / ".videokb_prev_e2e.db"),
-                "prev_wal": str(cfg.db_path.parent / ".videokb_prev_e2e.db-wal"),
-                "prev_shm": str(cfg.db_path.parent / ".videokb_prev_e2e.db-shm"),
-                "staged_db": str(cfg.db_path.parent / ".videokb_restore_e2e.db"),
+                "prev_db": str(cfg.db_path.parent / ".peaktome_prev_e2e.db"),
+                "prev_wal": str(cfg.db_path.parent / ".peaktome_prev_e2e.db-wal"),
+                "prev_shm": str(cfg.db_path.parent / ".peaktome_prev_e2e.db-shm"),
+                "staged_db": str(cfg.db_path.parent / ".peaktome_restore_e2e.db"),
                 "had_existing_db": True,
                 "had_existing_wal": False,
                 "had_existing_shm": False,
@@ -313,7 +313,7 @@ def test_stage0_cli_help_and_error_messages_subprocess(tmp_path):
     env = _isolated_env(tmp_path)
 
     p_help = subprocess.run(
-        [sys.executable, "-m", "videokb", "--help"],
+        [sys.executable, "-m", "peaktome", "--help"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=False,
     )
     assert p_help.returncode == 0
@@ -322,7 +322,7 @@ def test_stage0_cli_help_and_error_messages_subprocess(tmp_path):
 
     # 校验不存在的备份文件应返回非 0 退出码与清晰中文错误提示
     p_bad_vfy = subprocess.run(
-        [sys.executable, "-m", "videokb", "verify-backup", str(tmp_path / "missing.db")],
+        [sys.executable, "-m", "peaktome", "verify-backup", str(tmp_path / "missing.db")],
         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=False,
     )
     assert p_bad_vfy.returncode != 0
@@ -330,7 +330,7 @@ def test_stage0_cli_help_and_error_messages_subprocess(tmp_path):
 
     # 无未完成 Journal 时执行 recover-restore 应幂等退出 0
     p_rec = subprocess.run(
-        [sys.executable, "-m", "videokb", "recover-restore"],
+        [sys.executable, "-m", "peaktome", "recover-restore"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=False,
     )
     assert p_rec.returncode == 0

@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from videokb.config import Config
-from videokb.pipeline import (
+from peaktome.config import Config
+from peaktome.pipeline import (
     run_failures,
     run_incremental,
     run_list,
@@ -26,7 +26,7 @@ from videokb.pipeline import (
     run_show,
     run_topics,
 )
-from videokb.storage import (
+from peaktome.storage import (
     BackupError,
     BackupIntegrityError,
     BackupMetadataError,
@@ -46,7 +46,7 @@ from videokb.storage import (
     upsert_item,
     verify_backup,
 )
-from videokb.ui.cli import main as cli_main
+from peaktome.cli import main as cli_main
 
 _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 
@@ -148,7 +148,7 @@ def _create_wal_db_with_uncheckpointed_rows(
     writer_code = """
 import json, sqlite3, sys, time
 from pathlib import Path
-from videokb.storage import init_db, upsert_item
+from peaktome.storage import init_db, upsert_item
 
 db_path = Path(sys.argv[1])
 wal_ids = json.loads(sys.argv[2])
@@ -174,7 +174,7 @@ def _run_recover_in_new_subprocess(db_path: Path) -> dict:
     code = """
 import json, sqlite3, sys
 from pathlib import Path
-from videokb.storage import recover_incomplete_restore
+from peaktome.storage import recover_incomplete_restore
 
 db_path = Path(sys.argv[1])
 rec = recover_incomplete_restore(db_path)
@@ -201,13 +201,13 @@ def test_h01_real_kill_db_moved_wal_unmoved_preserves_original_wal(tmp_path):
     crash_code = """
 import os, sys, time
 from pathlib import Path
-from videokb.storage.backup import _atomic_write_json, restore_journal_path
+from peaktome.storage.backup import _atomic_write_json, restore_journal_path
 
 db_path = Path(sys.argv[1])
-prev_db = db_path.parent / ".videokb_prev_bugwin.db"
-prev_wal = db_path.parent / ".videokb_prev_bugwin.db-wal"
-prev_shm = db_path.parent / ".videokb_prev_bugwin.db-shm"
-staged_db = db_path.parent / ".videokb_restore_bugwin.tmp.db"
+prev_db = db_path.parent / ".peaktome_prev_bugwin.db"
+prev_wal = db_path.parent / ".peaktome_prev_bugwin.db-wal"
+prev_shm = db_path.parent / ".peaktome_prev_bugwin.db-shm"
+staged_db = db_path.parent / ".peaktome_restore_bugwin.tmp.db"
 staged_db.write_bytes(b"staged placeholder")
 
 _atomic_write_json(restore_journal_path(db_path), {
@@ -255,7 +255,7 @@ def test_h02_real_kill_during_partial_move_shm_wal_db(tmp_path, sync_point):
     crash_code = """
 import os, sys, time
 from pathlib import Path
-from videokb.storage.backup import (
+from peaktome.storage.backup import (
     DatabaseMaintenanceLock,
     _atomic_write_json,
     _move_live_db_aside,
@@ -264,10 +264,10 @@ from videokb.storage.backup import (
 
 db_path = Path(sys.argv[1])
 target_hook = sys.argv[2]
-prev_db = db_path.parent / ".videokb_prev_part.db"
-prev_wal = db_path.parent / ".videokb_prev_part.db-wal"
-prev_shm = db_path.parent / ".videokb_prev_part.db-shm"
-staged_db = db_path.parent / ".videokb_restore_part.tmp.db"
+prev_db = db_path.parent / ".peaktome_prev_part.db"
+prev_wal = db_path.parent / ".peaktome_prev_part.db-wal"
+prev_shm = db_path.parent / ".peaktome_prev_part.db-shm"
+staged_db = db_path.parent / ".peaktome_restore_part.tmp.db"
 staged_db.write_bytes(b"staged placeholder")
 
 with DatabaseMaintenanceLock(db_path, operation="restore", mode="exclusive"):
@@ -336,7 +336,7 @@ def test_h03_real_kill_full_restore_pipeline_across_all_stages(tmp_path, sync_po
     restore_crash_code = """
 import sys, time
 from pathlib import Path
-from videokb.storage import restore_database
+from peaktome.storage import restore_database
 
 bak_path = Path(sys.argv[1])
 db_path = Path(sys.argv[2])
@@ -379,7 +379,7 @@ def test_h04_after_swap_before_journal_hash_mismatch_fails_closed(tmp_path):
     restore_crash_code = """
 import sys, time
 from pathlib import Path
-from videokb.storage import restore_database
+from peaktome.storage import restore_database
 
 def _hook(pt: str):
     if pt == "after_swap_before_journal":
@@ -406,7 +406,7 @@ restore_database(Path(sys.argv[1]), Path(sys.argv[2]), confirm=True, _sync_hook=
 #          覆盖 list / search / show / topics / failures / incremental / backup / migrate / init_db
 # =============================================================================
 def test_h05_unfinished_journal_blocks_all_normal_commands_without_creating_empty_db(tmp_path, monkeypatch, capsys):
-    import videokb.ui.cli as cli_mod
+    import peaktome.cli as cli_mod
 
     cfg = Config(
         data_dir=tmp_path,
@@ -422,7 +422,7 @@ def test_h05_unfinished_journal_blocks_all_normal_commands_without_creating_empt
     crash_code = """
 import sys, time
 from pathlib import Path
-from videokb.storage import restore_database
+from peaktome.storage import restore_database
 
 def _hook(pt: str):
     if pt == "moved_old":
@@ -482,7 +482,7 @@ restore_database(Path(sys.argv[1]), Path(sys.argv[2]), confirm=True, _sync_hook=
     crash_swapped = """
 import sys, time
 from pathlib import Path
-from videokb.storage import restore_database
+from peaktome.storage import restore_database
 
 def _hook(pt: str):
     if pt == "swapped_new":
@@ -540,7 +540,7 @@ def test_h06_corrupt_mismatched_and_ambiguous_journals_fail_closed(tmp_path):
     assert jpath.exists()
 
     # (c) prev_db 越出目标目录边界 -> fail closed
-    outside = tmp_path.parent / ".videokb_prev_escape.db"
+    outside = tmp_path.parent / ".peaktome_prev_escape.db"
     jpath.write_text(
         json.dumps(
             {
@@ -558,7 +558,7 @@ def test_h06_corrupt_mismatched_and_ambiguous_journals_fail_closed(tmp_path):
     assert jpath.exists()
 
     # (d) swapped_new 阶段正式 WAL 存在、prev_wal 不存在且 had_existing_wal=True -> 无法证明归属，拒绝删除 WAL
-    prev_db = tmp_path / ".videokb_prev_ambig.db"
+    prev_db = tmp_path / ".peaktome_prev_ambig.db"
     shutil.copy2(bak.backup_path, prev_db)
     live_wal = Path(f"{db_path}-wal")
     live_wal.write_bytes(b"AMBIGUOUS_WAL_DATA")
@@ -571,7 +571,7 @@ def test_h06_corrupt_mismatched_and_ambiguous_journals_fail_closed(tmp_path):
                 "had_existing_db": True,
                 "had_existing_wal": True,
                 "prev_db": str(prev_db),
-                "prev_wal": str(tmp_path / ".videokb_prev_ambig.db-wal"),
+                "prev_wal": str(tmp_path / ".peaktome_prev_ambig.db-wal"),
                 "prev_shm": "",
                 "staged_db": "",
             }
@@ -633,7 +633,7 @@ def test_h08_cross_process_kernel_lock_contention_and_auto_release_on_kill(tmp_p
     holder_code = """
 import sys, time
 from pathlib import Path
-from videokb.storage import DatabaseMaintenanceLock
+from peaktome.storage import DatabaseMaintenanceLock
 
 db_path = Path(sys.argv[1])
 op = sys.argv[2]
@@ -664,7 +664,7 @@ with DatabaseMaintenanceLock(db_path, operation=op, mode=mode):
     try_lock_code = """
 import sys
 from pathlib import Path
-from videokb.storage import DatabaseMaintenanceLock, RestoreLockError
+from peaktome.storage import DatabaseMaintenanceLock, RestoreLockError
 
 db_path = Path(sys.argv[1])
 mode = sys.argv[2]
@@ -701,7 +701,7 @@ except RestoreLockError as e:
 # 13. P1-1 & P2-2 / B.13: Online Backup 中途失败零临时文件残留 + overwrite=True 清理过期旧元数据
 # =============================================================================
 def test_h09_online_backup_mid_failure_cleans_temp_and_overwrite_clears_stale_meta(tmp_path, monkeypatch):
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["b1", "b2"])
@@ -735,9 +735,9 @@ def test_h09_online_backup_mid_failure_cleans_temp_and_overwrite_clears_stale_me
         backup_database(db_path, dest_path=out_db)
     monkeypatch.undo()
 
-    # 目标文件与任何 .videokb_bak_*.tmp.db 临时文件均不得残留
+    # 目标文件与任何 .peaktome_bak_*.tmp.db 临时文件均不得残留
     assert not out_db.exists()
-    assert list(out_dir.glob(".videokb_bak_*")) == []
+    assert list(out_dir.glob(".peaktome_bak_*")) == []
 
     # (b) overwrite=True 覆盖旧备份时，若新 .meta.json 写入失败：保留新 .db 且必须移除旧 .meta.json 防 SHA-256 冲突
     first = backup_database(db_path, dest_path=out_db)
@@ -820,7 +820,7 @@ def test_h11_post_rollback_verification_refuses_journal_cleanup_on_failure(tmp_p
     bak = backup_database(db_path)
 
     # (a) prev_db 已损坏且 Journal 记录原库原本健康 -> 回滚后验证失败，必须保留 Journal
-    prev_db = tmp_path / ".videokb_prev_corrupt.db"
+    prev_db = tmp_path / ".peaktome_prev_corrupt.db"
     prev_db.write_bytes(b"CORRUPTED_PREV_DB")
     db_path.unlink()
     jpath = restore_journal_path(db_path)
@@ -846,7 +846,7 @@ def test_h11_post_rollback_verification_refuses_journal_cleanup_on_failure(tmp_p
     assert jpath.exists()
 
     # (b) prev_db 虽合法但行数与 Journal 记录的 original_item_count 不一致 -> 必须保留 Journal
-    prev_db2 = tmp_path / ".videokb_prev_mismatch.db"
+    prev_db2 = tmp_path / ".peaktome_prev_mismatch.db"
     shutil.copy2(bak.backup_path, prev_db2)  # 仅 2 条记录
     db_path.unlink()
     jpath.write_text(
@@ -924,7 +924,7 @@ def test_h12b_symlink_guard_rejects_db_wal_shm_and_journal_unit(tmp_path, monkey
 # 17. P1-4: 损坏数据库现场证据副本（非 .db 后缀 + .evidence.json + 禁止直接恢复 + 不吞 WAL 错误）
 # =============================================================================
 def test_h13_corrupt_evidence_copy_manifest_and_non_restorable(tmp_path, monkeypatch):
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["good1"])
@@ -1015,10 +1015,10 @@ def test_h14_verify_backup_manual_wal_copy_replays_wal_without_mutating_dir(tmp_
 
 
 # =============================================================================
-# 19. Batch 4.1.1 N2: videokb recover-restore 只回滚 CLI 入口完整测试
+# 19. Batch 4.1.1 N2: peaktome recover-restore 只回滚 CLI 入口完整测试
 # =============================================================================
 def test_h15_cli_recover_restore_rollback_only_lifecycle(tmp_path, monkeypatch, capsys):
-    import videokb.ui.cli as cli_mod
+    import peaktome.cli as cli_mod
 
     cfg = Config(
         data_dir=tmp_path,
@@ -1040,7 +1040,7 @@ def test_h15_cli_recover_restore_rollback_only_lifecycle(tmp_path, monkeypatch, 
     crash_code = """
 import sys, time
 from pathlib import Path
-from videokb.storage import restore_database
+from peaktome.storage import restore_database
 
 def _hook(pt: str):
     if pt == "swapped_new":
@@ -1058,7 +1058,7 @@ restore_database(Path(sys.argv[1]), Path(sys.argv[2]), confirm=True, _sync_hook=
     holder_code = """
 import sys, time
 from pathlib import Path
-from videokb.storage import DatabaseMaintenanceLock
+from peaktome.storage import DatabaseMaintenanceLock
 
 with DatabaseMaintenanceLock(Path(sys.argv[1]), operation="list", mode="shared"):
     print("LOCK_HELD", flush=True)
@@ -1095,7 +1095,7 @@ with DatabaseMaintenanceLock(Path(sys.argv[1]), operation="list", mode="shared")
     jpath.unlink()
 
     # (g) Journal 处于 verified 阶段中断时，recover-restore 完成收尾清理
-    prev_leftover = cfg.db_path.parent / ".videokb_prev_done12.db"
+    prev_leftover = cfg.db_path.parent / ".peaktome_prev_done12.db"
     prev_leftover.write_bytes(b"old")
     jpath.write_text(
         json.dumps(
@@ -1125,7 +1125,7 @@ with DatabaseMaintenanceLock(Path(sys.argv[1]), operation="list", mode="shared")
 # =============================================================================
 def test_h16_fsync_dir_raises_on_posix_and_prevents_unsafe_journal_advance(tmp_path, monkeypatch):
     import errno
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     # (a) 验证 POSIX 分支下目录 open / fsync 失败绝不静默吞错，且确保关闭 fd
     closed_fds: list[int] = []
@@ -1196,7 +1196,7 @@ def test_h16_fsync_dir_raises_on_posix_and_prevents_unsafe_journal_advance(tmp_p
 # =============================================================================
 def test_h17_exclusive_probe_five_error_categories_fail_closed(tmp_path, monkeypatch):
     import errno
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["keep1", "keep2"])
@@ -1291,7 +1291,7 @@ def test_h17_exclusive_probe_five_error_categories_fail_closed(tmp_path, monkeyp
 # 22. Batch 4.1.1 P2-5: 残留临时文件安全清理 & overwrite 中断元数据一致性测试
 # =============================================================================
 def test_h18_safe_temp_cleanup_and_overwrite_metadata_consistency(tmp_path, monkeypatch):
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     db_path = tmp_path / "archive" / "sync_state.db"
     bdir = tmp_path / "archive" / "backups"
@@ -1300,34 +1300,34 @@ def test_h18_safe_temp_cleanup_and_overwrite_metadata_consistency(tmp_path, monk
 
     old_ts = time.time() - 900.0
 
-    # 1) 可证明属于 VideoKB 且已陈旧空闲的残留临时文件（应被清理）
-    stale_bak_db = bdir / ".videokb_bak_0123456789ab.tmp.db"
-    stale_bak_wal = bdir / ".videokb_bak_0123456789ab.tmp.db-wal"
-    stale_bak_shm = bdir / ".videokb_bak_0123456789ab.tmp.db-shm"
-    stale_json_bdir = bdir / ".videokb_json_AbCd1234.tmp"
-    stale_json_dbdir = db_path.parent / ".videokb_json_EfGh5678.tmp"
+    # 1) 可证明属于 PeakTome 且已陈旧空闲的残留临时文件（应被清理）
+    stale_bak_db = bdir / ".peaktome_bak_0123456789ab.tmp.db"
+    stale_bak_wal = bdir / ".peaktome_bak_0123456789ab.tmp.db-wal"
+    stale_bak_shm = bdir / ".peaktome_bak_0123456789ab.tmp.db-shm"
+    stale_json_bdir = bdir / ".peaktome_json_AbCd1234.tmp"
+    stale_json_dbdir = db_path.parent / ".peaktome_json_EfGh5678.tmp"
     for p in (stale_bak_db, stale_bak_wal, stale_bak_shm, stale_json_bdir, stale_json_dbdir):
         p.write_bytes(b"stale temp")
         os.utime(p, (old_ts, old_ts))
 
-    # 2) 新近创建的 VideoKB 临时文件（未达阈值，绝不能删）
-    fresh_bak_db = bdir / ".videokb_bak_fedcba987654.tmp.db"
-    fresh_json = bdir / ".videokb_json_Fresh999.tmp"
+    # 2) 新近创建的 PeakTome 临时文件（未达阈值，绝不能删）
+    fresh_bak_db = bdir / ".peaktome_bak_fedcba987654.tmp.db"
+    fresh_json = bdir / ".peaktome_json_Fresh999.tmp"
     fresh_bak_db.write_bytes(b"fresh temp")
     fresh_json.write_bytes(b"fresh json")
 
     # 3) 虽陈旧但仍被活跃 SQLite 写事务锁定的临时库（绝不能删）
-    locked_bak_db = bdir / ".videokb_bak_aaaaaaaaaaaa.tmp.db"
+    locked_bak_db = bdir / ".peaktome_bak_aaaaaaaaaaaa.tmp.db"
     locked_conn = sqlite3.connect(str(locked_bak_db), isolation_level=None)
     locked_conn.execute("CREATE TABLE t (x INT);")
     locked_conn.execute("BEGIN IMMEDIATE;")
     os.utime(locked_bak_db, (old_ts, old_ts))
 
-    # 4) 非 VideoKB 命名文件、恢复现场文件与正式备份/证据文件（即使陈旧也绝不能删）
+    # 4) 非 PeakTome 命名文件、恢复现场文件与正式备份/证据文件（即使陈旧也绝不能删）
     user_tmp = bdir / "my_notes.tmp"
-    wrong_hex_tmp = bdir / ".videokb_bak_nothex123456.tmp.db"
-    restore_prev = db_path.parent / ".videokb_prev_112233445566.db"
-    restore_staged = db_path.parent / ".videokb_restore_112233445566.tmp.db"
+    wrong_hex_tmp = bdir / ".peaktome_bak_nothex123456.tmp.db"
+    restore_prev = db_path.parent / ".peaktome_prev_112233445566.db"
+    restore_staged = db_path.parent / ".peaktome_restore_112233445566.tmp.db"
     evidence_file = bdir / "pre_restore_raw_sync_20261208_000000_aabbcc.corrupt_evidence"
     for p in (user_tmp, wrong_hex_tmp, restore_prev, restore_staged, evidence_file):
         p.write_bytes(b"must keep")
@@ -1416,7 +1416,7 @@ def test_h18_safe_temp_cleanup_and_overwrite_metadata_consistency(tmp_path, monk
 # 23. Batch 4.1.1 P2-4: 回滚中途再次中断（prev_db 已归位、prev_wal 未归位）的安全幂等重入验证
 # =============================================================================
 def test_h19_rollback_reentry_after_mid_rollback_kill_with_wal(tmp_path):
-    from videokb.storage.backup import _atomic_write_json, _sha256_file
+    from peaktome.storage.backup import _atomic_write_json, _sha256_file
 
     db_path = tmp_path / "live.db"
     _create_wal_db_with_uncheckpointed_rows(db_path, ["base1"], ["wal_orig2"])
@@ -1426,9 +1426,9 @@ def test_h19_rollback_reentry_after_mid_rollback_kill_with_wal(tmp_path):
 
     # 构造 swapped_new 回滚走到一半被强杀的真实磁盘现场：
     # prev_db 已在上次回滚中归位至 live_db，但 prev_wal 与 prev_shm 尚未归位，且 Journal 仍为 swapped_new
-    prev_db = tmp_path / ".videokb_prev_reentry.db"
-    prev_wal = tmp_path / ".videokb_prev_reentry.db-wal"
-    prev_shm = tmp_path / ".videokb_prev_reentry.db-shm"
+    prev_db = tmp_path / ".peaktome_prev_reentry.db"
+    prev_wal = tmp_path / ".peaktome_prev_reentry.db-wal"
+    prev_shm = tmp_path / ".peaktome_prev_reentry.db-shm"
     os.replace(Path(f"{db_path}-wal"), prev_wal)
     os.replace(Path(f"{db_path}-shm"), prev_shm)
 
@@ -1468,7 +1468,7 @@ def test_h19_rollback_reentry_after_mid_rollback_kill_with_wal(tmp_path):
 # 24. Batch 4.1.2 T1: W1 真实子进程强杀（删旧 metadata 后、替换正式 DB 前）
 # =============================================================================
 def test_h20_t1_real_kill_overwrite_after_unlink_old_meta(tmp_path):
-    from videokb.storage.backup import _sha256_file
+    from peaktome.storage.backup import _sha256_file
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["v1", "v2"])
@@ -1482,7 +1482,7 @@ def test_h20_t1_real_kill_overwrite_after_unlink_old_meta(tmp_path):
     kill_code = """
 import sys, time
 from pathlib import Path
-from videokb.storage import backup_database
+from peaktome.storage import backup_database
 
 def _hook(pt: str):
     if pt == "after_unlink_old_meta":
@@ -1517,7 +1517,7 @@ backup_database(Path(sys.argv[1]), dest_path=Path(sys.argv[2]), overwrite=True, 
 # 25. Batch 4.1.2 T2: W2 真实子进程强杀（新 DB 替换成功后、写新 metadata 前）
 # =============================================================================
 def test_h21_t2_real_kill_overwrite_after_replace_backup_db(tmp_path):
-    from videokb.storage.backup import _sha256_file
+    from peaktome.storage.backup import _sha256_file
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["v1"])
@@ -1530,7 +1530,7 @@ def test_h21_t2_real_kill_overwrite_after_replace_backup_db(tmp_path):
     kill_code = """
 import sys, time
 from pathlib import Path
-from videokb.storage import backup_database
+from peaktome.storage import backup_database
 
 def _hook(pt: str):
     if pt == "after_replace_backup_db":
@@ -1565,8 +1565,8 @@ backup_database(Path(sys.argv[1]), dest_path=Path(sys.argv[2]), overwrite=True, 
 # =============================================================================
 def test_h22_t3_w1b_fsync_dir_failure_atomic_meta_recovery_and_error_chain(tmp_path, monkeypatch):
     import errno
-    import videokb.storage.backup as bak_mod
-    from videokb.storage.backup import _sha256_file
+    import peaktome.storage.backup as bak_mod
+    from peaktome.storage.backup import _sha256_file
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["m1", "m2"])
@@ -1598,8 +1598,8 @@ def test_h22_t3_w1b_fsync_dir_failure_atomic_meta_recovery_and_error_chain(tmp_p
     assert _sha256_file(target_bak) == orig_db_sha
     assert meta_file.is_file()
     assert meta_file.read_bytes() == orig_meta_bytes
-    assert list(target_bak.parent.glob(".videokb_bak_*")) == []
-    assert list(target_bak.parent.glob(".videokb_json_*")) == []
+    assert list(target_bak.parent.glob(".peaktome_bak_*")) == []
+    assert list(target_bak.parent.glob(".peaktome_json_*")) == []
     ver_a = verify_backup(target_bak)
     assert ver_a.metadata_verified is True and ver_a.item_count == 2
 
@@ -1622,16 +1622,16 @@ def test_h22_t3_w1b_fsync_dir_failure_atomic_meta_recovery_and_error_chain(tmp_p
     assert isinstance(restore_sub_err, OSError)
     # 旧 DB 仍然完好未被破坏，且不存在半截临时文件
     assert _sha256_file(target_bak) == orig_db_sha
-    assert list(target_bak.parent.glob(".videokb_bak_*")) == []
-    assert list(target_bak.parent.glob(".videokb_json_*")) == []
+    assert list(target_bak.parent.glob(".peaktome_bak_*")) == []
+    assert list(target_bak.parent.glob(".peaktome_json_*")) == []
 
 
 # =============================================================================
 # 27. Batch 4.1.2 T4: W3 正式 DB os.replace 失败（不执行真实替换，原子恢复旧 metadata）
 # =============================================================================
 def test_h23_t4_w3_os_replace_failure_preserves_old_db_and_restores_meta(tmp_path, monkeypatch):
-    import videokb.storage.backup as bak_mod
-    from videokb.storage.backup import _sha256_file
+    import peaktome.storage.backup as bak_mod
+    from peaktome.storage.backup import _sha256_file
 
     db_path = tmp_path / "live.db"
     _seed_items(db_path, ["old1", "old2"])
@@ -1659,8 +1659,8 @@ def test_h23_t4_w3_os_replace_failure_preserves_old_db_and_restores_meta(tmp_pat
     assert _sha256_file(target_bak) == orig_db_sha
     assert meta_file.is_file()
     assert meta_file.read_bytes() == orig_meta_bytes
-    assert list(target_bak.parent.glob(".videokb_bak_*")) == []
-    assert list(target_bak.parent.glob(".videokb_json_*")) == []
+    assert list(target_bak.parent.glob(".peaktome_bak_*")) == []
+    assert list(target_bak.parent.glob(".peaktome_json_*")) == []
 
     ver = verify_backup(target_bak)
     assert ver.integrity_ok is True
@@ -1684,7 +1684,7 @@ def test_h24_t5_concurrent_subprocesses_overwrite_exclusive_lock(tmp_path):
     proc_a_code = """
 import sys
 from pathlib import Path
-from videokb.storage import backup_database
+from peaktome.storage import backup_database
 
 def _hook(pt: str):
     if pt == "after_unlink_old_meta":
@@ -1709,7 +1709,7 @@ print(f"A_DONE:{res.sha256}", flush=True)
     proc_b_code = """
 import sys
 from pathlib import Path
-from videokb.storage import RestoreLockError, backup_database
+from peaktome.storage import RestoreLockError, backup_database
 
 try:
     backup_database(Path(sys.argv[1]), dest_path=Path(sys.argv[2]), overwrite=True)
@@ -1767,7 +1767,7 @@ def test_h25_t6_cleanup_concurrent_with_real_slow_backup_subprocess(tmp_path):
     cleanup_code = """
 import sys
 from pathlib import Path
-from videokb.storage import RestoreLockError, cleanup_stale_backup_temps
+from peaktome.storage import RestoreLockError, cleanup_stale_backup_temps
 
 print("B_READY", flush=True)
 sys.stdin.readline()
@@ -1785,7 +1785,7 @@ except RestoreLockError as e:
     backup_code = """
 import json, sys
 from pathlib import Path
-from videokb.storage import backup_database
+from peaktome.storage import backup_database
 
 def _hook(stage: str) -> None:
     if stage == "after_replace_backup_db":
@@ -1838,7 +1838,7 @@ print(json.dumps({"backup_path": str(res.backup_path), "sha256": res.sha256, "co
         committed_db = committed_dbs[0]
         assert committed_db.stat().st_size > 0
         # 临时备份文件已完成原子重命名，不再存在
-        assert list(bdir.glob(".videokb_bak_*.tmp.db")) == []
+        assert list(bdir.glob(".peaktome_bak_*.tmp.db")) == []
 
         # 在进程 A 持有共享维护锁的确定性窗口内触发进程 B 执行 cleanup_stale_backup_temps
         proc_b.stdin.write("go\n")
@@ -1866,8 +1866,8 @@ print(json.dumps({"backup_path": str(res.backup_path), "sha256": res.sha256, "co
     bak_file = Path(info_a["backup_path"])
     assert bak_file == committed_db
     assert bak_file.is_file()
-    assert list(bdir.glob(".videokb_bak_*.tmp.db")) == []
-    assert list(bdir.glob(".videokb_bak_*")) == []
+    assert list(bdir.glob(".peaktome_bak_*.tmp.db")) == []
+    assert list(bdir.glob(".peaktome_bak_*")) == []
     ver = verify_backup(bak_file)
     assert ver.integrity_ok is True
     assert ver.metadata_verified is True
@@ -1880,7 +1880,7 @@ print(json.dumps({"backup_path": str(res.backup_path), "sha256": res.sha256, "co
 # 30. Batch 4.1.2 T7: recover-restore 对正式 DB / WAL / SHM 为 Symlink 的拒绝与证据保护
 # =============================================================================
 def test_h26_t7_recover_restore_rejects_symlink_targets_before_any_mutation(tmp_path, monkeypatch, capsys):
-    import videokb.ui.cli as cli_mod
+    import peaktome.cli as cli_mod
 
     cfg = Config(
         data_dir=tmp_path,
@@ -1897,8 +1897,8 @@ def test_h26_t7_recover_restore_rejects_symlink_targets_before_any_mutation(tmp_
     external_file.write_bytes(b"EXTERNAL_UNTOUCHED_DATA")
 
     # 构造未完成恢复现场（prev_db、staged_db 与 Journal 均在场）
-    prev_db = cfg.db_path.parent / ".videokb_prev_sym123.db"
-    staged_db = cfg.db_path.parent / ".videokb_restore_sym123.tmp.db"
+    prev_db = cfg.db_path.parent / ".peaktome_prev_sym123.db"
+    staged_db = cfg.db_path.parent / ".peaktome_restore_sym123.tmp.db"
     shutil.copy2(bak.backup_path, prev_db)
     shutil.copy2(bak.backup_path, staged_db)
     jpath = restore_journal_path(cfg.db_path)
@@ -1932,7 +1932,7 @@ def test_h26_t7_recover_restore_rejects_symlink_targets_before_any_mutation(tmp_
         assert "符号链接" in capsys.readouterr().err
         assert jpath.exists() and prev_db.exists() and staged_db.exists()
         assert external_file.read_bytes() == b"EXTERNAL_UNTOUCHED_DATA"
-        assert not Path(f"{external_file}.videokb.lock").exists()
+        assert not Path(f"{external_file}.peaktome.lock").exists()
         cfg.db_path.unlink()
         shutil.copy2(bak.backup_path, cfg.db_path)
 
@@ -1961,7 +1961,7 @@ def test_h26_t7_recover_restore_rejects_symlink_targets_before_any_mutation(tmp_
 # 31. Batch 4.1.2 T8: 自定义备份目录清理边界 & recover-restore 清理错误隔离测试
 # =============================================================================
 def test_h27_t8_custom_backup_dir_cleanup_boundary_and_error_isolation(tmp_path, monkeypatch):
-    import videokb.storage.backup as bak_mod
+    import peaktome.storage.backup as bak_mod
 
     db_path = tmp_path / "archive" / "sync_state.db"
     default_bdir = tmp_path / "archive" / "backups"
@@ -1974,10 +1974,10 @@ def test_h27_t8_custom_backup_dir_cleanup_boundary_and_error_isolation(tmp_path,
 
     old_ts = time.time() - 900.0
 
-    # 在外部自定义 safety_backup_dir 与默认 backups 目录分别放置陈旧的 VideoKB 临时文件
-    ext_stale_bak = custom_bdir / ".videokb_bak_111111111111.tmp.db"
-    ext_stale_json = custom_bdir / ".videokb_json_ExtAbc12.tmp"
-    def_stale_bak = default_bdir / ".videokb_bak_222222222222.tmp.db"
+    # 在外部自定义 safety_backup_dir 与默认 backups 目录分别放置陈旧的 PeakTome 临时文件
+    ext_stale_bak = custom_bdir / ".peaktome_bak_111111111111.tmp.db"
+    ext_stale_json = custom_bdir / ".peaktome_json_ExtAbc12.tmp"
+    def_stale_bak = default_bdir / ".peaktome_bak_222222222222.tmp.db"
     for p in (ext_stale_bak, ext_stale_json, def_stale_bak):
         p.write_bytes(b"stale temp content")
         os.utime(p, (old_ts, old_ts))
@@ -2005,7 +2005,7 @@ def test_h27_t8_custom_backup_dir_cleanup_boundary_and_error_isolation(tmp_path,
     assert ev_keep.exists() and ev_meta_keep.exists()
 
     # (c) recover-restore 成功后自动清理默认目录陈旧临时文件；且若清理函数抛异常，绝不影响已完成的回滚成功结果
-    def_stale_bak2 = default_bdir / ".videokb_bak_333333333333.tmp.db"
+    def_stale_bak2 = default_bdir / ".peaktome_bak_333333333333.tmp.db"
     def_stale_bak2.write_bytes(b"stale2")
     os.utime(def_stale_bak2, (old_ts, old_ts))
 

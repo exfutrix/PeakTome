@@ -2,9 +2,9 @@ import json
 
 import pytest
 
-from videokb.config import Config
-from videokb.pipeline import run_failures, run_search
-from videokb.storage import init_db, upsert_item
+from peaktome.config import Config
+from peaktome.pipeline import run_failures, run_search
+from peaktome.storage import init_db, upsert_item
 
 
 def _cfg(tmp_path):
@@ -52,7 +52,7 @@ def test_run_failures(tmp_path):
 
 
 def test_incremental_no_source_does_not_crash(tmp_path):
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     cfg = Config(data_dir=tmp_path, archive_dir=tmp_path / "archive", vault_dir=tmp_path / "vault", db_path=tmp_path / "t.db")
     conn = init_db(cfg.db_path)
@@ -84,7 +84,7 @@ def test_incremental_no_source_does_not_crash(tmp_path):
 def test_analyze_partial_failure_and_redaction(tmp_path):
     import sqlite3
 
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     cfg = Config(data_dir=tmp_path, archive_dir=tmp_path / "archive", vault_dir=tmp_path / "vault", db_path=tmp_path / "t.db")
     conn = init_db(cfg.db_path)
@@ -134,7 +134,7 @@ def test_analyze_partial_failure_and_redaction(tmp_path):
 def test_run_retry_resets_failed(tmp_path):
     import sqlite3
 
-    from videokb.pipeline import run_retry
+    from peaktome.pipeline import run_retry
 
     cfg = Config(data_dir=tmp_path, archive_dir=tmp_path / "archive", vault_dir=tmp_path / "vault", db_path=tmp_path / "t.db")
     conn = init_db(cfg.db_path)
@@ -153,7 +153,7 @@ def test_run_retry_resets_failed(tmp_path):
 
 
 def test_detect_platform():
-    from videokb.pipeline import detect_platform
+    from peaktome.pipeline import detect_platform
 
     assert detect_platform("https://www.youtube.com/watch?v=abc") == "youtube"
     assert detect_platform("https://youtu.be/abc") == "youtube"
@@ -162,7 +162,7 @@ def test_detect_platform():
 
 
 def test_run_topics_aggregates(tmp_path):
-    from videokb.pipeline import run_topics
+    from peaktome.pipeline import run_topics
 
     cfg = Config(data_dir=tmp_path, archive_dir=tmp_path / "archive", vault_dir=tmp_path / "vault", db_path=tmp_path / "t.db")
     conn = init_db(cfg.db_path)
@@ -208,7 +208,7 @@ def _seed_pending(cfg, platform_id, title):
 
 def test_analyze_marks_done_only_on_success(tmp_path):
     import sqlite3
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     cfg = _cfg(tmp_path)
     _seed_pending(cfg, "v1", "标题A")
@@ -236,8 +236,8 @@ def test_analyze_marks_done_only_on_success(tmp_path):
 
 def test_analyze_write_exception_marks_failed(tmp_path, monkeypatch):
     import sqlite3
-    import videokb.pipeline as pl
-    from videokb.pipeline import run_incremental
+    import peaktome.pipeline as pl
+    from peaktome.pipeline import run_incremental
 
     cfg = _cfg(tmp_path)
     _seed_pending(cfg, "v1", "标题")
@@ -258,7 +258,7 @@ def test_analyze_write_exception_marks_failed(tmp_path, monkeypatch):
 
 
 def test_note_relocated_by_identity(tmp_path):
-    from videokb.pipeline import run_incremental, run_reanalyze
+    from peaktome.pipeline import run_incremental, run_reanalyze
 
     cfg = _cfg(tmp_path)
     _seed_pending(cfg, "v1", "原始标题")
@@ -275,14 +275,14 @@ def test_note_relocated_by_identity(tmp_path):
     assert not original.exists()  # 旧路径没有重复文件
     assert moved.exists()  # 移动后的笔记仍在
     # 只有一份同身份笔记
-    from videokb.knowledge import build_identity_map
+    from peaktome.knowledge import build_identity_map
     m = build_identity_map(cfg.vault_dir)
     assert len(m.get(("youtube", "v1"), [])) == 1
 
 
 def test_note_identity_conflict(tmp_path):
     import sqlite3
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     cfg = _cfg(tmp_path)
     _seed_pending(cfg, "v1", "标题")
@@ -304,7 +304,7 @@ def test_note_identity_conflict(tmp_path):
 
 
 def test_run_incremental_passes_none_to_collect(tmp_path):
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     calls = []
 
@@ -335,8 +335,8 @@ def test_run_incremental_passes_none_to_collect(tmp_path):
 def test_f02_reanalyze_batch_limit_only_touches_first_n_and_preserves_other_checkpoints(tmp_path):
     """F-02: 批量 reanalyze --limit N 仅重置并重跑前 N 条，绝不改动其余记录状态或清空其余 Checkpoint。"""
     import sqlite3
-    from videokb.ai.checkpoint import checkpoint_path
-    from videokb.pipeline import run_incremental, run_reanalyze
+    from peaktome.ai.checkpoint import checkpoint_path
+    from peaktome.pipeline import run_incremental, run_reanalyze
 
     cfg = _cfg(tmp_path)
     for i in range(1, 6):
@@ -393,8 +393,8 @@ def test_f02_reanalyze_batch_limit_only_touches_first_n_and_preserves_other_chec
 def test_f02_reanalyze_single_id_isolated_from_other_pending_done_and_failed(tmp_path):
     """F-02: 指定单 ID 重跑时，即使库内存在其他 pending/done/failed 记录，仅处理目标 ID 且不触碰任何其他记录与缓存。"""
     import sqlite3
-    from videokb.ai.checkpoint import checkpoint_path
-    from videokb.pipeline import run_incremental, run_reanalyze
+    from peaktome.ai.checkpoint import checkpoint_path
+    from peaktome.pipeline import run_incremental, run_reanalyze
 
     cfg = _cfg(tmp_path)
     # 前 3 条保持 pending，第 4 条为 failed，第 5 条为目标 done，第 6 条为未完成 ASR
@@ -469,7 +469,7 @@ def test_f02_reanalyze_single_id_isolated_from_other_pending_done_and_failed(tmp
 def test_f02_reanalyze_mixed_statuses_respects_limit(tmp_path):
     """F-02: pending / done / failed 混合状态下批量 reanalyze --limit 2 只影响前 2 条符合条件记录。"""
     import sqlite3
-    from videokb.pipeline import run_reanalyze
+    from peaktome.pipeline import run_reanalyze
 
     cfg = _cfg(tmp_path)
     for pid in ("m_pending", "m_failed", "m_done", "m_tail_failed"):
@@ -513,7 +513,7 @@ def test_f02_reanalyze_mixed_statuses_respects_limit(tmp_path):
 def test_f04_missing_or_invalid_transcript_fails_closed_without_llm(tmp_path, case_name, setup_mode, raw_text):
     """F-04: 逐字稿缺失、为空或仅含无效时间轴/标记时，0 次 LLM 调用、不写空笔记、不标 done 并记录清晰失败原因。"""
     import sqlite3
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     cfg = _cfg(tmp_path)
     if setup_mode == "empty_path":
@@ -570,8 +570,8 @@ def test_f04_missing_or_invalid_transcript_fails_closed_without_llm(tmp_path, ca
 
 def test_f04_generate_note_api_rejects_empty_and_timestamp_only_transcript():
     """F-04: 直接调用 generate_note() API 遇到空或仅含时间轴的逐字稿时，立即抛出 EmptyTranscriptError 且 0 次 LLM 调用。"""
-    from videokb.ai.notes import EmptyTranscriptError, generate_note
-    from videokb.models import Platform, VideoRecord
+    from peaktome.ai.notes import EmptyTranscriptError, generate_note
+    from peaktome.models import Platform, VideoRecord
 
     item = VideoRecord(platform=Platform.YOUTUBE, platform_id="api_empty", title="空逐字稿API测试")
     calls = 0
@@ -597,7 +597,7 @@ def test_f04_generate_note_api_rejects_empty_and_timestamp_only_transcript():
     assert calls == 0
 
     # 非 VTT 的普通文本或 SRT 字幕若以 "Note ..." / "Style" / "Language: ..." 开头，不得误判为空
-    from videokb.ai.notes import validate_transcript_text
+    from peaktome.ai.notes import validate_transcript_text
 
     assert validate_transcript_text("Note that Python 3.12 improves performance significantly.")[0] is True
     assert validate_transcript_text("1\n00:00:00,000 --> 00:00:03,000\nNote how fast this runs\n")[0] is True
@@ -607,8 +607,8 @@ def test_f04_generate_note_api_rejects_empty_and_timestamp_only_transcript():
 def test_f06_pre_llm_eligibility_skips_paid_calls_for_locked_exists_conflict_and_unindexed_target(tmp_path):
     """F-06: manual_lock / skipped_exists / identity_conflict / 无身份碰撞文件均在 LLM 前被拦，0 次调用且保留 Checkpoint。"""
     import sqlite3
-    from videokb.ai.checkpoint import checkpoint_path
-    from videokb.pipeline import run_incremental
+    from peaktome.ai.checkpoint import checkpoint_path
+    from peaktome.pipeline import run_incremental
 
     cfg = _cfg(tmp_path)
     cache_dir = cfg.archive_dir / "analysis_cache"
@@ -681,7 +681,7 @@ def test_f06_pre_llm_eligibility_skips_paid_calls_for_locked_exists_conflict_and
 def test_f06_final_write_still_protects_against_toctou_lock_during_llm(tmp_path):
     """F-06: 即使预检时笔记未锁定，在 LLM 执行中途被用户改为 manual_lock: true，最终写入仍必须 fail-closed 拦截。"""
     import sqlite3
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     cfg = _cfg(tmp_path)
     _seed_pending(cfg, "v_toctou", "并发改锁测试")
@@ -731,7 +731,7 @@ def test_f03_sqlite_write_lock_released_before_asr_allows_concurrent_writer(tmp_
     """F-03: adapter.download() 更新路径后必须立即 commit，确保长时间 ASR 期间其他连接可立即写入 SQLite。"""
     import sqlite3
     from pathlib import Path
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     cfg = _cfg(tmp_path)
     conn = init_db(cfg.db_path)
@@ -795,7 +795,7 @@ def test_f03_sqlite_write_lock_released_before_asr_allows_concurrent_writer(tmp_
 def test_f19_materialized_cursors_clean_across_commits_rollbacks_and_wal_checkpoint(tmp_path):
     """F-19: 物化游标后跨 commit/rollback 多条批量处理保持一致，且完成后 WAL 可顺利 TRUNCATE checkpoint。"""
     import sqlite3
-    from videokb.pipeline import run_incremental
+    from peaktome.pipeline import run_incremental
 
     cfg = _cfg(tmp_path)
     for pid in ("c1", "c2", "c3"):
@@ -847,7 +847,7 @@ def test_wave0c_empty_asr_never_marked_done_and_retry_asr_recovers(tmp_path):
     """Wave 0-C (NEW-P1-02): 空/无效 SRT 绝不标 asr_status='done'，且 retry --stage asr 可恢复。"""
     import sqlite3
     from pathlib import Path
-    from videokb.pipeline import run_incremental, run_retry
+    from peaktome.pipeline import run_incremental, run_retry
 
     cfg = _cfg(tmp_path)
     media = cfg.archive_dir / "media" / "sticky1.m4a"
@@ -918,9 +918,9 @@ def test_wave0e_only_ids_empty_and_single_add_strict_isolation(tmp_path, monkeyp
     """Wave 0-E (NEW-P1-04): only_ids=[] 严格 0 处理；run_add 严格隔离历史队列；重复 URL 不误计导入数；iesdouyin 识别。"""
     import sqlite3
     from pathlib import Path
-    import videokb.pipeline as pl
-    from videokb.models import Platform, VideoRecord
-    from videokb.pipeline import detect_platform, run_add, run_incremental
+    import peaktome.pipeline as pl
+    from peaktome.models import Platform, VideoRecord
+    from peaktome.pipeline import detect_platform, run_add, run_incremental
 
     # 1) iesdouyin.com 识别为 douyin，并在 run_add 中拒绝 URL 导入
     assert detect_platform("https://www.iesdouyin.com/share/video/7000000000000000001/") == "douyin"

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from videokb.transcription.videocaptioner import (
+from peaktome.transcription.videocaptioner import (
     DEFAULT_ASR_ENGINE,
     VideoCaptionerTranscriber,
     resolve_asr_engine_chain,
@@ -120,7 +120,7 @@ def test_videocaptioner_redacts_secrets_in_stderr_and_propagates_timeout(tmp_pat
 
 
 def test_asr_default_config_is_bijian_and_parses_fallback_env(monkeypatch):
-    from videokb.config import load_config
+    from peaktome.config import load_config
 
     monkeypatch.delenv("ASR_ENGINE", raising=False)
     monkeypatch.delenv("ASR_FALLBACK_ENGINES", raising=False)
@@ -286,9 +286,9 @@ def test_asr_all_engines_fail_raises_aggregated_redacted_error(tmp_path, monkeyp
 
 
 def test_pipeline_media_url_ingest_wires_asr_fallback_chain(tmp_path, monkeypatch):
-    import videokb.local_server as ls
-    import videokb.pipeline as pl
-    from videokb.config import Config
+    import peaktome.local_server as ls
+    import peaktome.pipeline as pl
+    from peaktome.config import Config
 
     cfg = Config(
         data_dir=tmp_path,
@@ -332,7 +332,7 @@ def test_pipeline_media_url_ingest_wires_asr_fallback_chain(tmp_path, monkeypatc
         def structured_json(self, messages, *, temperature=0.2):
             return {
                 "category": "AI与大模型",
-                "tags": ["KnowReel"],
+                "tags": ["PeakTome"],
                 "one_line_takeaway": "ASR 自动兜底生成测试笔记",
                 "core_points": ["默认切至 bijian", "jianying ret 3512 自动兜底"],
                 "actionable_steps_or_code": "配置 ASR_FALLBACK_ENGINES",

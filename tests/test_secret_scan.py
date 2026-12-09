@@ -70,7 +70,7 @@ def test_normal_docs_and_placeholders_do_not_false_positive():
         "Authorization: Bearer <your-token>",
         "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----",
         "-----BEGIN PUBLIC KEY-----\nMIIB...\n-----END PUBLIC KEY-----",
-        "Windows: %LOCALAPPDATA%/videokb | Linux: ~/.local/share/videokb",
+        "Windows: %LOCALAPPDATA%/peaktome | Linux: ~/.local/share/peaktome",
         "cookie 字段请保存在密码管理器，不要提交到仓库。",
     ]
     for sample in doc_samples:

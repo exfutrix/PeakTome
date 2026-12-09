@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from videokb.models import Platform, VideoRecord
-from videokb.transcription.strategy import obtain_transcript
+from peaktome.models import Platform, VideoRecord
+from peaktome.transcription.strategy import obtain_transcript
 
 
 class _NoopAdapter:
@@ -23,7 +23,7 @@ def test_obtain_transcript_reuses_existing(tmp_path):
 
 
 def test_download_subtitles_no_cross_talk(tmp_path, monkeypatch):
-    from videokb.media import ytdlp
+    from peaktome.media import ytdlp
 
     class _FakeYDL:
         def __init__(self, opts):
@@ -45,7 +45,7 @@ def test_download_subtitles_no_cross_talk(tmp_path, monkeypatch):
 
 
 def test_download_subtitles_scoped(tmp_path, monkeypatch):
-    from videokb.media import ytdlp
+    from peaktome.media import ytdlp
 
     class _FakeYDL:
         def __init__(self, opts):
@@ -72,8 +72,8 @@ def test_download_subtitles_scoped(tmp_path, monkeypatch):
 def test_wave0c_invalid_existing_or_official_srt_does_not_block_asr_recovery(tmp_path):
     """Wave 0-C (NEW-P1-02): 0 字节/纯时间轴既有 SRT 或官方字幕不得阻断 ASR 重试与原子替换。"""
     import pytest
-    from videokb.ai.notes import EmptyTranscriptError
-    from videokb.utils.paths import platform_scoped_dir, safe_identity_stem
+    from peaktome.ai.notes import EmptyTranscriptError
+    from peaktome.utils.paths import platform_scoped_dir, safe_identity_stem
 
     media = tmp_path / "audio.m4a"
     media.write_bytes(b"fake-audio")
@@ -127,9 +127,9 @@ def test_wave0c_invalid_existing_or_official_srt_does_not_block_asr_recovery(tmp
 def test_wave0d_f11_subtitles_and_existing_vtt_skip_audio_download(tmp_path):
     """Wave 0-D (F-11): 命中官方字幕或已有有效 .srt/.vtt 时绝不触发音频下载与 ASR。"""
     import sqlite3
-    from videokb.config import Config
-    from videokb.pipeline import run_incremental
-    from videokb.storage import init_db, upsert_item
+    from peaktome.config import Config
+    from peaktome.pipeline import run_incremental
+    from peaktome.storage import init_db, upsert_item
 
     cfg = Config(
         data_dir=tmp_path,
@@ -212,7 +212,7 @@ def test_wave0d_f11_subtitles_and_existing_vtt_skip_audio_download(tmp_path):
 
 def test_wave0d_f12_subtitle_language_and_format_priority(tmp_path, monkeypatch):
     """Wave 0-D (F-12): 语言优先级高于格式（中文 VTT > 英文 SRT），同语言 SRT > VTT，跳过空文件，不按字母序误选。"""
-    from videokb.media import ytdlp
+    from peaktome.media import ytdlp
 
     seen_opts: list[dict] = []
 
@@ -278,9 +278,9 @@ def test_wave0d_f12_subtitle_language_and_format_priority(tmp_path, monkeypatch)
 def test_wave0d_pipeline_final_guard_rejects_empty_transcript_from_obtain_transcript(tmp_path, monkeypatch):
     """确认 pipeline 落库 asr_status='done' 前的终道校验直接阻断异常空文件。"""
     import sqlite3
-    import videokb.pipeline as pl
-    from videokb.config import Config
-    from videokb.storage import init_db, upsert_item
+    import peaktome.pipeline as pl
+    from peaktome.config import Config
+    from peaktome.storage import init_db, upsert_item
 
     cfg = Config(
         data_dir=tmp_path,
