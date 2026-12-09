@@ -214,16 +214,8 @@ def run_watch(
             conn.close()
 
     def _get_queue_status() -> dict[str, Any]:
-        try:
-            doc = run_doctor(config_loader(), env_file=env_path if env_path.exists() else None)
-            doc_brief = {"overall_status": doc.overall_status, "exit_code": doc.exit_code}
-        except Exception:
-            doc_brief = {"overall_status": "UNKNOWN"}
-        return {
-            "doctor": doc_brief,
-            "queue": {"detected": stats["detected"], "processed": stats["processed"], "failed": stats["failed"]},
-            "health": "ok" if doc_brief.get("overall_status") == "PASS" else "degraded",
-        }
+        # 只返回队列统计，绝不在此运行全套 doctor（doctor 结果走 ConsoleBackend 的内存缓存）
+        return {"detected": stats["detected"], "processed": stats["processed"], "failed": stats["failed"]}
 
     backend = ConsoleBackend(
         hub=hub,

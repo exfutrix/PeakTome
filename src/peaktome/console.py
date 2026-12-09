@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,6 +81,10 @@ def mask_api_key(value: str) -> str:
     if len(v) <= 8:
         return "*" * len(v)
     return v[:3] + "****" + v[-4:]
+
+
+def _now_epoch() -> int:
+    return int(time.time())
 
 
 def update_env_file(env_path: Path, updates: dict[str, str]) -> set[str]:
@@ -175,6 +180,8 @@ class ConsoleBackend:
         self._trigger_sync_douyin = trigger_sync_douyin
         self._retry_task = retry_task
         self._get_queue_status = get_queue_status
+        self._doctor_cache: dict[str, Any] | None = None
+        self._checked_at: int | None = None
 
     def get_config(self) -> dict[str, Any]:
         cfg = self._get_cfg()
@@ -236,7 +243,11 @@ class ConsoleBackend:
         return self._list_items(status)
 
     def run_doctor(self) -> dict[str, Any]:
-        return self._run_doctor_action()
+        result = self._run_doctor_action()
+        self._doctor_cache = result
+        self._checked_at = _now_epoch()
+        self.hub.publish({"type": "doctor", "doctor": result, "checked_at": self._checked_at})
+        return result
 
     def run_backup(self) -> dict[str, Any]:
         return self._run_backup_action()
@@ -248,7 +259,16 @@ class ConsoleBackend:
         return self._retry_task(platform, platform_id)
 
     def status(self) -> dict[str, Any]:
-        return self._get_queue_status()
+        # 只读缓存：绝不在此同步执行全套 doctor（结果走 run_doctor 的缓存）
+        queue = self._get_queue_status()
+        if self._doctor_cache is None:
+            doctor = {"overall_status": "unchecked", "checked_at": None}
+            health = "unknown"
+        else:
+            doctor = {**self._doctor_cache, "checked_at": self._checked_at}
+            overall = doctor.get("overall_status", "UNKNOWN")
+            health = "ok" if overall == "PASS" else ("fail" if overall == "FAIL" else "degraded")
+        return {"doctor": doctor, "queue": queue, "health": health}
 
 
 INDEX_HTML = """<!doctype html>
@@ -280,7 +300,7 @@ INDEX_HTML = """<!doctype html>
     <button id="submit">投递</button>
   </div>
   <div class="muted" style="margin-top:6px">桌面控制台 · 手机端刷到的视频可直接把链接粘贴到这里投递，或通过浏览器插件一键收取</div>
-  <div class="row" style="margin-top:8px"><span class="dot" id="health-dot"></span> <span id="health-text" class="muted">连接中…</span></div>
+  <div class="row" style="margin-top:8px;cursor:pointer" id="health-row" title="点击重新体检"><span class="dot" id="health-dot"></span> <span id="health-text" class="muted">连接中…</span></div>
 </div>
 
 <div class="card">
@@ -328,6 +348,7 @@ function connectSSE() {
     if (ev.type === 'snapshot') { $('#log').textContent = ''; (ev.events || []).forEach(x => logLine(x.ts + ' ' + x.msg)); }
     else if (ev.type === 'log') { logLine(ev.ts + ' ' + ev.msg); }
     else if (ev.type === 'status') { renderTasks(ev.tasks || []); }
+    else if (ev.type === 'doctor') { renderHealth({doctor: Object.assign({}, ev.doctor, {checked_at: ev.checked_at})}); }
   };
   es.onerror = () => { es.close(); setTimeout(connectSSE, 2000); };
 }
@@ -356,16 +377,30 @@ $('#submit').onclick = async () => {
 };
 
 // 健康灯
+function ago(ts) {
+  if (!ts) return '未体检';
+  const s = Math.floor(Date.now()/1000 - ts);
+  if (s < 60) return s + ' 秒前';
+  if (s < 3600) return Math.floor(s/60) + ' 分钟前';
+  return Math.floor(s/3600) + ' 小时前';
+}
+function renderHealth(j) {
+  const d = $('#health-dot'); const t = $('#health-text');
+  const doc = j.doctor || {};
+  const st = doc.overall_status;
+  if (!st || st === 'unchecked') { d.className = 'dot'; t.textContent = '未体检，点击检查'; return; }
+  d.className = 'dot ' + (st === 'PASS' ? 'ok' : st === 'FAIL' ? 'fail' : 'warn');
+  t.textContent = 'doctor: ' + st + ' · 上次体检：' + ago(doc.checked_at);
+}
 async function refreshStatus() {
-  try {
-    const j = await (await fetch('/api/status')).json();
-    const d = $('#health-dot'); const t = $('#health-text');
-    const st = (j.doctor || {}).overall_status || 'UNKNOWN';
-    d.className = 'dot ' + (st === 'PASS' ? 'ok' : st === 'FAIL' ? 'fail' : 'warn');
-    t.textContent = 'doctor: ' + st + ' | 队列: ' + (j.queue ? JSON.stringify(j.queue) : '-');
-  } catch (_) {}
+  try { renderHealth(await (await fetch('/api/status')).json()); } catch (_) {}
 }
 refreshStatus(); setInterval(refreshStatus, 10000);
+$('#health-row').onclick = async () => {
+  $('#health-text').textContent = '体检中…';
+  try { await fetch('/api/actions/doctor', {method:'POST'}); } catch (_) {}
+  await refreshStatus();
+};
 
 // 配置
 async function loadConfig() {
@@ -406,7 +441,7 @@ document.querySelectorAll('[data-status]').forEach(b => b.onclick = () => { curr
 async function act(path) {
   const j = await (await fetch(path, {method:'POST'})).json();
   logLine('[动作] ' + path + ' -> ' + JSON.stringify(j));
-  if (path === '/api/actions/doctor') { $('#health-text').textContent = 'doctor: ' + (j.overall_status || '?'); }
+  if (path === '/api/actions/doctor') { await refreshStatus(); }
 }
 $('#doctor').onclick = () => act('/api/actions/doctor');
 $('#backup').onclick = () => act('/api/actions/backup');

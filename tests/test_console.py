@@ -44,7 +44,7 @@ def _backend(tmp_path: Path, cfg: Config | None = None, hub: ConsoleHub | None =
         run_backup_action=lambda: {"ok": True, "backup_path": "/tmp/x.db"},
         trigger_sync_douyin=lambda: {"queued": True},
         retry_task=lambda p, i: True,
-        get_queue_status=lambda: {"doctor": {"overall_status": "PASS"}, "queue": {}},
+        get_queue_status=lambda: {"detected": 0, "processed": 0, "failed": 0},
     )
 
 
@@ -219,3 +219,41 @@ def test_sse_endpoint_sends_snapshot(tmp_path):
         conn.close()
     finally:
         server.stop()
+
+
+def test_status_uses_cached_doctor_unchecked_then_cached(tmp_path):
+    hub = ConsoleHub()
+    calls = {"n": 0}
+
+    def _doctor_action():
+        calls["n"] += 1
+        return {"overall_status": "PASS", "exit_code": 0}
+
+    backend = ConsoleBackend(
+        hub=hub,
+        get_cfg=lambda: _cfg(tmp_path),
+        env_path=tmp_path / ".env",
+        list_items=lambda s: [],
+        run_doctor_action=_doctor_action,
+        run_backup_action=lambda: {"ok": True},
+        trigger_sync_douyin=lambda: {"queued": True},
+        retry_task=lambda p, i: True,
+        get_queue_status=lambda: {"detected": 1, "processed": 2, "failed": 0},
+    )
+    # 未体检：status 绝不跑 doctor，返回 unchecked
+    st = backend.status()
+    assert st["doctor"]["overall_status"] == "unchecked"
+    assert st["doctor"]["checked_at"] is None
+    assert calls["n"] == 0
+
+    # 显式触发：缓存 + 广播 + 时间戳
+    res = backend.run_doctor()
+    assert res["overall_status"] == "PASS"
+    assert calls["n"] == 1
+
+    # 再次 status：走缓存，不再跑 doctor
+    st2 = backend.status()
+    assert st2["doctor"]["overall_status"] == "PASS"
+    assert st2["doctor"]["checked_at"] is not None
+    assert st2["health"] == "ok"
+    assert calls["n"] == 1
