@@ -161,8 +161,18 @@
 
       if (resp.status === 202) {
         const ack = await resp.json();
-        const modeHint = ack.has_subtitles ? "（已附带字幕，跳过下载与 ASR）" : "";
-        setStatus(`已发送，后台生成笔记中…${modeHint}`, false);
+        if (ack.has_subtitles) {
+          const srcHint =
+            fullData.subtitle_source === "innertube_transcript"
+              ? "（已通过站内转录稿直投字幕，跳过下载与 ASR）"
+              : "（已附带字幕，跳过下载与 ASR）";
+          setStatus(`已发送，后台生成笔记中…${srcHint}`, false);
+        } else {
+          const reason = fullData.subtitle_error
+            ? `（${fullData.subtitle_error}）`
+            : "";
+          setStatus(`字幕提取为空${reason}，已回退本地下载模式`, true);
+        }
         sendBtn.textContent = "已发送 ✓";
       } else {
         const errData = await resp.json().catch(() => ({}));

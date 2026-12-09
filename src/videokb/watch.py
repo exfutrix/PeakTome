@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from videokb.config import Config
 from videokb.local_server import DEFAULT_LOCAL_PORT, LocalIngestServer
-from videokb.pipeline import run_add, run_ingest_payload
+from videokb.pipeline import normalize_subtitles_to_srt, run_add, run_ingest_payload
 from videokb.utils.clipboard import read_clipboard_text
 from videokb.utils.log import redact_secrets
 from videokb.utils.notify import send_desktop_notification
@@ -179,11 +179,32 @@ def run_watch(
 
         if dry_run:
             stats["dry_run"] += 1
-            src_label = "浏览器直投" if task.source == "http" else "剪贴板"
-            out_fn(f"[dry-run] 检测到新视频链接（{src_label}）：{url}")
+            if task.source == "http" and task.payload is not None:
+                srt_preview = normalize_subtitles_to_srt(
+                    subtitles_srt=task.payload.get("subtitles_srt"),
+                    subtitles=task.payload.get("subtitles"),
+                )
+                sub_info = f"含有效字幕 {len(srt_preview)} 字符" if srt_preview else "未附带有效字幕"
+                out_fn(f"[dry-run] 检测到新视频链接（浏览器直投，{sub_info}）：{url}")
+            else:
+                out_fn(f"[dry-run] 检测到新视频链接（剪贴板）：{url}")
             return
 
-        out_fn(f"[处理中] {url}")
+        if task.source == "http" and task.payload is not None:
+            raw_srt = task.payload.get("subtitles_srt")
+            raw_list = task.payload.get("subtitles")
+            valid_srt = normalize_subtitles_to_srt(subtitles_srt=raw_srt, subtitles=raw_list)
+            if valid_srt:
+                out_fn(f"[HTTP直投] 收到字幕（{len(valid_srt)} 字符），跳过 yt-dlp 直接生成笔记：{url}")
+            else:
+                has_raw = bool(
+                    (isinstance(raw_srt, str) and raw_srt.strip())
+                    or (isinstance(raw_list, list) and len(raw_list) > 0)
+                )
+                reason = "附带字幕未通过有效正文校验" if has_raw else "扩展未附带字幕"
+                out_fn(f"[HTTP直投] 未收到有效字幕（原因：{reason}），回退至标准流程：{url}")
+        else:
+            out_fn(f"[处理中] {url}")
         notifier(NOTIFY_TITLE, MSG_STARTED, enabled=notify)
 
         outcome: dict[str, Any] = {}

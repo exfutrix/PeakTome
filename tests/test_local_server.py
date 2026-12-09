@@ -143,10 +143,15 @@ def test_local_server_rejects_non_loopback_host_and_bad_port():
 def test_subtitle_direct_ingest_skips_download_and_asr_and_generates_v2_note(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
 
-    # 若意外触发 yt-dlp / run_add，立即报错以证明直投路径 0 下载、0 ASR
+    # 若意外触发 yt-dlp / get_adapter / run_add，立即报错以证明直投路径 0 下载、0 ASR、0 yt-dlp
+    import videokb.media.ytdlp as ytdlp_mod
     import videokb.pipeline as pl
 
     monkeypatch.setattr(pl, "run_add", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call run_add")))
+    monkeypatch.setattr(pl, "get_adapter", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call get_adapter")))
+    monkeypatch.setattr(ytdlp_mod, "extract_info", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call yt-dlp extract_info")))
+    monkeypatch.setattr(ytdlp_mod, "download_media", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call yt-dlp download_media")))
+    monkeypatch.setattr(ytdlp_mod, "download_subtitles", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call yt-dlp download_subtitles")))
 
     class _MockProvider:
         name = "mock"
@@ -300,3 +305,64 @@ def test_watch_consumes_http_and_clipboard_tasks_serially_with_dedup(tmp_path):
     ]
     assert stats["processed"] == 2
     assert stats["skipped_duplicate"] == 1
+
+
+def test_watch_http_direct_ingest_observability_logs(tmp_path):
+    cfg = _cfg(tmp_path)
+    q: queue.Queue[WatchTask] = queue.Queue()
+    # 1) 带有效字幕的 HTTP 直投任务
+    q.put(
+        WatchTask(
+            source="http",
+            url="https://youtu.be/KRPaYW5KEO8",
+            payload={
+                "url": "https://youtu.be/KRPaYW5KEO8",
+                "title": "With Subtitles",
+                "subtitles_srt": "1\n00:00:00,000 --> 00:00:05,000\n有效直投字幕内容。\n",
+            },
+        )
+    )
+    # 2) 未附带字幕的 HTTP 任务
+    q.put(
+        WatchTask(
+            source="http",
+            url="https://youtu.be/NOSUBVID001",
+            payload={"url": "https://youtu.be/NOSUBVID001", "title": "No Subtitles"},
+        )
+    )
+    # 3) 附带空壳字幕的 HTTP 任务
+    q.put(
+        WatchTask(
+            source="http",
+            url="https://youtu.be/EMPTYSUB002",
+            payload={
+                "url": "https://youtu.be/EMPTYSUB002",
+                "subtitles_srt": "1\n00:00:00,000 --> 00:00:02,000\n   \n",
+            },
+        )
+    )
+
+    logs: list[str] = []
+
+    def _mock_ingest(c, payload, *, _outcome=None):
+        return {"platform": "youtube", "imported": 1, "matched": 1, "titles": [payload.get("title") or "T"], "notes": 1}
+
+    stats = run_watch(
+        cfg,
+        interval=0.05,
+        enable_server=False,
+        clipboard_reader=lambda: "",
+        notifier=lambda *a, **kw: True,
+        ingest_handler=_mock_ingest,
+        sleep_fn=lambda _: None,
+        out_fn=logs.append,
+        max_polls=1,
+        task_queue=q,
+    )
+
+    assert stats["processed"] == 3
+    joined = "\n".join(logs)
+    assert "[HTTP直投] 收到字幕（" in joined
+    assert "跳过 yt-dlp 直接生成笔记" in joined
+    assert "[HTTP直投] 未收到有效字幕（原因：扩展未附带字幕），回退至标准流程" in joined
+    assert "[HTTP直投] 未收到有效字幕（原因：附带字幕未通过有效正文校验），回退至标准流程" in joined

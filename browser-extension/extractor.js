@@ -70,24 +70,117 @@
   }
 
   function parseYouTubeXml(xmlText) {
+    if (!xmlText || !String(xmlText).trim()) return "";
     try {
       const parser = new DOMParser();
       const doc = parser.parseFromString(xmlText, "text/xml");
-      const nodes = Array.from(doc.getElementsByTagName("text"));
-      const cues = nodes.map((n) => {
-        const startSec = parseFloat(n.getAttribute("start") || "0") || 0;
-        const durSec = parseFloat(n.getAttribute("dur") || "2") || 2;
-        const text = decodeHtmlEntities(n.textContent || "").replace(/\s+/g, " ").trim();
-        return {
-          startMs: Math.round(startSec * 1000),
-          endMs: Math.round((startSec + durSec) * 1000),
-          text,
-        };
-      });
-      return cuesToSrt(cues);
+      const textNodes = Array.from(doc.getElementsByTagName("text"));
+      if (textNodes.length) {
+        const cues = textNodes.map((n) => {
+          const startSec = parseFloat(n.getAttribute("start") || "0") || 0;
+          const durSec = parseFloat(n.getAttribute("dur") || "2") || 2;
+          const text = decodeHtmlEntities(n.textContent || "").replace(/\s+/g, " ").trim();
+          return {
+            startMs: Math.round(startSec * 1000),
+            endMs: Math.round((startSec + durSec) * 1000),
+            text,
+          };
+        });
+        return cuesToSrt(cues);
+      }
+      // 兼容 timedtext srv3 格式：<p t="startMs" d="durMs"><s>text</s></p>
+      const pNodes = Array.from(doc.getElementsByTagName("p"));
+      if (pNodes.length) {
+        const cues = pNodes.map((n) => {
+          const startMs = parseInt(n.getAttribute("t") || "0", 10) || 0;
+          const durMs = parseInt(n.getAttribute("d") || "2000", 10) || 2000;
+          const text = decodeHtmlEntities(n.textContent || "").replace(/\s+/g, " ").trim();
+          return { startMs, endMs: startMs + durMs, text };
+        });
+        return cuesToSrt(cues);
+      }
+      return "";
     } catch (_e) {
       return "";
     }
+  }
+
+  function findTranscriptParams(root) {
+    if (!root || typeof root !== "object") return "";
+    const stack = [root];
+    const visited = new Set();
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== "object" || visited.has(cur)) continue;
+      visited.add(cur);
+      if (
+        cur.getTranscriptEndpoint &&
+        typeof cur.getTranscriptEndpoint === "object" &&
+        typeof cur.getTranscriptEndpoint.params === "string" &&
+        cur.getTranscriptEndpoint.params.trim()
+      ) {
+        return cur.getTranscriptEndpoint.params.trim();
+      }
+      if (Array.isArray(cur)) {
+        for (let i = cur.length - 1; i >= 0; i -= 1) {
+          stack.push(cur[i]);
+        }
+      } else {
+        const vals = Object.values(cur);
+        for (let i = vals.length - 1; i >= 0; i -= 1) {
+          stack.push(vals[i]);
+        }
+      }
+    }
+    return "";
+  }
+
+  function parseInnertubeTranscript(jsonData) {
+    if (!jsonData || typeof jsonData !== "object") return "";
+    const segments = [];
+    const stack = [jsonData];
+    const visited = new Set();
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== "object" || visited.has(cur)) continue;
+      visited.add(cur);
+      if (cur.transcriptSegmentRenderer && typeof cur.transcriptSegmentRenderer === "object") {
+        segments.push(cur.transcriptSegmentRenderer);
+        continue;
+      }
+      if (Array.isArray(cur)) {
+        for (let i = cur.length - 1; i >= 0; i -= 1) {
+          stack.push(cur[i]);
+        }
+      } else {
+        const vals = Object.values(cur);
+        for (let i = vals.length - 1; i >= 0; i -= 1) {
+          stack.push(vals[i]);
+        }
+      }
+    }
+    if (!segments.length) return "";
+    const cues = [];
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      const snippet = seg.snippet || {};
+      let text = "";
+      if (Array.isArray(snippet.runs)) {
+        text = snippet.runs.map((r) => (r && r.text ? String(r.text) : "")).join("");
+      } else if (typeof snippet.simpleText === "string") {
+        text = snippet.simpleText;
+      }
+      text = text.replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const startMs = Math.max(0, Number(seg.startMs) || 0);
+      let endMs = Number(seg.endMs) || 0;
+      if (endMs <= startMs) {
+        const nextStart = i + 1 < segments.length ? Number(segments[i + 1].startMs) || 0 : 0;
+        endMs = nextStart > startMs ? nextStart : startMs + 2500;
+      }
+      cues.push({ startMs, endMs, text });
+    }
+    return cuesToSrt(cues);
   }
 
   async function fetchYouTubeSubtitlesSrt(track) {
@@ -100,7 +193,7 @@
         const rawText = await jsonResp.text();
         if (rawText && rawText.trim().startsWith("{")) {
           const srt = parseYouTubeJson3(JSON.parse(rawText));
-          if (srt) return srt;
+          if (srt && srt.trim()) return srt;
         }
       }
     } catch (_e) {
@@ -110,13 +203,86 @@
       const xmlResp = await fetch(baseUrl, { credentials: "include" });
       if (xmlResp.ok) {
         const xmlText = await xmlResp.text();
-        const srt = parseYouTubeXml(xmlText);
-        if (srt) return srt;
+        if (xmlText && xmlText.trim()) {
+          const srt = parseYouTubeXml(xmlText);
+          if (srt && srt.trim()) return srt;
+        }
       }
     } catch (_e) {
       return "";
     }
     return "";
+  }
+
+  function getYtCfgValue(key) {
+    try {
+      if (window.ytcfg && typeof window.ytcfg.get === "function") {
+        const val = window.ytcfg.get(key);
+        if (val !== undefined && val !== null) return val;
+      }
+      if (window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_[key] !== undefined) {
+        return window.ytcfg.data_[key];
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  async function resolveYouTubeInitialData(videoId) {
+    try {
+      const initData = window.ytInitialData;
+      if (initData && typeof initData === "object") {
+        const currentVid =
+          initData.currentVideoEndpoint &&
+          initData.currentVideoEndpoint.watchEndpoint &&
+          initData.currentVideoEndpoint.watchEndpoint.videoId;
+        if (!currentVid || currentVid === videoId) {
+          const params = findTranscriptParams(initData);
+          if (params) return initData;
+        }
+      }
+    } catch (_e) {}
+
+    try {
+      const r = await fetch(window.location.href, { credentials: "include" });
+      if (r.ok) {
+        const html = await r.text();
+        const parsed =
+          extractJsonObjectAfterMarker(html, "var ytInitialData =") ||
+          extractJsonObjectAfterMarker(html, "ytInitialData =");
+        if (parsed && typeof parsed === "object") {
+          return parsed;
+        }
+      }
+    } catch (_e) {}
+    return window.ytInitialData || null;
+  }
+
+  async function fetchYouTubeInnertubeTranscriptSrt(videoId) {
+    const initData = await resolveYouTubeInitialData(videoId);
+    const params = findTranscriptParams(initData);
+    if (!params) return "";
+
+    const apiKey = getYtCfgValue("INNERTUBE_API_KEY");
+    const context = getYtCfgValue("INNERTUBE_CONTEXT");
+    if (!apiKey || !context) return "";
+
+    try {
+      const resp = await fetch(
+        `/youtubei/v1/get_transcript?key=${encodeURIComponent(String(apiKey))}&prettyPrint=false`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ context, params }),
+        }
+      );
+      if (!resp.ok) return "";
+      const rawText = await resp.text();
+      if (!rawText || !rawText.trim().startsWith("{")) return "";
+      return parseInnertubeTranscript(JSON.parse(rawText));
+    } catch (_e) {
+      return "";
+    }
   }
 
   function getYouTubeVideoId() {
@@ -227,10 +393,29 @@
     const publishTime = String(micro.publishDate || micro.uploadDate || "").slice(0, 10);
 
     let subtitlesSrt = "";
-    if (includeSubtitles && bestTrack) {
-      subtitlesSrt = await fetchYouTubeSubtitlesSrt(bestTrack);
+    let subtitleSource = "";
+    let subtitleError = "";
+    if (includeSubtitles) {
+      if (bestTrack) {
+        subtitlesSrt = await fetchYouTubeSubtitlesSrt(bestTrack);
+        if (subtitlesSrt) {
+          subtitleSource = "caption_track";
+        }
+      }
+      if (!subtitlesSrt) {
+        subtitlesSrt = await fetchYouTubeInnertubeTranscriptSrt(videoId);
+        if (subtitlesSrt) {
+          subtitleSource = "innertube_transcript";
+        }
+      }
+      if (!subtitlesSrt) {
+        subtitleError = bestTrack
+          ? "captionTracks 返回空响应且站内 get_transcript 未获取到字幕"
+          : "当前视频未提供可用字幕轨道";
+      }
     }
 
+    const hasTranscriptFallback = Boolean(findTranscriptParams(window.ytInitialData));
     return {
       supported: true,
       platform: "youtube",
@@ -240,8 +425,10 @@
       description,
       publish_time: publishTime,
       duration,
-      has_subtitles: Boolean(bestTrack),
+      has_subtitles: Boolean(bestTrack || hasTranscriptFallback),
       subtitle_lang: bestTrack ? String(bestTrack.languageCode || "") : "",
+      subtitle_source: subtitleSource,
+      subtitle_error: subtitleError,
       subtitles_srt: subtitlesSrt,
     };
   }
@@ -337,6 +524,17 @@
       subtitles_srt: subtitlesSrt,
     };
   }
+
+  window.__KNOWREEL_HELPERS__ = {
+    formatSrtTimeMs,
+    cuesToSrt,
+    findTranscriptParams,
+    parseInnertubeTranscript,
+    parseYouTubeJson3,
+    parseYouTubeXml,
+    fetchYouTubeSubtitlesSrt,
+    fetchYouTubeInnertubeTranscriptSrt,
+  };
 
   window.__KNOWREEL_EXTRACT__ = async function (options) {
     const includeSubtitles = Boolean(options && options.includeSubtitles);
