@@ -81,6 +81,8 @@ def test_browser_extension_js_syntax_and_srt_payload_contract():
                 [node, "--check", str(EXT_DIR / js_name)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             assert proc.returncode == 0, f"{js_name} 语法检查失败: {proc.stderr}"
@@ -249,6 +251,8 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
@@ -338,7 +342,7 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 """
     env = os.environ.copy()
     env["EXTRACTOR_CODE"] = extractor_code
-    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
     out = json.loads(proc.stdout)
     assert out["res"]["subtitle_source"] == "player_timedtext"
@@ -435,7 +439,7 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 """
     env = os.environ.copy()
     env["EXTRACTOR_CODE"] = extractor_code
-    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
     out = json.loads(proc.stdout)
     assert out["res"]["subtitle_source"] == "transcript_dom"
@@ -534,7 +538,7 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 """
     env = os.environ.copy()
     env["EXTRACTOR_CODE"] = extractor_code
-    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
     out = json.loads(proc.stdout)
     assert out["hashVal"] == expected_auth
@@ -626,7 +630,7 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
 """
     env = os.environ.copy()
     env["EXTRACTOR_CODE"] = extractor_code
-    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
     out = json.loads(proc.stdout)
     assert out["res"]["subtitle_source"] == "innertube_mobile"
@@ -740,7 +744,7 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
     env = os.environ.copy()
     env["INTERCEPTOR_CODE"] = interceptor_code
     env["EXTRACTOR_CODE"] = extractor_code
-    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
     out = json.loads(proc.stdout)
     assert len(out["cacheKeys"]) == 5
@@ -827,7 +831,7 @@ async function runCase(href, videoSrc, renderDataObj, perfEntries) {
 """
     env = os.environ.copy()
     env["EXTRACTOR_CODE"] = extractor_code
-    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
     out = json.loads(proc.stdout)
 
@@ -922,7 +926,7 @@ async function runTikTok(withSubs) {
 """
     env = os.environ.copy()
     env["EXTRACTOR_CODE"] = extractor_code
-    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
     out = json.loads(proc.stdout)
 

@@ -38,6 +38,8 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
     env["PEAKTOME_VAULT_DIR"] = str(tmp_path / "vault")
     env["PEAKTOME_DB_PATH"] = str(tmp_path / "archive" / "sync_state.db")
     env["TIKTOK_DOWNLOAD_DIR"] = str(tmp_path / "douyin_vol")
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
