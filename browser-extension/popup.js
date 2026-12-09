@@ -1,0 +1,185 @@
+(function () {
+  "use strict";
+
+  const LOCAL_BASE_URL = "http://127.0.0.1:17865";
+  const HEALTH_URL = `${LOCAL_BASE_URL}/api/health`;
+  const INGEST_URL = `${LOCAL_BASE_URL}/api/ingest`;
+
+  const healthBadge = document.getElementById("health-badge");
+  const offlinePanel = document.getElementById("offline-panel");
+  const unsupportedPanel = document.getElementById("unsupported-panel");
+  const unsupportedReason = document.getElementById("unsupported-reason");
+  const videoPanel = document.getElementById("video-panel");
+  const platformBadge = document.getElementById("platform-badge");
+  const subtitleBadge = document.getElementById("subtitle-badge");
+  const videoTitle = document.getElementById("video-title");
+  const videoAuthor = document.getElementById("video-author");
+  const sendBtn = document.getElementById("send-btn");
+  const retryBtn = document.getElementById("retry-btn");
+  const statusMsg = document.getElementById("status-msg");
+
+  let activeTabId = null;
+  let previewInfo = null;
+
+  function showOnly(panel) {
+    offlinePanel.classList.add("hidden");
+    unsupportedPanel.classList.add("hidden");
+    videoPanel.classList.add("hidden");
+    if (panel) panel.classList.remove("hidden");
+  }
+
+  function setStatus(text, isError) {
+    statusMsg.textContent = text;
+    statusMsg.classList.remove("hidden", "status-ok", "status-err");
+    statusMsg.classList.add(isError ? "status-err" : "status-ok");
+  }
+
+  async function checkLocalHealth() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const resp = await fetch(HEALTH_URL, { method: "GET", signal: controller.signal });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      if (data && data.status === "ok") return data;
+      return null;
+    } catch (_e) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function runPageExtractor(tabId, includeSubtitles) {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      files: ["extractor.js"],
+    });
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: (inc) => {
+        if (typeof window.__KNOWREEL_EXTRACT__ === "function") {
+          return window.__KNOWREEL_EXTRACT__({ includeSubtitles: inc });
+        }
+        return { supported: false, reason: "页面提取器初始化失败" };
+      },
+      args: [Boolean(includeSubtitles)],
+    });
+    return (results && results[0] && results[0].result) || { supported: false, reason: "未能读取当前页面信息" };
+  }
+
+  async function initPopup() {
+    statusMsg.classList.add("hidden");
+    healthBadge.textContent = "检测中…";
+    healthBadge.className = "badge badge-muted";
+
+    const health = await checkLocalHealth();
+    if (!health) {
+      healthBadge.textContent = "未连接";
+      healthBadge.className = "badge badge-off";
+      showOnly(offlinePanel);
+      return;
+    }
+
+    healthBadge.textContent = `在线 v${health.version || "0.1.0"}`;
+    healthBadge.className = "badge badge-ok";
+
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = tabs && tabs[0];
+    if (!tab || !tab.id || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+      unsupportedReason.textContent = "当前页面不是支持的 YouTube / B 站视频页。";
+      showOnly(unsupportedPanel);
+      return;
+    }
+
+    activeTabId = tab.id;
+    try {
+      previewInfo = await runPageExtractor(activeTabId, false);
+    } catch (_e) {
+      unsupportedReason.textContent = "无法读取当前页面（请确认在 YouTube 或 B 站视频页打开）。";
+      showOnly(unsupportedPanel);
+      return;
+    }
+
+    if (!previewInfo || !previewInfo.supported) {
+      unsupportedReason.textContent = (previewInfo && previewInfo.reason) || "当前页面不是支持的 YouTube / B 站视频页。";
+      showOnly(unsupportedPanel);
+      return;
+    }
+
+    platformBadge.textContent = previewInfo.platform === "youtube" ? "YouTube" : "Bilibili";
+    if (previewInfo.has_subtitles) {
+      const langNote = previewInfo.subtitle_lang ? `（${previewInfo.subtitle_lang}）` : "";
+      subtitleBadge.textContent = `✓ 已检测到现成字幕${langNote}`;
+      subtitleBadge.className = "tag tag-ok";
+    } else {
+      subtitleBadge.textContent = "无现成字幕（将由本地自动提取）";
+      subtitleBadge.className = "tag tag-muted";
+    }
+
+    videoTitle.textContent = previewInfo.title || previewInfo.url;
+    videoAuthor.textContent = previewInfo.author ? `作者：${previewInfo.author}` : "";
+    sendBtn.disabled = false;
+    sendBtn.textContent = "收进 KnowReel";
+    showOnly(videoPanel);
+  }
+
+  sendBtn.addEventListener("click", async () => {
+    if (!activeTabId) return;
+    sendBtn.disabled = true;
+    sendBtn.textContent = "提取并发送中…";
+    statusMsg.classList.add("hidden");
+
+    try {
+      const fullData = await runPageExtractor(activeTabId, true);
+      if (!fullData || !fullData.supported || !fullData.url) {
+        setStatus("提取视频信息失败，请刷新页面后重试。", true);
+        sendBtn.disabled = false;
+        sendBtn.textContent = "收进 KnowReel";
+        return;
+      }
+
+      const payload = {
+        url: fullData.url,
+        title: fullData.title || "",
+        author: fullData.author || "",
+        description: fullData.description || "",
+        publish_time: fullData.publish_time || "",
+        duration: Number(fullData.duration) || 0,
+      };
+      if (fullData.subtitles_srt && fullData.subtitles_srt.trim()) {
+        payload.subtitles_srt = fullData.subtitles_srt;
+      }
+
+      const resp = await fetch(INGEST_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(payload),
+      });
+
+      if (resp.status === 202) {
+        const ack = await resp.json();
+        const modeHint = ack.has_subtitles ? "（已附带字幕，跳过下载与 ASR）" : "";
+        setStatus(`已发送，后台生成笔记中…${modeHint}`, false);
+        sendBtn.textContent = "已发送 ✓";
+      } else {
+        const errData = await resp.json().catch(() => ({}));
+        setStatus(`发送失败：${errData.error || `HTTP ${resp.status}`}`, true);
+        sendBtn.disabled = false;
+        sendBtn.textContent = "收进 KnowReel";
+      }
+    } catch (_e) {
+      setStatus("无法连接本地 KnowReel，请确认 videokb watch 正在运行。", true);
+      sendBtn.disabled = false;
+      sendBtn.textContent = "收进 KnowReel";
+    }
+  });
+
+  retryBtn.addEventListener("click", () => {
+    initPopup();
+  });
+
+  initPopup();
+})();

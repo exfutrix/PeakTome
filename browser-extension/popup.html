@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KnowReel</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="card">
+    <header class="header">
+      <div class="brand">
+        <span class="logo">KR</span>
+        <span class="name">KnowReel</span>
+      </div>
+      <span id="health-badge" class="badge badge-muted">检测中…</span>
+    </header>
+
+    <main id="content" class="content">
+      <div id="offline-panel" class="panel hidden">
+        <p class="notice-title">本地 KnowReel 未运行</p>
+        <p class="notice-desc">请先在终端启动 <code>videokb watch</code>，然后点击下方重试。</p>
+        <button id="retry-btn" class="btn btn-secondary" type="button">重新检测</button>
+      </div>
+
+      <div id="unsupported-panel" class="panel hidden">
+        <p id="unsupported-reason" class="notice-desc">当前页面不是支持的 YouTube / B 站视频页。</p>
+      </div>
+
+      <div id="video-panel" class="panel hidden">
+        <div class="meta-row">
+          <span id="platform-badge" class="tag">YouTube</span>
+          <span id="subtitle-badge" class="tag tag-muted">检测字幕中…</span>
+        </div>
+        <h2 id="video-title" class="video-title">加载中…</h2>
+        <p id="video-author" class="video-author"></p>
+        <button id="send-btn" class="btn btn-primary" type="button">收进 KnowReel</button>
+        <p id="status-msg" class="status-msg hidden"></p>
+      </div>
+    </main>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
