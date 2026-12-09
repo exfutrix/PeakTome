@@ -1,6 +1,6 @@
-# KnowReel 架构说明
+# PeakTome 架构说明
 
-> **适用版本**：v0.1.x（反映当前已落地代码实现，并对未实现的后续规划模块做出明确标注；产品品牌为 **KnowReel**，Python 包名与 CLI 命令保留为 `videokb` 以维持向后兼容）
+> **适用版本**：v0.1.x（反映当前已落地代码实现，并对未实现的后续规划模块做出明确标注；产品品牌为 **PeakTome**，Python 包名与 CLI 命令保留为 `peaktome` 以维持向后兼容）
 > **配套文档**：[README.md](../README.md) · [user-guide.md](user-guide.md) · [release-plan.md](release-plan.md) · [SECURITY.md](../SECURITY.md)
 
 ---
@@ -21,7 +21,7 @@
 
 ```text
                         ┌──────────────────────────────────────────────┐
-                        │  CLI 入口（src/videokb/ui/cli.py，18 个子命令）│
+                        │  CLI 入口（src/peaktome/ui/cli.py，18 个子命令）│
                         │  incremental / import / add / list / search  │
                         │  show / reanalyze / failures / retry         │
                         │  topics / moc / backup / verify-backup       │
@@ -31,7 +31,7 @@
                                              │
 ┌────────────────────────────┐  ┌────────────▼────────────┐
 │  Platform Adapters（采集层） │  │  Pipeline 编排器         │
-│  ┌──────────────────────┐  │  │  （src/videokb/pipeline）│
+│  ┌──────────────────────┐  │  │  （src/peaktome/pipeline）│
 │  │ DouyinAdapter        │──┼──▶  collect → download     │
 │  │  (本地目录扫描)        │  │  │  → subtitle / ASR      │
 │  │ YouTubeAdapter       │  │  │  → (可选) SRT Glossary   │
@@ -56,16 +56,16 @@
 
 | 模块 / 能力 | 路径 | 当前状态 | 说明 |
 |---|---|---|---|
-| Platform Adapters | `src/videokb/adapters/` | **已实现** | `douyin`（本地目录扫描）、`youtube` / `bilibili`（`yt-dlp`）+ `example.py` |
-| Media Download | `src/videokb/media/` | **已实现** | `yt-dlp` 下载与字幕拉取封装 |
-| Transcription & Glossary | `src/videokb/transcription/` | **已实现** | 官方字幕优先 → 已有 `.srt` → `videocaptioner` 外部 CLI 子进程；`glossary.py` 提供确定性纯内存 SRT 术语纠偏（仅 Python API，尚无 `--glossary` CLI） |
-| AI Providers | `src/videokb/providers/` | **已实现** | `openai_compat.py`（基于 `openai` SDK + 标准库退避重试 + `json-repair` + 前导 `<think>` fail-closed 解析）+ `example.py` |
-| AI Notes / Map-Reduce / Timestamps / MOC | `src/videokb/ai/` | **已实现** | 单视频结构化笔记（空/无效逐字稿 fail-closed）、长视频分段 Map-Reduce 与断点恢复（`checkpoint.py`）、经字幕核验的时间戳深链接（`timestamps.py`）、无损预算分批 MOC（`moc.py`） |
-| Knowledge, Vault Boundary & Validator | `src/videokb/knowledge/` | **已实现** | `vault_scan.py`（共享只读 Vault 扫描与边界校验，排除隐藏目录、符号链接与 Windows NTFS Junction）、`obsidian.py`（PyYAML 安全序列化、强制 `vault_dir` 契约、`manual_lock` + AI-SYNC 隔离 + 身份一致校验、`.md.tmp` 原子写入与写入资格预检）、`validator.py`（只读确定性校验，仅 Python API，尚无 `videokb validate` CLI） |
-| Storage & Backup/Restore | `src/videokb/storage/` | **已实现** | `db.py`（`items` 表、WAL、路径与音视频分离）、`backup.py`（Online Backup + 内核锁 + Restore Journal）、`migrations.py`（`videos` → `items` 幂等迁移） |
-| Read-Only Doctor | `src/videokb/doctor.py` | **已实现** | 23 项只读检查（环境/配置/目录/SQLite `immutable=1`/Obsidian），退出码 `0`/`1`/`2` |
-| CLI | `src/videokb/ui/cli.py` | **已实现** | 18 个子命令（`argparse`），可预期错误脱敏输出到 `stderr` 且返回非零退出码（批量部分失败亦返回 `1`） |
-| 日志脱敏与路径工具 | `src/videokb/utils/` | **已实现** | `log.py`（API Key / JSON 引号凭据 / Bearer / URL 凭据 / PEM / Cookie 脱敏）、`paths.py`（路径隔离与 Windows 保留设备名防护） |
+| Platform Adapters | `src/peaktome/adapters/` | **已实现** | `douyin`（本地目录扫描）、`youtube` / `bilibili`（`yt-dlp`）+ `example.py` |
+| Media Download | `src/peaktome/media/` | **已实现** | `yt-dlp` 下载与字幕拉取封装 |
+| Transcription & Glossary | `src/peaktome/transcription/` | **已实现** | 官方字幕优先 → 已有 `.srt` → `videocaptioner` 外部 CLI 子进程；`glossary.py` 提供确定性纯内存 SRT 术语纠偏（仅 Python API，尚无 `--glossary` CLI） |
+| AI Providers | `src/peaktome/providers/` | **已实现** | `openai_compat.py`（基于 `openai` SDK + 标准库退避重试 + `json-repair` + 前导 `<think>` fail-closed 解析）+ `example.py` |
+| AI Notes / Map-Reduce / Timestamps / MOC | `src/peaktome/ai/` | **已实现** | 单视频结构化笔记（空/无效逐字稿 fail-closed）、长视频分段 Map-Reduce 与断点恢复（`checkpoint.py`）、经字幕核验的时间戳深链接（`timestamps.py`）、无损预算分批 MOC（`moc.py`） |
+| Knowledge, Vault Boundary & Validator | `src/peaktome/knowledge/` | **已实现** | `vault_scan.py`（共享只读 Vault 扫描与边界校验，排除隐藏目录、符号链接与 Windows NTFS Junction）、`obsidian.py`（PyYAML 安全序列化、强制 `vault_dir` 契约、`manual_lock` + AI-SYNC 隔离 + 身份一致校验、`.md.tmp` 原子写入与写入资格预检）、`validator.py`（只读确定性校验，仅 Python API，尚无 `peaktome validate` CLI） |
+| Storage & Backup/Restore | `src/peaktome/storage/` | **已实现** | `db.py`（`items` 表、WAL、路径与音视频分离）、`backup.py`（Online Backup + 内核锁 + Restore Journal）、`migrations.py`（`videos` → `items` 幂等迁移） |
+| Read-Only Doctor | `src/peaktome/doctor.py` | **已实现** | 23 项只读检查（环境/配置/目录/SQLite `immutable=1`/Obsidian），退出码 `0`/`1`/`2` |
+| CLI | `src/peaktome/ui/cli.py` | **已实现** | 18 个子命令（`argparse`），可预期错误脱敏输出到 `stderr` 且返回非零退出码（批量部分失败亦返回 `1`） |
+| 日志脱敏与路径工具 | `src/peaktome/utils/` | **已实现** | `log.py`（API Key / JSON 引号凭据 / Bearer / URL 凭据 / PEM / Cookie 脱敏）、`paths.py`（路径隔离与 Windows 保留设备名防护） |
 | OCR / 关键帧视觉分析 | — | **未来规划（暂未实现）** | 拟在后续阶段按需引入，不提前增加重依赖 |
 | 全文/向量检索（FTS/Vector） | — | **未来规划（暂未实现）** | 当前已提供 SQLite `search` 关键词/分类/标签/作者检索 |
 | Web UI / 第三方导出集成 | — | **未来规划（暂未实现）** | 当前以 CLI + Obsidian Markdown 为稳定交付面 |
@@ -76,7 +76,7 @@
 ## 4. 仓库目录结构
 
 ```text
-KnowReel/
+PeakTome/
 ├── README.md  README_EN.md
 ├── LICENSE  CONTRIBUTING.md  CODE_OF_CONDUCT.md  SECURITY.md  CHANGELOG.md
 ├── .gitignore  .env.example  pyproject.toml
@@ -85,7 +85,7 @@ KnowReel/
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── workflows/ci.yml          # Ubuntu + Windows × Python 3.11 / 3.12
 ├── src/
-│   └── videokb/                  # 核心 Python 包（保留 videokb 兼容命名）
+│   └── peaktome/                  # 核心 Python 包（保留 peaktome 兼容命名）
 │       ├── __main__.py
 │       ├── config.py             # 跨平台默认目录 + .env 加载（无 platformdirs 依赖）
 │       ├── doctor.py             # 只读诊断
@@ -111,20 +111,20 @@ KnowReel/
 
 ### 5.1 核心枚举与 `VideoRecord`
 
-- `Platform`：`douyin`、`youtube`、`bilibili`（见 `src/videokb/models/enums.py`）
+- `Platform`：`douyin`、`youtube`、`bilibili`（见 `src/peaktome/models/enums.py`）
 - `SourceType`：`favorite`、`like`、`subscription`、`channel`、`search`、`manual`
-- `VideoRecord`：统一承载平台身份、元数据、音视频/字幕/逐字稿/笔记路径、分类与标签（见 `src/videokb/models/video.py`）
+- `VideoRecord`：统一承载平台身份、元数据、音视频/字幕/逐字稿/笔记路径、分类与标签（见 `src/peaktome/models/video.py`）
 
 ### 5.2 SQLite `items` 表（`user_version = 0`）
 
-主表位于 `src/videokb/storage/db.py`，以 `(platform, platform_id)` 为复合主键，采用两段式独立状态列：
+主表位于 `src/peaktome/storage/db.py`，以 `(platform, platform_id)` 为复合主键，采用两段式独立状态列：
 
 - `asr_status`（`pending` / `done` / `failed`）
 - `note_status`（`pending` / `done` / `failed`）
 
 并区分 `video_path`、`audio_path`、`subtitle_path`、`transcript_path`、`note_path`、`tags_json`、`needs_visual`、`error` 等列。
 
-**旧库迁移（`src/videokb/storage/migrations.py`）**：`migrate_old_videos()` 受维护锁与 Restore Journal 守卫保护，从旧 `videos` 表按 `platform='douyin', platform_id=aweme_id` 幂等迁入 `items` 表，同时分离误混入的纯音频路径到 `audio_path`（不破坏原表）。
+**旧库迁移（`src/peaktome/storage/migrations.py`）**：`migrate_old_videos()` 受维护锁与 Restore Journal 守卫保护，从旧 `videos` 表按 `platform='douyin', platform_id=aweme_id` 幂等迁入 `items` 表，同时分离误混入的纯音频路径到 `audio_path`（不破坏原表）。
 
 ---
 
@@ -146,7 +146,7 @@ KnowReel/
 ### 6.4 Obsidian 防覆盖、Vault 扫描边界与只读 Validator（`knowledge/`）
 - **共享 Vault 扫描与目标边界（`vault_scan.py`）**：纯只读、零外部依赖，供 `build_identity_map()`、`collect_topic_notes()`、`validate_vault()`、`run_show()` 与写入前检查统一复用；仅按 Vault 内相对目录排除所有以 `.` 开头的隐藏目录（如 `.trash` / `.obsidian` / `.git`），不误伤 `01.AI-notes` 等普通目录，跳过文件/目录符号链接与 Windows NTFS Junction（Python 3.12+ `os.path.isjunction`），并校验解析路径严格处于 Vault 根目录内；不安全的历史 `note_path` 一律 fail-closed 拒绝且绝不自动改写数据库原记录。
 - **写入保护（`obsidian.py`）**：`write_note_safely()` 通过必填 keyword-only 参数 `vault_dir: Path` 强制校验 Vault 边界（省略或 `None`/空串直接抛异常，越界/隐藏目录/symlink/Junction 返回 `'skipped_unsafe_path'`）；采用 `.md.tmp` 同目录原子写入避免崩溃残留引发身份冲突；提供 `check_note_write_eligibility()` 在单视频与 MOC 付费 LLM 调用前前置检验 `manual_lock`、文件存在性、Frontmatter 身份一致性（兼容合法历史 `douyin_id`，损坏/缺失/冲突/跨视频均 fail-closed）与 `<!-- AI-SYNC-START/END -->` 标记，并在最终写入时重复权威校验防御 TOCTOU；完整覆盖 Windows 保留设备名防护（含上标 `COM¹`–`COM³`、`LPT¹`–`LPT³`）。
-- **只读校验（`validator.py`）**：`validate_vault()` 使用 `os.walk(..., followlinks=False)` 与 `vault_scan.py` 共享谓词，默认 `managed_only` 模式、按相对路径排除隐藏目录、拒绝符号链接与越界路径，对 `manual_lock: true` 托管笔记缺失 AI-SYNC 标记降级为 warning（当前仅提供 Python API，尚无 `videokb validate` CLI 子命令）。
+- **只读校验（`validator.py`）**：`validate_vault()` 使用 `os.walk(..., followlinks=False)` 与 `vault_scan.py` 共享谓词，默认 `managed_only` 模式、按相对路径排除隐藏目录、拒绝符号链接与越界路径，对 `manual_lock: true` 托管笔记缺失 AI-SYNC 标记降级为 warning（当前仅提供 Python API，尚无 `peaktome validate` CLI 子命令）。
 
 ### 6.5 SQLite 备份恢复与只读 Doctor（`storage/backup.py`、`doctor.py`）
 - **备份与恢复**：SQLite Online Backup API + 操作系统内核锁（Windows `LockFileEx` / POSIX `flock`）+ `.meta.json` SHA-256 + 恢复前安全副本 + Restore Journal 崩溃回滚。

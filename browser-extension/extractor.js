@@ -1,4 +1,4 @@
-/* KnowReel 浏览器页面提取器（运行于页面 MAIN world，零外部依赖） */
+/* PeakTome 浏览器页面提取器（运行于页面 MAIN world，零外部依赖） */
 (function () {
   "use strict";
 
@@ -280,7 +280,7 @@
 
   function readInterceptorCacheSrt(videoId) {
     try {
-      const cache = window.__KNOWREEL_SUBTITLE_CACHE__;
+      const cache = window.__PEAKTOME_SUBTITLE_CACHE__;
       if (!cache || !cache[videoId] || !cache[videoId].text) return "";
       return parseTimedtextRawToSrt(cache[videoId].text);
     } catch (_e) {
@@ -1328,7 +1328,7 @@
     };
   }
 
-  window.__KNOWREEL_HELPERS__ = {
+  window.__PEAKTOME_HELPERS__ = {
     formatSrtTimeMs,
     cuesToSrt,
     isDirectHttpMediaUrl,
@@ -1352,7 +1352,7 @@
     fetchYouTubeInnertubeTranscriptSrt,
   };
 
-  window.__KNOWREEL_EXTRACT__ = async function (options) {
+  window.__PEAKTOME_EXTRACT__ = async function (options) {
     const includeSubtitles = Boolean(options && options.includeSubtitles);
     const host = (window.location.hostname || "").toLowerCase();
     if (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be") {

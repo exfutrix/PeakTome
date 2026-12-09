@@ -60,8 +60,8 @@
       target: { tabId },
       world: "MAIN",
       func: (inc) => {
-        if (typeof window.__KNOWREEL_EXTRACT__ === "function") {
-          return window.__KNOWREEL_EXTRACT__({ includeSubtitles: inc });
+        if (typeof window.__PEAKTOME_EXTRACT__ === "function") {
+          return window.__PEAKTOME_EXTRACT__({ includeSubtitles: inc });
         }
         return { supported: false, reason: "页面提取器初始化失败" };
       },
@@ -137,7 +137,7 @@
     videoTitle.textContent = previewInfo.title || previewInfo.url;
     videoAuthor.textContent = previewInfo.author ? `作者：${previewInfo.author}` : "";
     sendBtn.disabled = false;
-    sendBtn.textContent = "收进 KnowReel";
+    sendBtn.textContent = "收进 PeakTome";
     showOnly(videoPanel);
   }
 
@@ -152,7 +152,7 @@
       if (!fullData || !fullData.supported || !fullData.url) {
         setStatus("提取视频信息失败，请刷新页面后重试。", true);
         sendBtn.disabled = false;
-        sendBtn.textContent = "收进 KnowReel";
+        sendBtn.textContent = "收进 PeakTome";
         return;
       }
 
@@ -185,7 +185,7 @@
           true
         );
         sendBtn.disabled = false;
-        sendBtn.textContent = "收进 KnowReel";
+        sendBtn.textContent = "收进 PeakTome";
         return;
       }
 
@@ -222,12 +222,12 @@
         const errData = await resp.json().catch(() => ({}));
         setStatus(`发送失败：${errData.error || `HTTP ${resp.status}`}`, true);
         sendBtn.disabled = false;
-        sendBtn.textContent = "收进 KnowReel";
+        sendBtn.textContent = "收进 PeakTome";
       }
     } catch (_e) {
-      setStatus("无法连接本地 KnowReel，请确认 videokb watch 正在运行。", true);
+      setStatus("无法连接本地 PeakTome，请确认 peaktome watch 正在运行。", true);
       sendBtn.disabled = false;
-      sendBtn.textContent = "收进 KnowReel";
+      sendBtn.textContent = "收进 PeakTome";
     }
   });
 

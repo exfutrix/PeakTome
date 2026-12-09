@@ -1,8 +1,8 @@
-# KnowReel · Local-First Video Knowledge Engine
+# PeakTome · Local-First Video Knowledge Engine
 
 A Local-First Video Knowledge Engine that transforms videos from Douyin / YouTube / Bilibili into structured, searchable, evidence-linked Obsidian knowledge notes and systematic topic guides.
 
-> **Naming & compatibility note**: The product brand and GitHub repository are **KnowReel**. For backward compatibility, the Python package name, import path, environment variable prefix (`VIDEOKB_*`), and CLI command remain **`videokb`** (`python -m videokb` / `videokb`).
+> **Naming & compatibility note**: The product brand and GitHub repository are **PeakTome**. For backward compatibility, the Python package name, import path, environment variable prefix (`PEAKTOME_*`), and CLI command remain **`peaktome`** (`python -m peaktome` / `peaktome`).
 
 [中文](README.md)
 
@@ -14,7 +14,7 @@ A Local-First Video Knowledge Engine that transforms videos from Douyin / YouTub
 - **In-memory SRT Glossary**: deterministic, non-fuzzy, single-pass longest-match-first terminology correction applied in memory before LLM prompt construction (currently passed via Python API `glossary` parameter; no `--glossary` CLI flag or persistent config/file loader yet); preserves UTF-8 BOM, line endings, timestamps, and VTT metadata byte-for-byte without touching raw `.srt` files, and integrates into Checkpoint fingerprints.
 - **Topic synthesis (MOC)**: reads full matching notes without silent truncation and uses token-budgeted hierarchical batch synthesis when inputs exceed context limits, with strict per-claim `[[note]]` source links.
 - **Local-first**: videos, transcripts, notes, and SQLite database **files** stay on your machine; under default settings, audio is sent to JianYing Cloud for ASR and transcripts are sent to the configured LLM API (see "Data boundary & privacy" below).
-- **Non-destructive writes & read-only validation**: `manual_lock` + `<!-- AI-SYNC-START/END -->` block isolation + AI-zone identity verification + enforced Vault scan/write boundaries (hidden directory, symlink, and Windows NTFS Junction protection; mandatory `vault_dir` on `write_note_safely`) + Windows reserved filename protection never overwrite your manual edits; ships with a deterministic read-only Note Validator (Python API: `videokb.knowledge.validator`; no `videokb validate` CLI subcommand yet) and read-only environment diagnostics (`videokb doctor`).
+- **Non-destructive writes & read-only validation**: `manual_lock` + `<!-- AI-SYNC-START/END -->` block isolation + AI-zone identity verification + enforced Vault scan/write boundaries (hidden directory, symlink, and Windows NTFS Junction protection; mandatory `vault_dir` on `write_note_safely`) + Windows reserved filename protection never overwrite your manual edits; ships with a deterministic read-only Note Validator (Python API: `peaktome.knowledge.validator`; no `peaktome validate` CLI subcommand yet) and read-only environment diagnostics (`peaktome doctor`).
 - **Model-agnostic**: works with any OpenAI-compatible provider (DeepSeek / Gemini / Claude / Ollama / Moonshot…), with strict fail-closed handling for leading `<think>...</think>` reasoning blocks.
 
 ## Supported platforms & collection boundaries
@@ -53,8 +53,8 @@ Obsidian Vault (non-destructive write + read-only Note Validator)
 ### 2. Install
 
 ```bash
-git clone https://github.com/exfutrix/KnowReel.git
-cd KnowReel
+git clone https://github.com/exfutrix/PeakTome.git
+cd PeakTome
 python -m venv .venv
 # Windows
 .venv\Scripts\activate
@@ -74,25 +74,25 @@ copy .env.example .env    # Linux/macOS: cp .env.example .env
 
 ```bash
 # Local self-test (no external API calls)
-python -m videokb selftest
+python -m peaktome selftest
 
 # Read-only environment & database diagnostics
-python -m videokb doctor
+python -m peaktome doctor
 
 # Douyin incremental sync (after downloading locally with TikTokDownloader)
-python -m videokb incremental --platform douyin --limit 25
+python -m peaktome incremental --platform douyin --limit 25
 
 # Import a YouTube URL, then run incremental processing (or use `add` in one step)
-python -m videokb import "https://www.youtube.com/watch?v=..." --platform youtube
-python -m videokb incremental --platform youtube --limit 5
+python -m peaktome import "https://www.youtube.com/watch?v=..." --platform youtube
+python -m peaktome incremental --platform youtube --limit 5
 
 # Cross-video topic synthesis (MOC)
-python -m videokb moc RAG --min-notes 3
+python -m peaktome moc RAG --min-notes 3
 
 # Search / inspect / view failures
-python -m videokb search RAG
-python -m videokb show <platform_id> --platform douyin
-python -m videokb failures
+python -m peaktome search RAG
+python -m peaktome show <platform_id> --platform douyin
+python -m peaktome failures
 ```
 
 ## CLI commands (18)
@@ -120,28 +120,28 @@ python -m videokb failures
 
 ## SQLite backup & safe restore
 
-KnowReel stores sync state in SQLite (WAL mode) and provides built-in backup and recovery commands (old backups are never silently rotated or deleted):
+PeakTome stores sync state in SQLite (WAL mode) and provides built-in backup and recovery commands (old backups are never silently rotated or deleted):
 
 ```bash
 # 1. Create a consistent online backup (defaults to archive/backups/ with .meta.json)
-python -m videokb backup
+python -m peaktome backup
 
 # 2. Verify backup SQLite integrity, SHA-256, and schema compatibility
-python -m videokb verify-backup <backup_path>
+python -m peaktome verify-backup <backup_path>
 
 # 3. Restore preflight (read-only; never modifies the live database)
-python -m videokb restore <backup_path>
+python -m peaktome restore <backup_path>
 
 # 4. Execute safe restore (requires --yes; creates pre-restore safety backup & Restore Journal)
-python -m videokb restore <backup_path> --yes
+python -m peaktome restore <backup_path> --yes
 
 # 5. Roll back or clean up an interrupted restore transaction
-python -m videokb recover-restore
+python -m peaktome recover-restore
 ```
 
 **Operational notes & platform durability differences:**
 
-- **Close external SQLite tools before restoring**: stop other KnowReel (`videokb`) processes and close DB Browser for SQLite, VS Code SQLite extensions, or any tool holding handles on `sync_state.db` before running `restore --yes` or `recover-restore`.
+- **Close external SQLite tools before restoring**: stop other PeakTome (`peaktome`) processes and close DB Browser for SQLite, VS Code SQLite extensions, or any tool holding handles on `sync_state.db` before running `restore --yes` or `recover-restore`.
 - **Cross-platform persistence guarantees**:
   - Both Windows and POSIX use OS kernel file locks (`LockFileEx` on Windows / `flock` on POSIX), SQLite Online Backup API, Restore Journal, pre-restore safety backups, and post-rollback integrity checks.
   - **POSIX (Linux / macOS)**: calls `os.fsync(dir_fd)` on the parent directory after file replacement and metadata commits.
@@ -149,23 +149,23 @@ python -m videokb recover-restore
 
 ## Verified timestamp links, SRT Glossary & Note Validator
 
-- **Verified timestamp deep links (`videokb.ai.timestamps`)**: enabled automatically during single-video note generation. Parses `.srt`/`.vtt` cues and verifies timestamps against actual cue intervals `[start_sec, end_sec]` (plus duration bounds) before converting `[MM:SS]` / `[HH:MM:SS]` markers into Obsidian-safe links (`[01:25](url)`) for YouTube (`?v=<id>&t=<sec>s`) and Bilibili (`/video/<id>?t=<sec>`). Skips code blocks, inline code, existing links, wikilinks, and HTML comments; idempotent and never modifies `.srt` files. Douyin, MOC, unknown platforms, and unverified timestamps stay plain text.
-- **In-memory SRT Glossary (`videokb.transcription.glossary`)**: optional `SrtGlossary` / `apply_srt_glossary()` applies deterministic `exact`, `word`, or `literal` rules (single-pass longest-match-first, non-overlapping, idempotent) strictly to cue body lines in memory before sending transcripts to the LLM. Original `.srt`/`.vtt` files and C.2 cue timelines remain untouched; enabled glossary rules are hashed into long-video Checkpoint fingerprints. **Current boundary**: passed via Python API (`glossary` parameter on `generate_note` / `run_incremental` / `run_add` / `run_reanalyze`); **there is no `--glossary` CLI flag, persistent configuration, or glossary file loader yet**.
-- **Deterministic read-only Note Validator (`videokb.knowledge.validator`)**: `validate_note_text()`, `validate_note_file()`, and `validate_vault()` audit YAML frontmatter, platform identity conflicts, and AI-SYNC markers without modifying any files. `validate_vault()` defaults to `managed_only` mode for mixed real-world Obsidian vaults, excludes dot-prefixed hidden directories (`.obsidian`, `.trash`, `.git`), downgrades missing AI-SYNC markers on `manual_lock: true` managed notes to warnings, and refuses symlinks or vault-escaping paths. **Current boundary**: exposed via Python API only; **there is no `videokb validate` CLI subcommand yet**.
+- **Verified timestamp deep links (`peaktome.ai.timestamps`)**: enabled automatically during single-video note generation. Parses `.srt`/`.vtt` cues and verifies timestamps against actual cue intervals `[start_sec, end_sec]` (plus duration bounds) before converting `[MM:SS]` / `[HH:MM:SS]` markers into Obsidian-safe links (`[01:25](url)`) for YouTube (`?v=<id>&t=<sec>s`) and Bilibili (`/video/<id>?t=<sec>`). Skips code blocks, inline code, existing links, wikilinks, and HTML comments; idempotent and never modifies `.srt` files. Douyin, MOC, unknown platforms, and unverified timestamps stay plain text.
+- **In-memory SRT Glossary (`peaktome.transcription.glossary`)**: optional `SrtGlossary` / `apply_srt_glossary()` applies deterministic `exact`, `word`, or `literal` rules (single-pass longest-match-first, non-overlapping, idempotent) strictly to cue body lines in memory before sending transcripts to the LLM. Original `.srt`/`.vtt` files and C.2 cue timelines remain untouched; enabled glossary rules are hashed into long-video Checkpoint fingerprints. **Current boundary**: passed via Python API (`glossary` parameter on `generate_note` / `run_incremental` / `run_add` / `run_reanalyze`); **there is no `--glossary` CLI flag, persistent configuration, or glossary file loader yet**.
+- **Deterministic read-only Note Validator (`peaktome.knowledge.validator`)**: `validate_note_text()`, `validate_note_file()`, and `validate_vault()` audit YAML frontmatter, platform identity conflicts, and AI-SYNC markers without modifying any files. `validate_vault()` defaults to `managed_only` mode for mixed real-world Obsidian vaults, excludes dot-prefixed hidden directories (`.obsidian`, `.trash`, `.git`), downgrades missing AI-SYNC markers on `manual_lock: true` managed notes to warnings, and refuses symlinks or vault-escaping paths. **Current boundary**: exposed via Python API only; **there is no `peaktome validate` CLI subcommand yet**.
 
 ## Directory structure
 
 ```text
-KnowReel/
+PeakTome/
 ├── src/
-│   └── videokb/          # Core Python package (videokb name & CLI kept for compatibility)
+│   └── peaktome/          # Core Python package (peaktome name & CLI kept for compatibility)
 │       ├── adapters/     # Platform adapters (douyin / youtube / bilibili)
 │       ├── providers/    # AI providers (openai_compat, etc.)
 │       ├── transcription/# Official subtitles → ASR + in-memory SRT Glossary
 │       ├── ai/           # Note generation + Map-Reduce + timestamp links + MOC
 │       ├── knowledge/    # Non-destructive Obsidian writer + read-only Note Validator
 │       ├── storage/      # SQLite persistence + online backup/restore + migration
-│       ├── doctor.py     # Read-only diagnostics (videokb doctor)
+│       ├── doctor.py     # Read-only diagnostics (peaktome doctor)
 │       ├── models/       # Unified data models
 │       └── ui/           # CLI (18 subcommands)
 ├── tests/                # pytest suite (dual-platform CI: Linux + Windows)
@@ -187,22 +187,22 @@ See [.env.example](.env.example) for the complete template. Common variables:
 | `ASR_ENGINE` | Transcription engine (`bijian` / `jianying` / `whisper-api` / `whisper-cpp`) | `bijian` |
 | `ASR_FALLBACK_ENGINES` | Comma-separated ASR fallback engines (deduplicated; `none` to disable) | Auto built-in fallback |
 | `TIKTOK_DOWNLOAD_DIR` | Local Douyin download directory (TikTokDownloader output) | `./tools/TikTokDownloader/Volume` |
-| `VIDEOKB_DATA_DIR` | Local data root directory | OS default |
-| `VIDEOKB_ARCHIVE_DIR` | Archive directory (media / transcripts / DB / backups) | `<DATA_DIR>/archive` |
-| `VIDEOKB_VAULT_DIR` | Obsidian vault directory | `<DATA_DIR>/ObsidianVault` |
-| `VIDEOKB_DB_PATH` | SQLite database path | `<ARCHIVE_DIR>/sync_state.db` |
+| `PEAKTOME_DATA_DIR` | Local data root directory | OS default |
+| `PEAKTOME_ARCHIVE_DIR` | Archive directory (media / transcripts / DB / backups) | `<DATA_DIR>/archive` |
+| `PEAKTOME_VAULT_DIR` | Obsidian vault directory | `<DATA_DIR>/ObsidianVault` |
+| `PEAKTOME_DB_PATH` | SQLite database path | `<ARCHIVE_DIR>/sync_state.db` |
 | `NOTE_*` | Long-video chunked Map-Reduce budgets & cost guardrails (see `.env.example`) | Safe built-in defaults |
 
 ## Testing, diagnostics & troubleshooting
 
-### Read-only environment diagnostics (`videokb doctor`)
+### Read-only environment diagnostics (`peaktome doctor`)
 
 ```bash
-python -m videokb doctor
-python -m videokb doctor --json
+python -m peaktome doctor
+python -m peaktome doctor --json
 ```
 
-`videokb doctor` is strictly read-only: it never creates or modifies files or databases, never creates WAL/SHM files (uses SQLite `mode=ro&immutable=1` and checks for non-empty WAL/Restore Journals first), never reads Obsidian note contents, makes zero external API calls, and never prints API key/cookie/token values.
+`peaktome doctor` is strictly read-only: it never creates or modifies files or databases, never creates WAL/SHM files (uses SQLite `mode=ro&immutable=1` and checks for non-empty WAL/Restore Journals first), never reads Obsidian note contents, makes zero external API calls, and never prints API key/cookie/token values.
 
 Exit codes:
 - `0`: `PASS` or `WARN` (usable, no blocking failures)
@@ -216,17 +216,17 @@ Exit codes:
 pytest -ra
 
 # Run built-in self-test (no external API calls)
-python -m videokb selftest
+python -m peaktome selftest
 
 # Run pre-release secret scan
 python scripts/secret_scan.py
 ```
 
 Common issues:
-- **Incomplete restore transaction detected**: a prior restore was interrupted; KnowReel blocks DB reads/writes to protect data. Close other processes and run `python -m videokb recover-restore`.
-- **Database maintenance lock conflict**: stop other KnowReel (`videokb`) processes and close external SQLite tools holding `sync_state.db`.
-- **Douyin URL import error**: direct Douyin URL import is unsupported; download locally via TikTokDownloader and run `python -m videokb incremental --platform douyin`.
-- **Single-item ASR or note failure**: inspect redacted errors with `python -m videokb failures`, fix the cause, then run `python -m videokb retry` and `incremental`.
+- **Incomplete restore transaction detected**: a prior restore was interrupted; PeakTome blocks DB reads/writes to protect data. Close other processes and run `python -m peaktome recover-restore`.
+- **Database maintenance lock conflict**: stop other PeakTome (`peaktome`) processes and close external SQLite tools holding `sync_state.db`.
+- **Douyin URL import error**: direct Douyin URL import is unsupported; download locally via TikTokDownloader and run `python -m peaktome incremental --platform douyin`.
+- **Single-item ASR or note failure**: inspect redacted errors with `python -m peaktome failures`, fix the cause, then run `python -m peaktome retry` and `incremental`.
 
 ## Data boundary & privacy
 
@@ -245,8 +245,8 @@ Common issues:
 
 ## Extensibility
 
-- **New platform**: implement `PlatformAdapter` (see `src/videokb/adapters/example.py`).
-- **New model provider**: implement `AIProvider` (see `src/videokb/providers/example.py`).
+- **New platform**: implement `PlatformAdapter` (see `src/peaktome/adapters/example.py`).
+- **New model provider**: implement `AIProvider` (see `src/peaktome/providers/example.py`).
 
 ## License
 
@@ -254,7 +254,7 @@ Common issues:
 - Third-party & external tools:
   - `openai` (Apache-2.0), `json-repair` (MIT), `PyYAML` (MIT): core runtime dependencies.
   - `yt-dlp` (Unlicense): optional download dependency (`[download]`).
-  - `videocaptioner` (**GPL-3.0**): optional ASR dependency (`[asr]`). **No source code or binaries of `videocaptioner` are bundled or redistributed in this repository**; KnowReel never imports it in-process and only invokes it as a separate external CLI subprocess (`subprocess.run`). Users who opt to install it do so under GPL-3.0 terms.
+  - `videocaptioner` (**GPL-3.0**): optional ASR dependency (`[asr]`). **No source code or binaries of `videocaptioner` are bundled or redistributed in this repository**; PeakTome never imports it in-process and only invokes it as a separate external CLI subprocess (`subprocess.run`). Users who opt to install it do so under GPL-3.0 terms.
   - `TikTokDownloader` (GPL-3.0): external tool, not bundled; user-installed for Douyin only.
   - `ffmpeg` (LGPL/GPL): external binary, not bundled; user-installed.
 

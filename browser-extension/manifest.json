@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "KnowReel 视频知识收集器",
+  "name": "PeakTome 视频知识收集器",
   "version": "0.1.0",
-  "description": "一键将 YouTube / B站视频元数据与现成字幕发送至本地 KnowReel（127.0.0.1），跳过下载与 ASR 直接生成 Obsidian 笔记。",
+  "description": "一键将 YouTube / B站视频元数据与现成字幕发送至本地 PeakTome（127.0.0.1），跳过下载与 ASR 直接生成 Obsidian 笔记。",
   "permissions": [
     "activeTab",
     "scripting"
@@ -20,6 +20,6 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "收进 KnowReel"
+    "default_title": "收进 PeakTome"
   }
 }

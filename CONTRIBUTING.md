@@ -1,12 +1,12 @@
-# KnowReel 贡献指南
+# PeakTome 贡献指南
 
-感谢你参与 KnowReel 项目的贡献！为保持向后兼容，项目内部 Python 包名与 CLI 命令保留为 `videokb`。以下是参与本项目的方式。
+感谢你参与 PeakTome 项目的贡献！为保持向后兼容，项目内部 Python 包名与 CLI 命令保留为 `peaktome`。以下是参与本项目的方式。
 
 ## 开发环境
 
 ```bash
-git clone https://github.com/exfutrix/KnowReel.git
-cd KnowReel
+git clone https://github.com/exfutrix/PeakTome.git
+cd PeakTome
 python -m venv .venv
 # Windows
 .venv\Scripts\activate
@@ -22,7 +22,7 @@ pip install -e ".[test,download]"
 1. Fork 本仓库并 clone。
 2. 从 `main` 创建功能分支：`git checkout -b feature/xxx`。
 3. 编写代码与测试。
-4. 提交前运行：`pytest -ra`、`python -m videokb selftest` 与 `python scripts/secret_scan.py`。
+4. 提交前运行：`pytest -ra`、`python -m peaktome selftest` 与 `python scripts/secret_scan.py`。
 5. 推送分支并发起 Pull Request（需双平台 CI 全绿）。
 
 ## 代码风格
@@ -35,13 +35,13 @@ pip install -e ".[test,download]"
 
 ```bash
 pytest -ra
-python -m videokb selftest
+python -m peaktome selftest
 python scripts/secret_scan.py
 ```
 
 ## 添加新平台适配器
 
-1. 在 `src/videokb/models/enums.py` 的 `Platform` 枚举增加成员。
+1. 在 `src/peaktome/models/enums.py` 的 `Platform` 枚举增加成员。
 2. 实现 `PlatformAdapter`（参考 `adapters/example.py`），用 `@register_adapter` 注册。
 3. 实现 `extract_id / collect / download / fetch_subtitles` 等方法。
 4. 补充测试与文档。

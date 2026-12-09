@@ -1,12 +1,12 @@
-/* KnowReel YouTube 播放器字幕被动拦截器（document_start / MAIN world，零外部依赖） */
+/* PeakTome YouTube 播放器字幕被动拦截器（document_start / MAIN world，零外部依赖） */
 (function () {
   "use strict";
 
-  if (window.__KNOWREEL_INTERCEPTOR_INSTALLED__) return;
-  window.__KNOWREEL_INTERCEPTOR_INSTALLED__ = true;
+  if (window.__PEAKTOME_INTERCEPTOR_INSTALLED__) return;
+  window.__PEAKTOME_INTERCEPTOR_INSTALLED__ = true;
 
   const MAX_CACHE_ENTRIES = 5;
-  const cache = (window.__KNOWREEL_SUBTITLE_CACHE__ = window.__KNOWREEL_SUBTITLE_CACHE__ || {});
+  const cache = (window.__PEAKTOME_SUBTITLE_CACHE__ = window.__PEAKTOME_SUBTITLE_CACHE__ || {});
   const lruOrder = [];
 
   function extractVideoIdFromTimedtextUrl(urlStr) {
@@ -87,14 +87,14 @@
     if (typeof origOpen === "function" && typeof origSend === "function") {
       proto.open = function (_method, url) {
         try {
-          this.__knowreel_url__ = typeof url === "string" ? url : String(url || "");
+          this.__peaktome_url__ = typeof url === "string" ? url : String(url || "");
         } catch (_e) {}
         return origOpen.apply(this, arguments);
       };
 
       proto.send = function () {
         try {
-          const reqUrl = this.__knowreel_url__ || "";
+          const reqUrl = this.__peaktome_url__ || "";
           const meta = reqUrl.includes("/api/timedtext") ? extractVideoIdFromTimedtextUrl(reqUrl) : null;
           if (meta && typeof this.addEventListener === "function") {
             this.addEventListener("load", function () {

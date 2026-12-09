@@ -1,8 +1,8 @@
-# KnowReel · 本地优先视频知识引擎（Local-First Video Knowledge Engine）
+# PeakTome · 本地优先视频知识引擎（Local-First Video Knowledge Engine）
 
 将抖音 / YouTube / Bilibili 上的优质视频，自动转化为结构化、可检索、可溯源的 Obsidian 知识笔记与系统化专题指南。
 
-> **命名与兼容说明**：产品品牌与 GitHub 仓库已统一为 **KnowReel**；为保证向后兼容，Python 包名、导入路径、环境变量前缀（`VIDEOKB_*`）与 CLI 命令仍保留为 **`videokb`**（`python -m videokb` / `videokb`）。
+> **命名与兼容说明**：产品品牌与 GitHub 仓库已统一为 **PeakTome**；为保证向后兼容，Python 包名、导入路径、环境变量前缀（`PEAKTOME_*`）与 CLI 命令仍保留为 **`peaktome`**（`python -m peaktome` / `peaktome`）。
 
 [English](README_EN.md)
 
@@ -14,7 +14,7 @@
 - **内存态 SRT 术语表（SRT Glossary）**：提供纯内存、确定性、非模糊的专业术语纠偏（当前通过 Python API 的 `glossary` 参数传入，尚无 `--glossary` CLI 参数与持久化配置文件；字节级保留 BOM、换行符、时间轴与 VTT 元数据，自动参与分段 Checkpoint 指纹）。
 - **专题整合（MOC）**：多条同主题视频无损读取完整笔记并在超预算时分批层级汇总，逐条附来源双链、严格溯源。
 - **本地优先**：视频、逐字稿、笔记、数据库等**文件**都保存在本地；但默认配置下，转写音频会发往剪映云、逐字稿会发往 LLM API（见下方「数据边界与隐私」）。
-- **防覆盖与只读校验**：`manual_lock` + AI-SYNC 区块隔离 + AI 区更新身份校验 + 强制 Vault 边界（隐藏目录/符号链接/Windows NTFS Junction 防护、`write_note_safely` 必填 `vault_dir`）+ Windows 保留文件名保护，绝不覆盖你的手工批注；内置只读确定性 `Note Validator`（Python API：`videokb.knowledge.validator`，尚无 `videokb validate` CLI 命令）与只读环境诊断 `videokb doctor`。
+- **防覆盖与只读校验**：`manual_lock` + AI-SYNC 区块隔离 + AI 区更新身份校验 + 强制 Vault 边界（隐藏目录/符号链接/Windows NTFS Junction 防护、`write_note_safely` 必填 `vault_dir`）+ Windows 保留文件名保护，绝不覆盖你的手工批注；内置只读确定性 `Note Validator`（Python API：`peaktome.knowledge.validator`，尚无 `peaktome validate` CLI 命令）与只读环境诊断 `peaktome doctor`。
 - **模型可切换**：任意 OpenAI 兼容供应商（DeepSeek / Gemini / Claude / Ollama / Moonshot…），并对前导 `<think>...</think>` 推理块做严格 fail-closed 解析。
 
 ## 支持的平台与采集边界
@@ -53,8 +53,8 @@ Obsidian 知识库（Vault 边界防覆盖写入 + 只读 Note Validator）
 ### 2. 安装
 
 ```bash
-git clone https://github.com/exfutrix/KnowReel.git
-cd KnowReel
+git clone https://github.com/exfutrix/PeakTome.git
+cd PeakTome
 python -m venv .venv
 # Windows
 .venv\Scripts\activate
@@ -74,25 +74,25 @@ copy .env.example .env    # Linux/macOS: cp .env.example .env
 
 ```bash
 # 本地自检（不调用外部 API）
-python -m videokb selftest
+python -m peaktome selftest
 
 # 只读环境与数据库诊断
-python -m videokb doctor
+python -m peaktome doctor
 
 # 抖音增量（先运行 TikTokDownloader 完成采集下载）
-python -m videokb incremental --platform douyin --limit 25
+python -m peaktome incremental --platform douyin --limit 25
 
 # 手动导入 YouTube 视频，然后增量处理
-python -m videokb import "https://www.youtube.com/watch?v=..." --platform youtube
-python -m videokb incremental --platform youtube --limit 5
+python -m peaktome import "https://www.youtube.com/watch?v=..." --platform youtube
+python -m peaktome incremental --platform youtube --limit 5
 
 # 跨视频专题汇总
-python -m videokb moc 记忆 --min-notes 3
+python -m peaktome moc 记忆 --min-notes 3
 
 # 检索 / 查看 / 失败记录
-python -m videokb search RAG
-python -m videokb show <platform_id> --platform douyin
-python -m videokb failures
+python -m peaktome search RAG
+python -m peaktome show <platform_id> --platform douyin
+python -m peaktome failures
 ```
 
 ## 命令速查（18 个子命令）
@@ -120,28 +120,28 @@ python -m videokb failures
 
 ## SQLite 数据库备份与恢复
 
-KnowReel 使用 SQLite WAL 模式存储同步状态，并提供内置备份与安全恢复命令（默认不自动删除或轮转旧备份）：
+PeakTome 使用 SQLite WAL 模式存储同步状态，并提供内置备份与安全恢复命令（默认不自动删除或轮转旧备份）：
 
 ```bash
 # 1. 创建一致性在线备份（默认输出到 archive/backups/ 并生成 .meta.json）
-python -m videokb backup
+python -m peaktome backup
 
 # 2. 独立校验备份完整性、SHA-256 与 Schema 兼容性
-python -m videokb verify-backup <backup_path>
+python -m peaktome verify-backup <backup_path>
 
 # 3. 恢复预检（只读检查，不修改正式数据库）
-python -m videokb restore <backup_path>
+python -m peaktome restore <backup_path>
 
 # 4. 正式恢复（必须显式传 --yes；恢复前自动创建安全备份并写入 Restore Journal）
-python -m videokb restore <backup_path> --yes
+python -m peaktome restore <backup_path> --yes
 
 # 5. 若恢复中途异常中断，仅执行安全回滚或收尾清理
-python -m videokb recover-restore
+python -m peaktome recover-restore
 ```
 
 **操作注意事项与平台差异：**
 
-- **恢复前必须关闭外部 SQLite 工具**：执行 `restore --yes` 或 `recover-restore` 前，请先停止其他 KnowReel（`videokb`）进程，并关闭 DB Browser for SQLite、VS Code SQLite 插件等所有可能持有数据库连接的外部工具。
+- **恢复前必须关闭外部 SQLite 工具**：执行 `restore --yes` 或 `recover-restore` 前，请先停止其他 PeakTome（`peaktome`）进程，并关闭 DB Browser for SQLite、VS Code SQLite 插件等所有可能持有数据库连接的外部工具。
 - **跨平台持久化保证差异**：
   - Windows 与 POSIX 均使用操作系统内核文件锁（Windows `LockFileEx` / POSIX `flock`）、SQLite Online Backup API、Restore Journal、恢复前安全副本与回滚后完整性校验。
   - **POSIX（Linux / macOS）**：文件替换与元数据提交后会对父目录执行 `os.fsync(dir_fd)`，确保目录项变更落盘。
@@ -149,23 +149,23 @@ python -m videokb recover-restore
 
 ## 可校验时间戳深链接、SRT 术语表与 Note Validator
 
-- **可校验时间戳深链接（`videokb.ai.timestamps`）**：自动在单视频笔记生成流程中启用。解析 `.srt`/`.vtt` 真实字幕区间 `[start_sec, end_sec]`（并校验已知视频时长边界），仅将通过核验的 `[MM:SS]` / `[HH:MM:SS]` 时间戳转为 Obsidian 兼容链接（YouTube `?v=<id>&t=<sec>s`、Bilibili `/video/<id>?t=<sec>`）；跳过代码块、行内代码、已有链接、双链与 HTML 注释，严格幂等且不改写原始 `.srt`。抖音、MOC、未知平台与未核验时间戳一律保持纯文本。
-- **内存态 SRT 术语表（`videokb.transcription.glossary`）**：提供 `SrtGlossary` 与 `apply_srt_glossary()`，按单遍最长优先非重叠策略（`exact` / `word` / `literal`，无模糊匹配）在内存中修正字幕正文行，字节级保留 BOM、换行符、时间轴与 VTT 元数据，不改写原始 `.srt` 且自动纳入长视频 Checkpoint 指纹。**当前能力边界**：仅支持通过 Python API 的 `glossary` 参数传入（`generate_note` / `run_incremental` / `run_add` / `run_reanalyze`），**尚无 `--glossary` CLI 参数，尚无持久化配置或术语表文件加载器**。
-- **只读确定性 Note Validator（`videokb.knowledge.validator`）**：提供 `validate_note_text()`、`validate_note_file()` 与 `validate_vault()`，只读校验 YAML Frontmatter、平台身份冲突与 AI-SYNC 标记；`validate_vault()` 默认以 `managed_only` 模式适配真实混合 Obsidian Vault，排除 `.obsidian`/`.trash`/`.git` 等隐藏目录，对 `manual_lock: true` 托管笔记缺失 AI-SYNC 标记降级为 warning，拒绝符号链接与越界路径。**当前能力边界**：仅通过 Python API 使用，**尚无 `videokb validate` CLI 子命令**。
+- **可校验时间戳深链接（`peaktome.ai.timestamps`）**：自动在单视频笔记生成流程中启用。解析 `.srt`/`.vtt` 真实字幕区间 `[start_sec, end_sec]`（并校验已知视频时长边界），仅将通过核验的 `[MM:SS]` / `[HH:MM:SS]` 时间戳转为 Obsidian 兼容链接（YouTube `?v=<id>&t=<sec>s`、Bilibili `/video/<id>?t=<sec>`）；跳过代码块、行内代码、已有链接、双链与 HTML 注释，严格幂等且不改写原始 `.srt`。抖音、MOC、未知平台与未核验时间戳一律保持纯文本。
+- **内存态 SRT 术语表（`peaktome.transcription.glossary`）**：提供 `SrtGlossary` 与 `apply_srt_glossary()`，按单遍最长优先非重叠策略（`exact` / `word` / `literal`，无模糊匹配）在内存中修正字幕正文行，字节级保留 BOM、换行符、时间轴与 VTT 元数据，不改写原始 `.srt` 且自动纳入长视频 Checkpoint 指纹。**当前能力边界**：仅支持通过 Python API 的 `glossary` 参数传入（`generate_note` / `run_incremental` / `run_add` / `run_reanalyze`），**尚无 `--glossary` CLI 参数，尚无持久化配置或术语表文件加载器**。
+- **只读确定性 Note Validator（`peaktome.knowledge.validator`）**：提供 `validate_note_text()`、`validate_note_file()` 与 `validate_vault()`，只读校验 YAML Frontmatter、平台身份冲突与 AI-SYNC 标记；`validate_vault()` 默认以 `managed_only` 模式适配真实混合 Obsidian Vault，排除 `.obsidian`/`.trash`/`.git` 等隐藏目录，对 `manual_lock: true` 托管笔记缺失 AI-SYNC 标记降级为 warning，拒绝符号链接与越界路径。**当前能力边界**：仅通过 Python API 使用，**尚无 `peaktome validate` CLI 子命令**。
 
 ## 目录结构
 
 ```text
-KnowReel/
+PeakTome/
 ├── src/
-│   └── videokb/          # 核心 Python 包（保持 videokb 包名与 CLI 兼容）
+│   └── peaktome/          # 核心 Python 包（保持 peaktome 包名与 CLI 兼容）
 │       ├── adapters/     # 平台适配器（douyin/youtube/bilibili）
 │       ├── providers/    # AI Provider（openai_compat 等）
 │       ├── transcription/# 转写（官方字幕 → ASR）+ 内存 SRT Glossary
 │       ├── ai/           # 笔记生成 + 长视频 Map-Reduce + 时间戳深链接 + MOC 整合
 │       ├── knowledge/    # Obsidian 防覆盖写入 + 只读 Note Validator
 │       ├── storage/      # SQLite 持久化 + 在线备份/安全恢复 + 迁移
-│       ├── doctor.py     # 只读环境诊断（videokb doctor）
+│       ├── doctor.py     # 只读环境诊断（peaktome doctor）
 │       ├── models/       # 统一数据模型
 │       └── ui/           # CLI（18 个子命令）
 ├── tests/                # pytest（双平台 CI：Linux + Windows）
@@ -187,22 +187,22 @@ KnowReel/
 | `ASR_ENGINE` | 转写引擎（`bijian` / `jianying` / `whisper-api` / `whisper-cpp`） | `bijian` |
 | `ASR_FALLBACK_ENGINES` | ASR 失败自动兜底引擎列表（逗号分隔，自动去重；设 `none` 关闭） | 自动内置兜底 |
 | `TIKTOK_DOWNLOAD_DIR` | 抖音本地下载目录（TikTokDownloader 输出路径） | `./tools/TikTokDownloader/Volume` |
-| `VIDEOKB_DATA_DIR` | 本地数据根目录 | 按操作系统默认 |
-| `VIDEOKB_ARCHIVE_DIR` | 归档目录（媒体 / 逐字稿 / 数据库 / 备份） | `<DATA_DIR>/archive` |
-| `VIDEOKB_VAULT_DIR` | Obsidian 知识库目录 | `<DATA_DIR>/ObsidianVault` |
-| `VIDEOKB_DB_PATH` | SQLite 数据库文件路径 | `<ARCHIVE_DIR>/sync_state.db` |
+| `PEAKTOME_DATA_DIR` | 本地数据根目录 | 按操作系统默认 |
+| `PEAKTOME_ARCHIVE_DIR` | 归档目录（媒体 / 逐字稿 / 数据库 / 备份） | `<DATA_DIR>/archive` |
+| `PEAKTOME_VAULT_DIR` | Obsidian 知识库目录 | `<DATA_DIR>/ObsidianVault` |
+| `PEAKTOME_DB_PATH` | SQLite 数据库文件路径 | `<ARCHIVE_DIR>/sync_state.db` |
 | `NOTE_*` | 长视频分段 Map-Reduce 预算与成本护栏（见 `.env.example`） | 内置安全默认值 |
 
 ## 测试与故障排查
 
-### 只读环境诊断（`videokb doctor`）
+### 只读环境诊断（`peaktome doctor`）
 
 ```bash
-python -m videokb doctor
-python -m videokb doctor --json
+python -m peaktome doctor
+python -m peaktome doctor --json
 ```
 
-`videokb doctor` 为严格只读诊断工具：不会创建/修改文件与数据库、不会写入 WAL/SHM、不会扫描 Obsidian 笔记内容、不会调用外部 API，且绝不输出任何 API Key/Cookie/Token 值。
+`peaktome doctor` 为严格只读诊断工具：不会创建/修改文件与数据库、不会写入 WAL/SHM、不会扫描 Obsidian 笔记内容、不会调用外部 API，且绝不输出任何 API Key/Cookie/Token 值。
 
 退出码约定：
 - `0`：`PASS` 或 `WARN`（无阻断性失败，系统可用或仅有非阻断警告）
@@ -216,7 +216,7 @@ python -m videokb doctor --json
 pytest -ra
 
 # 运行内置自检（不调用外部 API）
-python -m videokb selftest
+python -m peaktome selftest
 
 # 提交或发布前扫描敏感信息
 python scripts/secret_scan.py
@@ -224,10 +224,10 @@ python scripts/secret_scan.py
 
 常见问题：
 
-- **提示“检测到未完成的恢复事务”**：说明上次数据库恢复异常中断，系统已自动阻断读写以保护数据；请先关闭其他进程后执行 `python -m videokb recover-restore`。
-- **提示“数据库维护锁冲突”或“无法获取独占访问”**：请停止其他 KnowReel（`videokb`）进程，并关闭所有打开 `sync_state.db` 的外部 SQLite 工具。
-- **抖音 URL 导入报错**：抖音不支持 URL 直接导入，请先用 TikTokDownloader 下载到本地目录后运行 `python -m videokb incremental --platform douyin`。
-- **单条任务转写或 AI 生成失败**：运行 `python -m videokb failures` 查看脱敏错误信息，修复后用 `python -m videokb retry` 重置再运行 `incremental`。
+- **提示“检测到未完成的恢复事务”**：说明上次数据库恢复异常中断，系统已自动阻断读写以保护数据；请先关闭其他进程后执行 `python -m peaktome recover-restore`。
+- **提示“数据库维护锁冲突”或“无法获取独占访问”**：请停止其他 PeakTome（`peaktome`）进程，并关闭所有打开 `sync_state.db` 的外部 SQLite 工具。
+- **抖音 URL 导入报错**：抖音不支持 URL 直接导入，请先用 TikTokDownloader 下载到本地目录后运行 `python -m peaktome incremental --platform douyin`。
+- **单条任务转写或 AI 生成失败**：运行 `python -m peaktome failures` 查看脱敏错误信息，修复后用 `python -m peaktome retry` 重置再运行 `incremental`。
 
 ## 数据边界与隐私
 
@@ -246,8 +246,8 @@ python scripts/secret_scan.py
 
 ## 扩展
 
-- **新平台**：实现 `PlatformAdapter`（参考 `src/videokb/adapters/example.py`）。
-- **新模型**：实现 `AIProvider`（参考 `src/videokb/providers/example.py`）。
+- **新平台**：实现 `PlatformAdapter`（参考 `src/peaktome/adapters/example.py`）。
+- **新模型**：实现 `AIProvider`（参考 `src/peaktome/providers/example.py`）。
 
 ## 许可证
 
