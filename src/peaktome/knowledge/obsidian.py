@@ -421,6 +421,10 @@ def write_note_safely(
         "tags": sanitize_obsidian_tags(frontmatter.get("tags", [])) or ["视频知识库"],
         "synced_at": dt.date.today().isoformat(),
     }
+    # 跳过值为空字符串的可选字段（如 collection: ''），减少 frontmatter 视觉噪音（保留 platform/platform_id/title/manual_lock/tags 等核心字段）
+    frontmatter_dict = {
+        k: v for k, v in frontmatter_dict.items() if not (isinstance(v, str) and not v)
+    }
     fm_yaml = yaml.safe_dump(
         frontmatter_dict, allow_unicode=True, sort_keys=False, default_flow_style=False
     )

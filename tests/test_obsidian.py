@@ -258,3 +258,20 @@ def test_write_note_safely_sanitizes_frontmatter_tags(tmp_path):
     parsed = parse_frontmatter(p.read_text(encoding="utf-8"))
     assert parsed["tags"] == ["视频知识库", "Super-Agent", "AI-工具"]
     assert all(" " not in t and not t.startswith("#") for t in parsed["tags"])
+
+
+def test_fm_skips_empty_optional_fields(tmp_path):
+    """空字符串的可选字段（author/collection/source_url/publish_time）应被跳过，减少 frontmatter 噪音。"""
+    p = tmp_path / "note.md"
+    fm = {**FM, "author": "", "collection": "", "source_url": "", "publish_time": ""}
+    assert write_note_safely(p, fm, "AI 正文", vault_dir=tmp_path) == "created"
+    text = p.read_text(encoding="utf-8")
+    assert "collection:" not in text
+    assert "author:" not in text
+    assert "source_url:" not in text
+    assert "publish_time:" not in text
+    # 核心字段保留
+    assert "platform:" in text
+    assert "platform_id:" in text
+    assert "title:" in text
+    assert "manual_lock:" in text
