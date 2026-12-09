@@ -302,3 +302,14 @@ def test_ytdlp_download_error_wrapped_redacted_and_does_not_swallow_bugs(tmp_pat
     )
     with pytest.raises(TypeError, match="unexpected internal bug"):
         ytdlp.extract_info("https://youtu.be/DIq0g3bZ7Bk", flat=True)
+
+
+
+def test_ytdlp_not_a_bot_hint_suggests_plugin_direct_ingest():
+    from peaktome.media.ytdlp import _wrap_ytdlp_download_error
+
+    err = _wrap_ytdlp_download_error(RuntimeError("Sign in to confirm you're not a bot"), action="下载")
+    msg = str(err)
+    assert "插件" in msg
+    assert "直投" in msg
+    assert "Cookie" in msg

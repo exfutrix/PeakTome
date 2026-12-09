@@ -132,6 +132,9 @@
     } else {
       subtitleBadge.textContent = "无现成字幕（将由本地自动提取）";
       subtitleBadge.className = "tag tag-muted";
+      if (previewInfo.media_error) {
+        setStatus(previewInfo.media_error, true);
+      }
     }
 
     videoTitle.textContent = previewInfo.title || previewInfo.url;

@@ -1020,3 +1020,45 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
     assert out["res"]["subtitle_source"] == "innertube_mobile"
     assert "最新字幕内容（SPA 切换后）" in out["res"]["subtitles_srt"]
     assert out["res"]["title"] == "New Video"
+
+
+
+def test_youtube_audio_stream_range_params_stripped():
+    """interceptor.js 捕获 YouTube 音频流时移除 range/rn/rbuf 分片参数，保留签名。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    interceptor_code = (EXT_DIR / "interceptor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+const sandbox = {
+  URL, Date, console,
+  window: {
+    location: { href: "https://www.youtube.com/watch?v=ABC123DEF45", origin: "https://www.youtube.com", hostname: "www.youtube.com" },
+    ytInitialPlayerResponse: { videoDetails: { videoId: "ABC123DEF45" } },
+    fetch: async () => ({ ok: true, clone: () => ({ text: async () => "" }) }),
+  },
+};
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.INTERCEPTOR_CODE, sandbox);
+sandbox.window.fetch("https://rr1---sn-xxx.googlevideo.com/videoplayback?expire=1&id=o-AbC&itag=140&mime=audio/mp4&signature=SIG&range=0-99999&rn=1&rbuf=0&ratebypass=yes");
+console.log(JSON.stringify(sandbox.window.__PEAKTOME_AUDIO_CACHE__ || {}));
+"""
+    env = os.environ.copy()
+    env["INTERCEPTOR_CODE"] = interceptor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    assert proc.returncode == 0, proc.stderr
+    cache = json.loads(proc.stdout)
+    entry = cache.get("ABC123DEF45") or {}
+    url = entry.get("url") or ""
+    assert url, "音频流未按 videoId 缓存"
+    assert "range=" not in url
+    assert "rn=" not in url
+    assert "rbuf=" not in url
+    assert "ratebypass=" not in url
+    assert "signature=SIG" in url  # 签名与鉴权参数保留

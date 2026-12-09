@@ -721,6 +721,15 @@
     return null;
   }
 
+  function readYouTubeAudioStream(videoId) {
+    try {
+      const cache = window.__PEAKTOME_AUDIO_CACHE__ || {};
+      const entry = cache[videoId];
+      if (entry && typeof entry.url === "string" && entry.url) return entry.url;
+    } catch (_e) {}
+    return "";
+  }
+
   async function extractYouTube(includeSubtitles) {
     const videoId = getYouTubeVideoId();
     if (!videoId) {
@@ -803,6 +812,10 @@
     }
 
     const hasTranscriptFallback = Boolean(findTranscriptParams(window.ytInitialData));
+    const audioStreamUrl = readYouTubeAudioStream(videoId);
+    const ua = typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : "";
+    const mediaHeaders = { Referer: "https://www.youtube.com/", "User-Agent": ua };
+    const useAudioStream = !subtitlesSrt && Boolean(audioStreamUrl);
     return {
       supported: true,
       platform: "youtube",
@@ -817,6 +830,13 @@
       subtitle_source: subtitleSource,
       subtitle_error: subtitleError,
       subtitles_srt: subtitlesSrt,
+      has_media_url: useAudioStream,
+      media_url: useAudioStream ? audioStreamUrl : "",
+      media_headers: useAudioStream ? mediaHeaders : {},
+      media_error:
+        !subtitlesSrt && !audioStreamUrl
+          ? "未捕获到音频流，请点击播放 1 秒后重试，或回退本地下载模式"
+          : "",
     };
   }
 

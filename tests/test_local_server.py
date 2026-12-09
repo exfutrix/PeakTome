@@ -629,3 +629,79 @@ def test_silent_connection_error_classification():
     assert is_silent_connection_error(TimeoutError()) is False
     assert is_silent_connection_error(ValueError("boom")) is False
     assert is_silent_connection_error(None) is False
+
+
+
+def test_youtube_media_url_direct_ingest_and_dedup(tmp_path, monkeypatch):
+    import peaktome.pipeline as pl
+
+    cfg = _cfg(tmp_path)
+    monkeypatch.setattr(pl, "run_add", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call run_add")))
+
+    class _Headers:
+        def get(self, key, default=None):
+            return "16" if key.lower() == "content-length" else default
+
+    class _Resp:
+        headers = _Headers()
+        _buf = b"FAKE_AUDIO_STREAM"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, size=-1):
+            data, self._buf = self._buf, b""
+            return data
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            return _Resp()
+
+    monkeypatch.setattr(pl, "build_opener", lambda *a, **kw: _Opener())
+    monkeypatch.setattr(pl, "_extract_audio_with_ffmpeg", lambda media_path, audio_out, **kw: media_path)
+
+    class _Transcriber:
+        def transcribe(self, media_path, *, language="auto", out_dir):
+            out = Path(out_dir) / "t.srt"
+            out.write_text("1\n00:00:00,000 --> 00:00:03,000\nYouTube 音频流直投转写正文。\n", encoding="utf-8")
+            return out
+
+    class _Provider:
+        name = "mock"
+        model = "mock-v2"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            return {
+                "category": "AI工具与Agent",
+                "tags": ["YouTube", "Media Direct"],
+                "core_conclusion": "通过 YouTube 音频流直投转写并生成笔记。",
+                "structured_notes": "## 核心做法\n\n本地流式拉流后直接转写。",
+                "timeline": ["[00:00] 音频直投转写"],
+                "uncertainties": [],
+                "further_study": [],
+            }
+
+    video_id = "dQw4w9WgXcQ"
+    payload = {
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+        "title": "YouTube 无字幕直投",
+        "media_url": "https://rr1---sn.googlevideo.com/videoplayback?id=o-AbC&mime=audio/mp4&signature=SIG",
+        "media_headers": {"Referer": "https://www.youtube.com/"},
+    }
+    res = run_ingest_payload(cfg, payload, provider=_Provider(), transcriber=_Transcriber())
+    assert res["platform"] == "youtube"
+    assert res["direct_media"] is True
+    assert res["notes"] == 1
+
+    conn = sqlite3.connect(str(cfg.db_path))
+    row = conn.execute("SELECT asr_status, note_status FROM items WHERE platform='youtube' AND platform_id=?", (video_id,)).fetchone()
+    conn.close()
+    assert row == ("done", "done")
+
+    # 去重：再次投递同一 YouTube 视频 → 0 拉流 0 笔记
+    res_dup = run_ingest_payload(cfg, payload, provider=_Provider(), transcriber=_Transcriber())
+    assert res_dup["notes"] == 0
+    assert res_dup["imported"] == 0

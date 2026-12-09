@@ -50,6 +50,47 @@
     }
   }
 
+  // 音频流缓存（无字幕视频直投，绕过 yt-dlp 机器人风控）
+  const audioCache = (window.__PEAKTOME_AUDIO_CACHE__ = window.__PEAKTOME_AUDIO_CACHE__ || {});
+
+  function getCurrentVideoId() {
+    try {
+      const u = new URL(window.location.href);
+      const v = u.searchParams.get("v");
+      if (v && /^[0-9A-Za-z_-]{11}$/.test(v)) return v;
+      const initResp = window.ytInitialPlayerResponse;
+      if (initResp && initResp.videoDetails && initResp.videoDetails.videoId) {
+        return String(initResp.videoDetails.videoId);
+      }
+    } catch (_e) {}
+    return "";
+  }
+
+  function stripRangeParams(urlStr) {
+    // 移除分片/字节区间控制参数，保留签名与鉴权参数，使后端能拉取完整音频流
+    try {
+      const u = new URL(String(urlStr || ""), window.location.origin || "https://www.youtube.com");
+      ["range", "rn", "rbuf", "initcwndbps", "ratebypass", "requiressl"].forEach(function (k) {
+        u.searchParams.delete(k);
+      });
+      return u.href;
+    } catch (_e) {
+      return String(urlStr || "");
+    }
+  }
+
+  function isAudioStreamUrl(urlStr) {
+    const s = String(urlStr || "");
+    return s.indexOf("googlevideo.com/videoplayback") !== -1 && /[?&]mime=audio/i.test(s);
+  }
+
+  function storeAudioStream(urlStr) {
+    if (!isAudioStreamUrl(urlStr)) return;
+    const vid = getCurrentVideoId();
+    if (!vid) return;
+    audioCache[vid] = { url: stripRangeParams(urlStr), updatedAt: Date.now() };
+  }
+
   // 1) 轻量包装 window.fetch
   if (typeof window.fetch === "function") {
     const origFetch = window.fetch;
@@ -61,6 +102,7 @@
           ? input.url
           : "";
       const meta = reqUrl.includes("/api/timedtext") ? extractVideoIdFromTimedtextUrl(reqUrl) : null;
+      if (isAudioStreamUrl(reqUrl)) storeAudioStream(reqUrl);
       const promise = origFetch.apply(this, arguments);
       if (meta && promise && typeof promise.then === "function") {
         promise
@@ -96,6 +138,7 @@
         try {
           const reqUrl = this.__peaktome_url__ || "";
           const meta = reqUrl.includes("/api/timedtext") ? extractVideoIdFromTimedtextUrl(reqUrl) : null;
+          if (isAudioStreamUrl(reqUrl)) storeAudioStream(reqUrl);
           if (meta && typeof this.addEventListener === "function") {
             this.addEventListener("load", function () {
               try {
