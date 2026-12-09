@@ -7,6 +7,8 @@ import logging
 import re
 import tempfile
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from videokb.adapters import get_adapter
 from videokb.adapters._ytdlp import YtDlpAdapterBase
@@ -817,6 +819,26 @@ def _atomic_write_text(path: Path, text: str) -> None:
 _MAX_DIRECT_MEDIA_BYTES = 300 * 1024 * 1024  # 300 MB 单文件流式保护上限
 
 
+class _SafeMediaRedirectHandler(HTTPRedirectHandler):
+    """媒体直链重定向守卫：逐跳 SSRF 复检 + 最大重定向次数限制。"""
+
+    def __init__(self, *, max_redirects: int = 5):
+        super().__init__()
+        self._max_redirects = max_redirects
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        from videokb.local_server import validate_media_url
+
+        self._hops += 1
+        if self._hops > self._max_redirects:
+            raise ValueError(f"媒体直链重定向次数超过上限（{self._max_redirects} 次）")
+        valid_new, new_err = validate_media_url(newurl)
+        if valid_new is None:
+            raise ValueError(f"媒体重定向目标被拒绝: {redact_secrets(new_err)}")
+        return super().redirect_request(req, fp, code, msg, headers, valid_new)
+
+
 def _download_media_url_to_file(
     media_url: str,
     headers: dict[str, str],
@@ -824,9 +846,9 @@ def _download_media_url_to_file(
     *,
     max_bytes: int = _MAX_DIRECT_MEDIA_BYTES,
     timeout: float = 120.0,
+    max_redirects: int = 5,
 ) -> Path:
-    """使用 httpx 安全流式拉取公网媒体直链至临时文件（含重定向 SSRF 复检与最大体积保护）。"""
-    import httpx
+    """使用标准库 urllib 安全流式拉取公网媒体直链至临时文件（逐跳 SSRF 复检 + 最大体积保护）。"""
     from videokb.local_server import sanitize_media_headers, validate_media_url
 
     valid_url, url_err = validate_media_url(media_url)
@@ -837,28 +859,38 @@ def _download_media_url_to_file(
         raise ValueError(hdr_err)
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_name(dest_path.name + ".part")
+    opener = build_opener(_SafeMediaRedirectHandler(max_redirects=max_redirects))
+    req = Request(valid_url, headers=safe_headers, method="GET")
     downloaded = 0
-    with httpx.Client(follow_redirects=True, timeout=timeout) as client:
-        with client.stream("GET", valid_url, headers=safe_headers) as resp:
-            final_url = str(resp.url)
-            final_ok, final_err = validate_media_url(final_url)
-            if final_ok is None:
-                raise ValueError(f"媒体重定向目标被拒绝: {final_err}")
-            resp.raise_for_status()
-            raw_cl = resp.headers.get("content-length")
-            if raw_cl and raw_cl.isdigit() and int(raw_cl) > max_bytes:
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw_cl = resp.headers.get("Content-Length")
+            if raw_cl and str(raw_cl).isdigit() and int(raw_cl) > max_bytes:
                 raise ValueError(f"媒体文件体积超出上限（>{max_bytes // (1024 * 1024)} MB）")
-            with dest_path.open("wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=65536):
+            with tmp_path.open("wb") as f:
+                while True:
+                    chunk = resp.read(65536)
                     if not chunk:
-                        continue
+                        break
                     downloaded += len(chunk)
                     if downloaded > max_bytes:
                         raise ValueError(f"媒体流下载体积超出上限（>{max_bytes // (1024 * 1024)} MB）")
                     f.write(chunk)
+    except (HTTPError, URLError) as e:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(redact_secrets(f"媒体直链下载失败: {e}")) from e
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
-    if downloaded <= 0 or not dest_path.is_file() or dest_path.stat().st_size <= 0:
+    if downloaded <= 0 or not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
         raise RuntimeError("媒体直链下载结果为空文件（0 字节）")
+    tmp_path.replace(dest_path)
     return dest_path
 
 

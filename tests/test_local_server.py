@@ -451,7 +451,7 @@ def test_media_url_ssrf_and_headers_whitelist_validation():
 
 def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
-    import httpx
+    import urllib.request
     import videokb.pipeline as pl
     from videokb.storage import init_db, upsert_item
 
@@ -459,12 +459,20 @@ def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(
     monkeypatch.setattr(pl, "run_add", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call run_add")))
     monkeypatch.setattr(pl, "get_adapter", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call get_adapter")))
 
-    # Mock httpx.Client.stream 返回模拟视频字节流
-    stream_calls: list[dict[str, Any]] = []
+    # Mock urllib.request.build_opener 返回模拟流式响应
+    open_calls: list[dict[str, Any]] = []
+
+    class _FakeHeaders:
+        def __init__(self, d):
+            self._d = {k.lower(): v for k, v in d.items()}
+
+        def get(self, key, default=None):
+            return self._d.get(key.lower(), default)
 
     class _FakeResp:
-        url = "https://v26-web.douyinvod.com/stream.mp4"
-        headers = {"content-length": "16"}
+        def __init__(self):
+            self.headers = _FakeHeaders({"Content-Length": "16"})
+            self._buf = b"FAKE_MP4_STREAM!"
 
         def __enter__(self):
             return self
@@ -472,27 +480,19 @@ def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(
         def __exit__(self, *args):
             return False
 
-        def raise_for_status(self):
-            return None
+        def read(self, size=-1):
+            if size < 0:
+                data, self._buf = self._buf, b""
+                return data
+            data, self._buf = self._buf[:size], self._buf[size:]
+            return data
 
-        def iter_bytes(self, chunk_size=65536):
-            yield b"FAKE_MP4_STREAM!"
-
-    class _FakeClient:
-        def __init__(self, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def stream(self, method, url, headers=None):
-            stream_calls.append({"method": method, "url": url, "headers": headers})
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            open_calls.append({"url": req.full_url, "headers": dict(req.headers)})
             return _FakeResp()
 
-    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    monkeypatch.setattr(pl, "build_opener", lambda *a, **kw: _FakeOpener())
     monkeypatch.setattr(pl, "_extract_audio_with_ffmpeg", lambda media_path, audio_out, **kw: media_path)
 
     class _FakeTranscriber:
@@ -534,8 +534,8 @@ def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(
     assert res["direct_media"] is True
     assert res["transcribed"] == 1
     assert res["notes"] == 1
-    assert len(stream_calls) == 1
-    assert stream_calls[0]["headers"] == {"Referer": "https://www.douyin.com/"}
+    assert len(open_calls) == 1
+    assert open_calls[0]["headers"] == {"Referer": "https://www.douyin.com/"}
 
     # 验证 SQLite 主键与本地目录同步完全一致：(platform='douyin', platform_id=aweme_id)
     conn = sqlite3.connect(str(cfg.db_path))
@@ -547,7 +547,7 @@ def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(
     assert row == ("done", "done", "抖音直链测试视频")
 
     # 2) 与本地目录同步已有记录自动去重：再次通过标准 /video/<aweme_id> 直投必须 0 拉流、0 ASR、0 笔记
-    stream_calls.clear()
+    open_calls.clear()
     payload_dup = {
         **payload,
         "url": f"https://www.douyin.com/video/{aweme_id}",
@@ -555,7 +555,7 @@ def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(
     res_dup = run_ingest_payload(cfg, payload_dup, provider=_MockProvider(), transcriber=_FakeTranscriber())
     assert res_dup["notes"] == 0
     assert res_dup["imported"] == 0
-    assert stream_calls == []
+    assert open_calls == []
 
     # 3) TikTok 媒体直链也可正常处理且 watch 日志不泄露签名参数
     q: queue.Queue[WatchTask] = queue.Queue()
@@ -587,3 +587,31 @@ def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(
     joined = "\n".join(logs)
     assert "[HTTP直投] 收到媒体直链（tiktok），跳过平台解析直接拉流转写" in joined
     assert "TOPSECRET999" not in joined
+
+
+def test_media_url_redirect_ssrf_interception():
+    import urllib.request
+
+    from videokb.pipeline import _SafeMediaRedirectHandler
+
+    handler = _SafeMediaRedirectHandler(max_redirects=5)
+    req = urllib.request.Request("https://v26-web.douyinvod.com/stream.mp4")
+    with pytest.raises(ValueError, match="重定向目标被拒绝"):
+        handler.redirect_request(req, None, 302, "Found", None, "http://127.0.0.1:8080/x")
+    with pytest.raises(ValueError, match="重定向目标被拒绝"):
+        handler.redirect_request(req, None, 302, "Found", None, "http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(ValueError, match="重定向目标被拒绝"):
+        handler.redirect_request(req, None, 302, "Found", None, "http://192.168.1.10/video.mp4")
+
+
+def test_media_url_redirect_max_hops_limit():
+    import urllib.request
+
+    from videokb.pipeline import _SafeMediaRedirectHandler
+
+    handler = _SafeMediaRedirectHandler(max_redirects=3)
+    req = urllib.request.Request("https://v26-web.douyinvod.com/stream.mp4")
+    for i in range(3):
+        handler.redirect_request(req, None, 302, "Found", None, f"https://v26-web.douyinvod.com/hop{i}.mp4")
+    with pytest.raises(ValueError, match="重定向次数超过上限"):
+        handler.redirect_request(req, None, 302, "Found", None, "https://v26-web.douyinvod.com/hop4.mp4")
