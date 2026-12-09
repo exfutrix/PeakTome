@@ -226,16 +226,24 @@ def test_cli_watch_command_wires_flags_and_rejects_invalid_interval(tmp_path, mo
 
     captured: dict[str, Any] = {}
 
-    def _fake_run_watch(c, *, interval=1.0, dry_run=False, notify=True):
+    def _fake_run_watch(c, *, interval=1.0, dry_run=False, notify=True, port=17865, enable_server=True):
         captured["interval"] = interval
         captured["dry_run"] = dry_run
         captured["notify"] = notify
+        captured["port"] = port
+        captured["enable_server"] = enable_server
         return {"detected": 0, "processed": 0, "skipped_duplicate": 0, "failed": 0, "dry_run": 0}
 
     monkeypatch.setattr(cli, "run_watch", _fake_run_watch)
-    rc = cli.main(["watch", "--interval", "2.5", "--dry-run", "--no-notify"])
+    rc = cli.main(["watch", "--interval", "2.5", "--dry-run", "--no-notify", "--port", "18000", "--no-server"])
     assert rc == 0
-    assert captured == {"interval": 2.5, "dry_run": True, "notify": False}
+    assert captured == {
+        "interval": 2.5,
+        "dry_run": True,
+        "notify": False,
+        "port": 18000,
+        "enable_server": False,
+    }
 
     # 非法 --interval <= 0 应由 CLI 捕获 ValueError 并返回退出码 1
     monkeypatch.setattr(cli, "run_watch", run_watch)

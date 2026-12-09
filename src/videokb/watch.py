@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import logging
+import queue
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from videokb.config import Config
-from videokb.pipeline import run_add
+from videokb.local_server import DEFAULT_LOCAL_PORT, LocalIngestServer
+from videokb.pipeline import run_add, run_ingest_payload
 from videokb.utils.clipboard import read_clipboard_text
 from videokb.utils.log import redact_secrets
 from videokb.utils.notify import send_desktop_notification
@@ -22,6 +25,15 @@ log = logging.getLogger(__name__)
 
 NOTIFY_TITLE = "KnowReel"
 MSG_STARTED = "KnowReel 已收到视频，正在后台处理..."
+
+
+@dataclass(frozen=True)
+class WatchTask:
+    """统一由单进程串行消费的监听任务（来自剪贴板或 127.0.0.1 HTTP 接收口）。"""
+
+    source: str
+    url: str
+    payload: dict[str, Any] | None = None
 
 
 def _short_reason(text: str, max_len: int = 80) -> str:
@@ -89,22 +101,29 @@ def run_watch(
     interval: float = 1.0,
     dry_run: bool = False,
     notify: bool = True,
+    port: int = DEFAULT_LOCAL_PORT,
+    enable_server: bool = True,
     clipboard_reader: Callable[[], str | None] = read_clipboard_text,
     notifier: Callable[..., bool] = send_desktop_notification,
     add_handler: Callable[..., dict[str, Any]] = run_add,
+    ingest_handler: Callable[..., dict[str, Any]] = run_ingest_payload,
     sleep_fn: Callable[[float], None] = time.sleep,
     out_fn: Callable[[str], None] = print,
     max_polls: int | None = None,
+    task_queue: queue.Queue[WatchTask] | None = None,
 ) -> dict[str, int]:
-    """持续监听系统剪贴板，自动识别并处理新复制的视频链接。
+    """持续监听系统剪贴板与本地 127.0.0.1 HTTP 接收口，单进程串行处理视频链接。
 
     - 启动时读取一次当前剪贴板作为基线，绝不处理启动前已存在的旧链接；
+    - 剪贴板与 HTTP 接收口任务统一进入线程安全 `queue.Queue`，主线程串行消费避免 SQLite 写冲突；
     - 内存 + SQLite 双重去重，已完成视频静默跳过不刷屏弹窗；
     - 单条视频处理异常完全隔离，记录脱敏错误并发送失败通知后继续监听；
-    - 支持 Ctrl+C（KeyboardInterrupt）优雅退出并输出本次会话统计。
+    - 支持 Ctrl+C（KeyboardInterrupt）优雅退出，自动关闭 HTTP 端口并输出本次会话统计。
     """
     if interval <= 0:
         raise ValueError(f"--interval 必须大于 0，实际为 {interval}")
+    if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
+        raise ValueError(f"--port 必须为 0-65535 之间的整数，实际为 {port!r}")
 
     stats = {
         "detected": 0,
@@ -114,6 +133,15 @@ def run_watch(
         "dry_run": 0,
     }
     seen_keys: set[str] = set()
+    work_queue: queue.Queue[WatchTask] = task_queue if task_queue is not None else queue.Queue()
+
+    server: LocalIngestServer | None = None
+    if enable_server:
+        def _enqueue_http_payload(payload: dict[str, Any]) -> None:
+            work_queue.put(WatchTask(source="http", url=str(payload["url"]), payload=payload))
+
+        server = LocalIngestServer(on_ingest=_enqueue_http_payload, port=port)
+        server.start()
 
     # 启动防误触：记录初始剪贴板基线，不触发处理
     try:
@@ -124,9 +152,96 @@ def run_watch(
 
     mode_desc = "dry-run（仅检测不处理）" if dry_run else "自动处理模式"
     notify_desc = "开启" if notify else "关闭"
+    server_desc = f"http://127.0.0.1:{server.port}" if server is not None else "已关闭"
     out_fn(
-        f"KnowReel 剪贴板监听已启动（{mode_desc} | 轮询间隔 {interval:g}s | 桌面通知：{notify_desc} | 按 Ctrl+C 退出）"
+        f"KnowReel 监听已启动（{mode_desc} | 轮询间隔 {interval:g}s | 桌面通知：{notify_desc} | "
+        f"本地接收口：{server_desc} | 按 Ctrl+C 退出）"
     )
+
+    def _consume_task(task: WatchTask) -> None:
+        url = task.url
+        url_key = canonicalize_url_key(url)
+        if url_key in seen_keys:
+            stats["skipped_duplicate"] += 1
+            out_fn(f"[跳过] 本次会话已处理过：{url}")
+            return
+
+        done_in_db, existing_title = is_url_completed_in_db(cfg.db_path, url)
+        if done_in_db:
+            seen_keys.add(url_key)
+            stats["skipped_duplicate"] += 1
+            label = f"《{existing_title}》" if existing_title else url
+            out_fn(f"[跳过] 知识库中已完成：{label}")
+            return
+
+        stats["detected"] += 1
+        seen_keys.add(url_key)
+
+        if dry_run:
+            stats["dry_run"] += 1
+            src_label = "浏览器直投" if task.source == "http" else "剪贴板"
+            out_fn(f"[dry-run] 检测到新视频链接（{src_label}）：{url}")
+            return
+
+        out_fn(f"[处理中] {url}")
+        notifier(NOTIFY_TITLE, MSG_STARTED, enabled=notify)
+
+        outcome: dict[str, Any] = {}
+        try:
+            if task.payload is not None:
+                res = ingest_handler(cfg, task.payload, _outcome=outcome)
+            else:
+                res = add_handler(
+                    cfg,
+                    url,
+                    queue_only=False,
+                    limit=1,
+                    _outcome=outcome,
+                )
+        except Exception as e:
+            stats["failed"] += 1
+            reason = _short_reason(str(e))
+            out_fn(f"[失败] {url} -> {reason}")
+            notifier(NOTIFY_TITLE, f"KnowReel 处理失败：{reason}", enabled=notify)
+            return
+
+        if (
+            outcome.get("asr_failed", 0) > 0
+            or outcome.get("note_failed", 0) > 0
+            or outcome.get("aborted")
+        ):
+            stats["failed"] += 1
+            reason = "转写或笔记生成失败，请运行 videokb failures 查看"
+            out_fn(f"[失败] {url} -> {reason}")
+            notifier(NOTIFY_TITLE, f"KnowReel 处理失败：{reason}", enabled=notify)
+            return
+
+        notes_count = int(res.get("notes", 0))
+        if notes_count > 0:
+            stats["processed"] += 1
+            titles = res.get("titles") or []
+            fallback_title = str((task.payload or {}).get("title") or "").strip()
+            title = (
+                str(titles[0]).strip()
+                if titles and str(titles[0]).strip()
+                else (fallback_title or url)
+            )
+            out_fn(f"[完成] 已生成笔记：《{title}》")
+            notifier(NOTIFY_TITLE, f"KnowReel 笔记已生成：《{title}》", enabled=notify)
+        else:
+            stats["skipped_duplicate"] += 1
+            out_fn(f"[跳过] 知识库中已存在或无需新增笔记：{url}")
+
+    def _drain_queue() -> None:
+        while True:
+            try:
+                task = work_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                _consume_task(task)
+            finally:
+                work_queue.task_done()
 
     polls = 0
     try:
@@ -143,77 +258,19 @@ def run_watch(
 
             if current_raw and current_raw != last_raw:
                 last_raw = current_raw
-                urls = extract_supported_urls(current_raw)
-                for url in urls:
-                    url_key = canonicalize_url_key(url)
-                    if url_key in seen_keys:
-                        stats["skipped_duplicate"] += 1
-                        out_fn(f"[跳过] 本次会话已处理过：{url}")
-                        continue
+                for url in extract_supported_urls(current_raw):
+                    work_queue.put(WatchTask(source="clipboard", url=url))
 
-                    done_in_db, existing_title = is_url_completed_in_db(cfg.db_path, url)
-                    if done_in_db:
-                        seen_keys.add(url_key)
-                        stats["skipped_duplicate"] += 1
-                        label = f"《{existing_title}》" if existing_title else url
-                        out_fn(f"[跳过] 知识库中已完成：{label}")
-                        continue
-
-                    stats["detected"] += 1
-                    seen_keys.add(url_key)
-
-                    if dry_run:
-                        stats["dry_run"] += 1
-                        out_fn(f"[dry-run] 检测到新视频链接：{url}")
-                        continue
-
-                    out_fn(f"[处理中] {url}")
-                    notifier(NOTIFY_TITLE, MSG_STARTED, enabled=notify)
-
-                    outcome: dict[str, Any] = {}
-                    try:
-                        res = add_handler(
-                            cfg,
-                            url,
-                            queue_only=False,
-                            limit=1,
-                            _outcome=outcome,
-                        )
-                    except Exception as e:
-                        stats["failed"] += 1
-                        reason = _short_reason(str(e))
-                        out_fn(f"[失败] {url} -> {reason}")
-                        notifier(NOTIFY_TITLE, f"KnowReel 处理失败：{reason}", enabled=notify)
-                        continue
-
-                    if (
-                        outcome.get("asr_failed", 0) > 0
-                        or outcome.get("note_failed", 0) > 0
-                        or outcome.get("aborted")
-                    ):
-                        stats["failed"] += 1
-                        reason = "转写或笔记生成失败，请运行 videokb failures 查看"
-                        out_fn(f"[失败] {url} -> {reason}")
-                        notifier(NOTIFY_TITLE, f"KnowReel 处理失败：{reason}", enabled=notify)
-                        continue
-
-                    notes_count = int(res.get("notes", 0))
-                    if notes_count > 0:
-                        stats["processed"] += 1
-                        titles = res.get("titles") or []
-                        title = str(titles[0]).strip() if titles and str(titles[0]).strip() else url
-                        out_fn(f"[完成] 已生成笔记：《{title}》")
-                        notifier(NOTIFY_TITLE, f"KnowReel 笔记已生成：《{title}》", enabled=notify)
-                    else:
-                        # 例如短链解析后发现库中已存在且已完成
-                        stats["skipped_duplicate"] += 1
-                        out_fn(f"[跳过] 知识库中已存在或无需新增笔记：{url}")
+            _drain_queue()
 
             if max_polls is not None and polls >= max_polls:
                 break
             sleep_fn(interval)
     except KeyboardInterrupt:
         pass
+    finally:
+        if server is not None:
+            server.stop()
 
     out_fn(_format_summary(stats))
     return stats

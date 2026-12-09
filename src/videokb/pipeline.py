@@ -28,7 +28,13 @@ from videokb.knowledge import (
     validate_vault_note_target,
     write_note_safely,
 )
-from videokb.utils import redact_secrets
+from videokb.utils import (
+    extract_video_identity_hint,
+    match_supported_platform,
+    platform_scoped_dir,
+    redact_secrets,
+    safe_identity_stem,
+)
 from videokb.models import Platform, SourceType, VideoRecord
 from videokb.providers import get_provider
 from videokb.providers.base import ProviderAuthError, ProviderRateLimitError
@@ -710,6 +716,267 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
         "matched": len(target_ids),
         "titles": target_titles,
         **stats,
+    }
+
+
+def _format_srt_timestamp_ms(ms: int) -> str:
+    ms = max(0, int(ms))
+    hours, rem = divmod(ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    seconds, millis = divmod(rem, 1_000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
+def normalize_subtitles_to_srt(
+    subtitles_srt: str | None = None,
+    subtitles: list[dict] | None = None,
+) -> str:
+    """将浏览器直投的 SRT 字符串或时间戳字幕数组规范化为标准 SRT 文本。
+
+    仅返回通过 Wave 0-C `validate_transcript_text` 有效正文校验的 SRT；无效或空壳返回空串。
+    """
+    if isinstance(subtitles_srt, str) and subtitles_srt.strip():
+        normalized = subtitles_srt.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
+        ok, _ = validate_transcript_text(normalized)
+        if ok:
+            return normalized
+
+    if isinstance(subtitles, list) and subtitles:
+        blocks: list[str] = []
+        cue_no = 0
+        for entry in subtitles:
+            if not isinstance(entry, dict):
+                continue
+            raw_text = str(entry.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+            if not raw_text:
+                continue
+            if entry.get("start_ms") is not None:
+                start_ms = int(float(entry["start_ms"]))
+            elif entry.get("start") is not None:
+                start_ms = int(round(float(entry["start"]) * 1000))
+            else:
+                start_ms = 0
+
+            if entry.get("end_ms") is not None:
+                end_ms = int(float(entry["end_ms"]))
+            elif entry.get("end") is not None:
+                end_ms = int(round(float(entry["end"]) * 1000))
+            elif entry.get("dur") is not None:
+                end_ms = start_ms + int(round(float(entry["dur"]) * 1000))
+            elif entry.get("duration") is not None:
+                end_ms = start_ms + int(round(float(entry["duration"]) * 1000))
+            else:
+                end_ms = start_ms + 2000
+
+            if end_ms < start_ms:
+                end_ms = start_ms + 1000
+            cue_no += 1
+            blocks.append(
+                f"{cue_no}\n"
+                f"{_format_srt_timestamp_ms(start_ms)} --> {_format_srt_timestamp_ms(end_ms)}\n"
+                f"{raw_text}"
+            )
+        if blocks:
+            candidate = "\n\n".join(blocks) + "\n"
+            ok, _ = validate_transcript_text(candidate)
+            if ok:
+                return candidate
+    return ""
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    import os
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".sub_tmp_", suffix=".srt.tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(text)
+            f.flush()
+        os.replace(tmp_name, path)
+        tmp_name = ""
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def run_ingest_payload(
+    cfg: Config,
+    payload: dict,
+    *,
+    provider=None,
+    transcriber=None,
+    glossary=None,
+    _outcome: dict | None = None,
+) -> dict:
+    """处理本地接收口投递的视频载荷：带有效字幕时直投生成笔记（跳过下载与 ASR），否则回退 run_add。"""
+    import hashlib
+
+    if _outcome is not None:
+        _outcome.update({"asr_failed": 0, "note_failed": 0, "aborted": False})
+
+    if not isinstance(payload, dict):
+        raise ValueError("ingest 载荷必须为 JSON 对象")
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        raise ValueError("ingest 载荷缺少必填字段 url")
+
+    platform = match_supported_platform(url) or detect_platform(url)
+    srt_text = normalize_subtitles_to_srt(
+        subtitles_srt=payload.get("subtitles_srt"),
+        subtitles=payload.get("subtitles"),
+    )
+
+    # 无有效字幕时，自动回退到现有 run_add(url) 标准流程
+    if not srt_text:
+        return run_add(
+            cfg,
+            url,
+            queue_only=False,
+            limit=1,
+            provider=provider,
+            transcriber=transcriber,
+            glossary=glossary,
+            _outcome=_outcome,
+        )
+
+    # 字幕直投路径：跳过 yt-dlp 下载与本地 ASR，直接落盘 SRT + 复用 v2 笔记生成与 Obsidian 安全写入
+    hint = extract_video_identity_hint(url)
+    if hint is not None and hint[0] == platform:
+        platform_id = hint[1]
+    else:
+        platform_id = "web_" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+
+    title = str(payload.get("title") or "").strip() or f"{platform}_{platform_id}"
+    author = str(payload.get("author") or "").strip()
+    description = str(payload.get("description") or "").strip()
+    publish_time = str(payload.get("publish_time") or "").strip()
+    raw_duration = payload.get("duration")
+    try:
+        duration = (
+            max(0, int(float(raw_duration)))
+            if raw_duration is not None and str(raw_duration).strip() != ""
+            else 0
+        )
+    except (TypeError, ValueError):
+        duration = 0
+
+    transcript_dir = platform_scoped_dir(cfg.archive_dir / "transcripts", platform)
+    srt_path = transcript_dir / f"{safe_identity_stem(platform, platform_id)}.srt"
+    _atomic_write_text(srt_path, srt_text)
+    nv = int(_check_transcript_density(srt_text))
+
+    with DatabaseMaintenanceLock(cfg.db_path, operation="ingest", mode="shared"):
+        assert_no_incomplete_restore(cfg.db_path)
+        conn = init_db(cfg.db_path)
+        try:
+            existing = conn.execute(
+                "SELECT title, note_status FROM items WHERE platform=? AND platform_id=?",
+                (platform, platform_id),
+            ).fetchone()
+            if existing is not None and existing["note_status"] == "done":
+                return {
+                    "platform": platform,
+                    "imported": 0,
+                    "matched": 1,
+                    "titles": [str(existing["title"] or title)],
+                    "collected": 0,
+                    "transcribed": 0,
+                    "notes": 0,
+                    "direct_subtitles": True,
+                }
+
+            rec = VideoRecord(
+                platform=Platform(platform),
+                platform_id=platform_id,
+                title=title,
+                author=author,
+                description=description,
+                url=url,
+                publish_time=publish_time,
+                duration=duration,
+                source_type=SourceType.MANUAL,
+                subtitle_path=str(srt_path),
+                transcript_path=str(srt_path),
+                needs_visual=bool(nv),
+            )
+            is_new = upsert_item(conn, _record_to_item(rec))
+            conn.execute(
+                """
+                UPDATE items
+                SET title = CASE WHEN ? != '' THEN ? ELSE title END,
+                    author = CASE WHEN ? != '' THEN ? ELSE author END,
+                    description = CASE WHEN ? != '' THEN ? ELSE description END,
+                    publish_time = CASE WHEN ? != '' THEN ? ELSE publish_time END,
+                    duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+                    subtitle_path = ?,
+                    transcript_path = ?,
+                    asr_status = 'done',
+                    note_status = CASE WHEN note_status = 'done' THEN 'done' ELSE 'pending' END,
+                    needs_visual = ?,
+                    error = '',
+                    updated_at = ?
+                WHERE platform = ? AND platform_id = ?
+                """,
+                (
+                    title, title,
+                    author, author,
+                    description, description,
+                    publish_time, publish_time,
+                    duration, duration,
+                    str(srt_path),
+                    str(srt_path),
+                    nv,
+                    _now(),
+                    platform,
+                    platform_id,
+                ),
+            )
+            conn.commit()
+
+            note_outcome: dict = {}
+            resolved_provider = _make_provider(cfg, provider)
+            notes_count = _analyze_pending(
+                conn,
+                cfg,
+                platform,
+                limit=1,
+                allow_update=False,
+                provider=resolved_provider,
+                only_ids=[platform_id],
+                glossary=glossary,
+                _outcome=note_outcome,
+            )
+            if _outcome is not None:
+                _outcome.update(
+                    {
+                        "asr_failed": 0,
+                        "note_failed": int(note_outcome.get("failed", 0)),
+                        "aborted": bool(note_outcome.get("aborted", False)),
+                    }
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {
+        "platform": platform,
+        "imported": int(is_new),
+        "matched": 1,
+        "titles": [title],
+        "collected": 0,
+        "transcribed": 0,
+        "notes": notes_count,
+        "direct_subtitles": True,
     }
 
 
