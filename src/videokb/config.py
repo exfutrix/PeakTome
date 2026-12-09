@@ -61,6 +61,18 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_csv(name: str) -> tuple[str, ...]:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return ()
+    seen: list[str] = []
+    for part in raw.split(","):
+        val = part.strip().lower()
+        if val and val not in seen:
+            seen.append(val)
+    return tuple(seen)
+
+
 DEFAULT_CATEGORY_DIRS = {
     "AI与大模型": "01-AI与大模型",
     "AI工具与Agent": "02-AI工具与Agent",
@@ -95,7 +107,8 @@ class Config:
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
     moc_llm_model: str = ""
-    asr_engine: str = "jianying"
+    asr_engine: str = "bijian"
+    asr_fallback_engines: tuple[str, ...] = ()
     ytdlp_cookies_from_browser: str = ""
     ytdlp_cookiefile: str = ""
     category_dirs: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CATEGORY_DIRS))
@@ -137,7 +150,8 @@ def load_config(env_path: Path | None = None, *, load_dotenv: bool = True) -> Co
         llm_base_url=os.environ.get("LLM_BASE_URL", "https://api.deepseek.com/v1"),
         llm_model=llm_model,
         moc_llm_model=os.environ.get("MOC_LLM_MODEL", llm_model),
-        asr_engine=os.environ.get("ASR_ENGINE", "jianying"),
+        asr_engine=(os.environ.get("ASR_ENGINE") or "").strip().lower() or "bijian",
+        asr_fallback_engines=_env_csv("ASR_FALLBACK_ENGINES"),
         ytdlp_cookies_from_browser=os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip(),
         ytdlp_cookiefile=os.environ.get("YTDLP_COOKIEFILE", "").strip(),
         category_dirs=load_category_dirs(data_dir),

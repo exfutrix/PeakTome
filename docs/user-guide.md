@@ -77,7 +77,8 @@ KnowReel/
 | `LLM_BASE_URL` | API 地址 | `https://api.deepseek.com/v1` |
 | `LLM_MODEL` | 笔记模型 | `deepseek-chat` |
 | `MOC_LLM_MODEL` | MOC 模型 | 同 `LLM_MODEL` |
-| `ASR_ENGINE` | 转写引擎 | `jianying` |
+| `ASR_ENGINE` | 转写引擎 | `bijian` |
+| `ASR_FALLBACK_ENGINES` | ASR 失败自动兜底序列（逗号分隔；`none` 关闭） | 自动内置兜底 |
 | `NOTE_*` | 长视频分段 Map-Reduce 预算与成本护栏（见 `.env.example`） | 安全内置默认值 |
 
 **ASR 引擎可选值**（通过外部 `videocaptioner` CLI 子进程调用）：`bijian`（必剪云）、`jianying`（剪映云，免费、中英文）、`whisper-api`、`whisper-cpp`。**无 faster-whisper**。中英文走 `jianying`/`bijian`；其他语言走 `whisper-api`/`whisper-cpp`（带 `--language`）。

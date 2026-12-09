@@ -184,7 +184,8 @@ KnowReel/
 | `LLM_BASE_URL` | API 地址 | `https://api.deepseek.com/v1` |
 | `LLM_MODEL` | 笔记模型 | `deepseek-chat` |
 | `MOC_LLM_MODEL` | MOC 汇总模型 | 同 `LLM_MODEL` |
-| `ASR_ENGINE` | 转写引擎（`jianying` / `bijian` / `whisper-api` / `whisper-cpp`） | `jianying` |
+| `ASR_ENGINE` | 转写引擎（`bijian` / `jianying` / `whisper-api` / `whisper-cpp`） | `bijian` |
+| `ASR_FALLBACK_ENGINES` | ASR 失败自动兜底引擎列表（逗号分隔，自动去重；设 `none` 关闭） | 自动内置兜底 |
 | `TIKTOK_DOWNLOAD_DIR` | 抖音本地下载目录（TikTokDownloader 输出路径） | `./tools/TikTokDownloader/Volume` |
 | `VIDEOKB_DATA_DIR` | 本地数据根目录 | 按操作系统默认 |
 | `VIDEOKB_ARCHIVE_DIR` | 归档目录（媒体 / 逐字稿 / 数据库 / 备份） | `<DATA_DIR>/archive` |

@@ -184,7 +184,8 @@ See [.env.example](.env.example) for the complete template. Common variables:
 | `LLM_BASE_URL` | API base URL | `https://api.deepseek.com/v1` |
 | `LLM_MODEL` | Note generation model | `deepseek-chat` |
 | `MOC_LLM_MODEL` | MOC synthesis model | same as `LLM_MODEL` |
-| `ASR_ENGINE` | Transcription engine (`jianying` / `bijian` / `whisper-api` / `whisper-cpp`) | `jianying` |
+| `ASR_ENGINE` | Transcription engine (`bijian` / `jianying` / `whisper-api` / `whisper-cpp`) | `bijian` |
+| `ASR_FALLBACK_ENGINES` | Comma-separated ASR fallback engines (deduplicated; `none` to disable) | Auto built-in fallback |
 | `TIKTOK_DOWNLOAD_DIR` | Local Douyin download directory (TikTokDownloader output) | `./tools/TikTokDownloader/Volume` |
 | `VIDEOKB_DATA_DIR` | Local data root directory | OS default |
 | `VIDEOKB_ARCHIVE_DIR` | Archive directory (media / transcripts / DB / backups) | `<DATA_DIR>/archive` |

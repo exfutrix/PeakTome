@@ -537,7 +537,10 @@ def run_incremental(cfg: Config, *, platform: str = "douyin", source: str | None
             # only_ids=[] 明确表示处理零条记录，绝不退化为全队列扫描或产生任何副作用
             return stats
         adapter = _configure_adapter(adapter or get_adapter(platform), cfg)
-        transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
+        transcriber = transcriber or VideoCaptionerTranscriber(
+            engine=cfg.asr_engine,
+            fallback_engines=cfg.asr_fallback_engines,
+        )
         provider = _make_provider(cfg, provider)
         conn = init_db(cfg.db_path)
         try:
@@ -1005,7 +1008,10 @@ def run_ingest_payload(
     # 优先级 2：媒体直链直投（不持 SQLite 写锁执行网络流式下载、ffmpeg 提音频与 ASR，异常自动清理临时目录）
     if not srt_text and valid_media_url:
         used_direct_media = True
-        resolved_transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
+        resolved_transcriber = transcriber or VideoCaptionerTranscriber(
+            engine=cfg.asr_engine,
+            fallback_engines=cfg.asr_fallback_engines,
+        )
         with tempfile.TemporaryDirectory(prefix="knowreel_media_") as tmp_dir:
             tmp_root = Path(tmp_dir)
             raw_media_file = tmp_root / f"{safe_identity_stem(platform, platform_id)}.mp4"
