@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from peaktome.config import Config
+from peaktome.config import Config, load_config
 from peaktome.local_server import DEFAULT_LOCAL_PORT, LocalIngestServer
 from peaktome.pipeline import normalize_subtitles_to_srt, run_add, run_ingest_payload
 from peaktome.utils.clipboard import read_clipboard_text
@@ -110,6 +110,7 @@ def run_watch(
     sleep_fn: Callable[[float], None] = time.sleep,
     out_fn: Callable[[str], None] = print,
     max_polls: int | None = None,
+    config_loader: Callable[[], Config] = load_config,
     task_queue: queue.Queue[WatchTask] | None = None,
 ) -> dict[str, int]:
     """持续监听系统剪贴板与本地 127.0.0.1 HTTP 接收口，单进程串行处理视频链接。
@@ -159,6 +160,8 @@ def run_watch(
     )
 
     def _consume_task(task: WatchTask) -> None:
+        # 每条任务前重新读取最新 .env 配置（LLM_API_KEY / ASR_ENGINE 等热更新，无需重启 watch）
+        task_cfg = config_loader()
         url = task.url
         url_key = canonicalize_url_key(url)
         if url_key in seen_keys:
@@ -166,7 +169,7 @@ def run_watch(
             out_fn(f"[跳过] 本次会话已处理过：{url}")
             return
 
-        done_in_db, existing_title = is_url_completed_in_db(cfg.db_path, url)
+        done_in_db, existing_title = is_url_completed_in_db(task_cfg.db_path, url)
         if done_in_db:
             seen_keys.add(url_key)
             stats["skipped_duplicate"] += 1
@@ -220,10 +223,10 @@ def run_watch(
         outcome: dict[str, Any] = {}
         try:
             if task.payload is not None:
-                res = ingest_handler(cfg, task.payload, _outcome=outcome)
+                res = ingest_handler(task_cfg, task.payload, _outcome=outcome)
             else:
                 res = add_handler(
-                    cfg,
+                    task_cfg,
                     url,
                     queue_only=False,
                     limit=1,

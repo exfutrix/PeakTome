@@ -60,6 +60,12 @@ def _print_cli_error(prefix: str, exc: BaseException) -> None:
 
 
 def main(argv=None) -> int:
+    # 入口启用行缓冲，确保 watch 等长驻命令的日志实时刷新（重定向/管道下也不显得卡死）
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(line_buffering=True)
+        except (AttributeError, ValueError):
+            pass
     parser = argparse.ArgumentParser(prog="peaktome", description="PeakTome · 本地优先多平台 AI 视频知识引擎")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

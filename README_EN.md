@@ -60,14 +60,14 @@ python -m venv .venv
 .venv\Scripts\activate
 # macOS / Linux
 source .venv/bin/activate
-pip install -e ".[download,test]"   # add asr for speech-to-text
+pip install -e ".[download,asr]"   # includes speech-to-text; developers add test: pip install -e ".[download,asr,test]"
 ```
 
 ### 3. Configure
 
 ```bash
 copy .env.example .env    # Linux/macOS: cp .env.example .env
-# edit .env and set at least LLM_API_KEY
+# edit .env and set at least LLM_API_KEY (DeepSeek and other OpenAI-compatible keys usually start with sk-)
 ```
 
 ### 4. Usage
@@ -78,6 +78,9 @@ python -m peaktome selftest
 
 # Read-only environment & database diagnostics
 python -m peaktome doctor
+
+# Persistent watcher: copy a video link to auto-process (listens to both the clipboard and the browser-extension ingest endpoint at http://127.0.0.1:17865)
+python -m peaktome watch
 
 # Douyin incremental sync (after downloading locally with TikTokDownloader)
 python -m peaktome incremental --platform douyin --limit 25

@@ -36,7 +36,7 @@ from peaktome.storage.db import (
 from peaktome.utils.log import redact_secrets
 from peaktome.utils.paths import is_windows_reserved_name
 
-CheckStatus = Literal["PASS", "WARN", "FAIL", "UNKNOWN"]
+CheckStatus = Literal["PASS", "WARN", "INFO", "FAIL", "UNKNOWN"]
 DOCTOR_SCHEMA_VERSION = "1.0"
 MIN_PYTHON_VERSION = (3, 11)
 REQUIRED_DEPENDENCIES: tuple[tuple[str, str], ...] = (
@@ -89,6 +89,10 @@ class DoctorReport:
         return sum(1 for c in self.checks if c.status == "WARN")
 
     @property
+    def info_count(self) -> int:
+        return sum(1 for c in self.checks if c.status == "INFO")
+
+    @property
     def fail_count(self) -> int:
         return sum(1 for c in self.checks if c.status == "FAIL")
 
@@ -139,6 +143,7 @@ class DoctorReport:
                 "total": self.total_count,
                 "pass": self.pass_count,
                 "warn": self.warn_count,
+                "info": self.info_count,
                 "fail": self.fail_count,
                 "unknown": self.unknown_count,
             },
@@ -663,9 +668,9 @@ def _check_filesystem_and_boundaries(cfg: Config) -> tuple[list[DoctorCheck], bo
                 id="filesystem.required_dirs",
                 category="filesystem",
                 name="必需目录存在性",
-                status="FAIL",
-                message=f"必需目录不存在（未自动创建）：{', '.join(missing_dirs)}",
-                suggestion="请手动创建缺失的数据/归档目录，或检查 PEAKTOME_DATA_DIR / PEAKTOME_ARCHIVE_DIR 配置。",
+                status="INFO",
+                message=f"待初始化：数据/归档目录将在首次使用时自动创建（{', '.join(missing_dirs)}）",
+                suggestion="首次导入视频时将自动创建数据与归档目录，无需手动干预。",
             )
         )
     else:
@@ -717,9 +722,9 @@ def _check_filesystem_and_boundaries(cfg: Config) -> tuple[list[DoctorCheck], bo
                 id="filesystem.dir_permissions",
                 category="filesystem",
                 name="关键目录读写权限",
-                status="UNKNOWN",
-                message=f"以下目录不存在，无法检测读写权限：{', '.join(perm_unknown)}",
-                suggestion="请先确认缺失目录配置并创建对应目录后重新运行 doctor。",
+                status="INFO",
+                message=f"待初始化：以下目录将在首次使用时自动创建（{', '.join(perm_unknown)}）",
+                suggestion="首次导入视频时将自动创建并初始化对应目录。",
             )
         )
     else:
@@ -740,9 +745,9 @@ def _check_filesystem_and_boundaries(cfg: Config) -> tuple[list[DoctorCheck], bo
                 id="filesystem.project_structure",
                 category="filesystem",
                 name="项目归档目录结构",
-                status="UNKNOWN",
-                message="archive_dir 不存在，无法检查 media / transcripts / backups 子目录结构",
-                suggestion="请先确认 archive_dir 存在后重试。",
+                status="INFO",
+                message="待初始化：archive 子目录（media/transcripts/backups）将在首次采集/转写时自动创建",
+                suggestion="首次导入视频时将自动初始化归档目录结构。",
             )
         )
     else:
@@ -899,8 +904,8 @@ def _check_sqlite_and_misplaced_audio(cfg: Config, *, db_boundary_ok: bool) -> l
                 id="sqlite.db_exists",
                 category="sqlite",
                 name="SQLite 数据库文件",
-                status="FAIL",
-                message=f"数据库文件不存在（未自动创建）：{db_path}",
+                status="INFO",
+                message=f"待初始化：数据库文件将在首次导入视频时自动创建（{db_path}）",
                 suggestion="首次使用可运行采集/导入命令自动初始化，或使用 `peaktome restore <backup> --yes` 从备份恢复。",
             )
         )
@@ -1371,9 +1376,9 @@ def _check_obsidian(cfg: Config) -> list[DoctorCheck]:
                 id="obsidian.vault_exists",
                 category="obsidian",
                 name="Obsidian Vault 目录存在性",
-                status="FAIL",
-                message=f"Obsidian Vault 目录不存在（未自动创建）：{vault_dir}",
-                suggestion="请创建 Vault 目录或在 .env 中将 PEAKTOME_VAULT_DIR 指向已有 Obsidian Vault。",
+                status="INFO",
+                message=f"待初始化：Obsidian Vault 将在首次生成笔记时自动创建（{vault_dir}）",
+                suggestion="首次导入视频并生成笔记时将自动创建 Vault 目录，或在 .env 中将 PEAKTOME_VAULT_DIR 指向已有 Obsidian Vault。",
             )
         )
         for cid, name in (
@@ -1385,9 +1390,9 @@ def _check_obsidian(cfg: Config) -> list[DoctorCheck]:
                     id=cid,
                     category="obsidian",
                     name=name,
-                    status="UNKNOWN",
-                    message="Vault 目录不存在，跳过检查",
-                    suggestion="请先确认 Vault 目录存在。",
+                    status="INFO",
+                    message="待初始化：Vault 目录将在首次生成笔记时自动创建",
+                    suggestion="首次导入视频后将自动初始化 Vault 目录结构。",
                 )
             )
         return checks
@@ -1523,7 +1528,7 @@ def format_doctor_text(report: DoctorReport) -> str:
     lines.append("")
     lines.append(
         f"总计: {report.total_count} | PASS: {report.pass_count} | WARN: {report.warn_count} | "
-        f"FAIL: {report.fail_count} | UNKNOWN: {report.unknown_count}"
+        f"INFO: {report.info_count} | FAIL: {report.fail_count} | UNKNOWN: {report.unknown_count}"
     )
     lines.append(f"总体状态: {report.overall_status} (exit_code={report.exit_code})")
     lines.append("建议下一步:")

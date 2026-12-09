@@ -44,6 +44,8 @@ def _wrap_ytdlp_download_error(
     hint = ""
     if _BOT_OR_AUTH_HINT_RE.search(redacted):
         hint = "（提示：目标平台触发登录/反机器人校验，可在 .env 中按需配置 YTDLP_COOKIES_FROM_BROWSER 或 YTDLP_COOKIEFILE 后重试）"
+    elif "403" in redacted:
+        hint = "（提示：目标平台触发 403 风控拦截，可尝试使用 PeakTome 浏览器插件直投、切换网络环境，或在 .env 中配置 Cookie 后重试）"
     return MediaDownloadError(f"{action}失败：{summary}{hint}")
 
 SUPPORTED_COOKIE_BROWSERS: frozenset[str] = frozenset(

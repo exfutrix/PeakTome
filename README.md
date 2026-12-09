@@ -60,14 +60,14 @@ python -m venv .venv
 .venv\Scripts\activate
 # macOS / Linux
 source .venv/bin/activate
-pip install -e ".[download,test]"   # 需要语音转写时加 asr
+pip install -e ".[download,asr]"   # 含语音转写依赖；开发者追加 test：pip install -e ".[download,asr,test]"
 ```
 
 ### 3. 配置
 
 ```bash
 copy .env.example .env    # Linux/macOS: cp .env.example .env
-# 编辑 .env，至少填写 LLM_API_KEY
+# 编辑 .env，至少填写 LLM_API_KEY（DeepSeek 等 OpenAI 兼容服务的 Key 通常以 sk- 开头）
 ```
 
 ### 4. 使用
@@ -78,6 +78,9 @@ python -m peaktome selftest
 
 # 只读环境与数据库诊断
 python -m peaktome doctor
+
+# 常驻监听：复制视频链接即自动处理（同时监听剪贴板与浏览器插件直投口 http://127.0.0.1:17865）
+python -m peaktome watch
 
 # 抖音增量（先运行 TikTokDownloader 完成采集下载）
 python -m peaktome incremental --platform douyin --limit 25
@@ -95,13 +98,14 @@ python -m peaktome show <platform_id> --platform douyin
 python -m peaktome failures
 ```
 
-## 命令速查（18 个子命令）
+## 命令速查（19 个子命令）
 
 | 命令 | 说明 |
 |---|---|
 | `incremental` | 增量全流程：采集 → 转写 → AI 笔记（支持 `--platform` / `--source` / `--limit` / `--update-ai-zone`） |
 | `import <url>` | 手动导入 YouTube / Bilibili 视频或公开列表链接（仅入库，支持 `--platform`） |
 | `add <url>` | 自动识别 YouTube / Bilibili 链接并导入处理（支持 `--queue-only` / `--limit`；抖音需本地目录导入） |
+| `watch` | 常驻监听剪贴板与本地 `127.0.0.1:17865` 浏览器插件接收口，复制链接即自动处理（支持 `--interval` / `--dry-run` / `--no-notify` / `--port` / `--no-server`） |
 | `list` | 列出知识库条目（支持 `--platform`） |
 | `search [关键词]` | 按关键词 / `--platform` / `--category` / `--tag` / `--author` 检索 |
 | `show <platform_id>` | 查看单条元数据 + AI 摘要预览（支持 `--platform`） |

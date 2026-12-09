@@ -135,6 +135,7 @@ def test_watch_memory_and_db_double_deduplication_without_notification_spam(tmp_
         clipboard_reader=reader,
         notifier=lambda t, m, *, enabled=True: (notifications.append(m), True)[1],
         add_handler=_mock_add,
+        config_loader=lambda: cfg,
         sleep_fn=lambda _: None,
         out_fn=lambda _: None,
         max_polls=3,
@@ -250,3 +251,44 @@ def test_cli_watch_command_wires_flags_and_rejects_invalid_interval(tmp_path, mo
     rc_bad = cli.main(["watch", "--interval", "0"])
     assert rc_bad == 1
     assert "必须大于 0" in capsys.readouterr().err
+
+
+def test_watch_hot_reloads_config_per_task(tmp_path):
+    """每条队列任务消费前应重新读取最新 .env 配置（热加载），无需重启 watch。"""
+    cfg = _cfg(tmp_path)
+    init_db(cfg.db_path)
+    reader = _seq_reader(["", "https://youtu.be/HOTRELOAD01"])
+
+    reloaded: list[bool] = []
+    captured: list[Config] = []
+
+    fresh_cfg = Config(
+        data_dir=cfg.data_dir,
+        archive_dir=cfg.archive_dir,
+        vault_dir=cfg.vault_dir,
+        db_path=cfg.db_path,
+        llm_api_key="sk-" + "hotreloadfresh",
+    )
+
+    def _config_loader() -> Config:
+        reloaded.append(True)
+        return fresh_cfg
+
+    def _mock_add(c, url, *, queue_only=False, limit=1, _outcome=None):
+        captured.append(c)
+        return {"platform": "youtube", "imported": 1, "matched": 1, "titles": ["热加载"], "notes": 1}
+
+    stats = run_watch(
+        cfg,
+        interval=0.1,
+        clipboard_reader=reader,
+        notifier=lambda *a, **kw: True,
+        add_handler=_mock_add,
+        config_loader=_config_loader,
+        sleep_fn=lambda _: None,
+        out_fn=lambda _: None,
+        max_polls=2,
+    )
+    assert reloaded
+    assert captured and captured[0] is fresh_cfg
+    assert stats["processed"] == 1

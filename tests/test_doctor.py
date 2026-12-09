@@ -153,11 +153,11 @@ def test_doctor_missing_configured_dirs_does_not_create_anything(tmp_path):
     report = run_doctor(cfg, env_file=tmp_path / ".env")
     by_id = {c.id: c for c in report.checks}
 
-    assert report.overall_status == "FAIL"
-    assert report.exit_code == 1
-    assert by_id["filesystem.required_dirs"].status == "FAIL"
-    assert by_id["sqlite.db_exists"].status == "FAIL"
-    assert by_id["obsidian.vault_exists"].status == "FAIL"
+    assert report.overall_status == "UNKNOWN"
+    assert report.exit_code == 2
+    assert by_id["filesystem.required_dirs"].status == "INFO"
+    assert by_id["sqlite.db_exists"].status == "INFO"
+    assert by_id["obsidian.vault_exists"].status == "INFO"
     # 绝不自动创建任何目录或文件
     assert not missing_data.exists()
     assert not missing_archive.exists()
@@ -177,7 +177,7 @@ def test_doctor_missing_database_does_not_create_db(tmp_path):
     after = _snapshot_tree(tmp_path)
 
     by_id = {c.id: c for c in report.checks}
-    assert by_id["sqlite.db_exists"].status == "FAIL"
+    assert by_id["sqlite.db_exists"].status == "INFO"
     assert by_id["sqlite.readonly_connect"].status == "UNKNOWN"
     assert by_id["sqlite.schema"].status == "UNKNOWN"
     assert by_id["sqlite.integrity"].status == "UNKNOWN"
@@ -363,9 +363,9 @@ def test_doctor_vault_missing_and_never_reads_vault_notes(tmp_path, monkeypatch)
     cfg.vault_dir = tmp_path / "missing_vault"
     rep_missing = run_doctor(cfg, env_file=env_file)
     by_id = {c.id: c for c in rep_missing.checks}
-    assert by_id["obsidian.vault_exists"].status == "FAIL"
-    assert by_id["obsidian.vault_readable"].status == "UNKNOWN"
-    assert by_id["obsidian.vault_structure"].status == "UNKNOWN"
+    assert by_id["obsidian.vault_exists"].status == "INFO"
+    assert by_id["obsidian.vault_readable"].status == "INFO"
+    assert by_id["obsidian.vault_structure"].status == "INFO"
     assert not cfg.vault_dir.exists()
 
 
@@ -469,7 +469,7 @@ def test_doctor_cli_subprocess_json_schema_and_exit_codes(tmp_path):
     assert payload["schema_version"] == DOCTOR_SCHEMA_VERSION
     assert payload["overall_status"] == "PASS"
     assert payload["exit_code"] == 0
-    assert set(payload["summary"].keys()) == {"total", "pass", "warn", "fail", "unknown"}
+    assert set(payload["summary"].keys()) == {"total", "pass", "warn", "info", "fail", "unknown"}
     assert payload["summary"]["total"] == len(payload["checks"])
     assert payload["summary"]["pass"] == payload["summary"]["total"]
     assert isinstance(payload["next_steps"], list) and len(payload["next_steps"]) >= 1
@@ -493,13 +493,13 @@ def test_doctor_cli_subprocess_json_schema_and_exit_codes(tmp_path):
     assert unk_payload["exit_code"] == 2
     wal_path.unlink()
 
-    # 3) FAIL（缺失数据库）-> exit_code 1
+    # 3) 缺失数据库 -> db_exists 待初始化 INFO，但只读连接/完整性等子检查仍 UNKNOWN -> exit_code 2
     cfg.db_path.unlink()
     proc_fail = _run_cli_doctor(tmp_path, base_env, ["--json"])
-    assert proc_fail.returncode == 1
+    assert proc_fail.returncode == 2
     fail_payload = json.loads(proc_fail.stdout)
-    assert fail_payload["overall_status"] == "FAIL"
-    assert fail_payload["exit_code"] == 1
+    assert fail_payload["overall_status"] == "UNKNOWN"
+    assert fail_payload["exit_code"] == 2
     assert not cfg.db_path.exists()
 
 
@@ -583,3 +583,24 @@ def test_wave0b_broken_env_doctor_degraded_and_selftest_reachable(tmp_path, monk
     dir_item = next(c for c in dir_payload["checks"] if c["id"] == "config.env_file")
     assert dir_item["status"] == "FAIL"
     assert env_file.is_dir()
+
+
+def test_doctor_first_run_uninitialized_reports_info(tmp_path):
+    """首次运行（目录/数据库/Vault 均未初始化）应输出 INFO 而非 FAIL，避免吓退新用户。"""
+    cfg = Config(
+        data_dir=tmp_path / "fresh" / "data",
+        archive_dir=tmp_path / "fresh" / "data" / "archive",
+        vault_dir=tmp_path / "fresh" / "data" / "ObsidianVault",
+        db_path=tmp_path / "fresh" / "data" / "archive" / "sync_state.db",
+        ai_provider="openai_compat",
+        llm_api_key=_fake_api_key(),
+        llm_base_url="https://api.example.com/v1",
+        llm_model="deepseek-chat",
+        moc_llm_model="deepseek-chat",
+    )
+    report = run_doctor(cfg)
+    status = {c.id: c.status for c in report.checks}
+    assert status.get("filesystem.required_dirs") == "INFO"
+    assert status.get("sqlite.db_exists") == "INFO"
+    assert status.get("obsidian.vault_exists") == "INFO"
+    assert report.overall_status != "FAIL"
