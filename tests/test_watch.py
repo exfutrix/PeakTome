@@ -1,0 +1,244 @@
+"""Goal 3 子批次 B：videokb watch 剪贴板监听、双重去重、错误隔离与 CLI 单元测试。"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from videokb.config import Config
+from videokb.media.ytdlp import MediaDownloadError
+from videokb.storage import init_db, upsert_item
+from videokb.ui import cli
+from videokb.watch import MSG_STARTED, run_watch
+
+
+def _cfg(tmp_path: Path) -> Config:
+    return Config(
+        data_dir=tmp_path,
+        archive_dir=tmp_path / "archive",
+        vault_dir=tmp_path / "vault",
+        db_path=tmp_path / "sync_state.db",
+    )
+
+
+def _seq_reader(values: list[str | None]):
+    it = iter(values)
+    last = values[-1] if values else None
+
+    def _read() -> str | None:
+        nonlocal last
+        try:
+            last = next(it)
+        except StopIteration:
+            pass
+        return last
+
+    return _read
+
+
+def test_watch_ignores_initial_clipboard_and_processes_new_share_text(tmp_path):
+    cfg = _cfg(tmp_path)
+    # 初始剪贴板已包含旧链接，启动后绝不能触发处理；随后用户复制了带文案的新 B 站链接
+    reader = _seq_reader(
+        [
+            "https://youtu.be/OLDVIDEO123",
+            "https://youtu.be/OLDVIDEO123",
+            "【DeepSeek Super Agent 解析】 https://www.bilibili.com/video/BV1kr4h6fExw/?vd_source=123 复制打开！",
+        ]
+    )
+    add_calls: list[str] = []
+    notifications: list[tuple[str, str, bool]] = []
+    logs: list[str] = []
+
+    def _mock_add(c, url, *, queue_only=False, limit=1, _outcome=None):
+        add_calls.append(url)
+        return {
+            "platform": "bilibili",
+            "imported": 1,
+            "matched": 1,
+            "titles": ["DeepSeek Super Agent 解析"],
+            "notes": 1,
+        }
+
+    def _mock_notify(title, message, *, enabled=True):
+        notifications.append((title, message, enabled))
+        return enabled
+
+    stats = run_watch(
+        cfg,
+        interval=0.1,
+        dry_run=False,
+        notify=True,
+        clipboard_reader=reader,
+        notifier=_mock_notify,
+        add_handler=_mock_add,
+        sleep_fn=lambda _: None,
+        out_fn=logs.append,
+        max_polls=2,
+    )
+
+    assert add_calls == ["https://www.bilibili.com/video/BV1kr4h6fExw/?vd_source=123"]
+    assert stats == {
+        "detected": 1,
+        "processed": 1,
+        "skipped_duplicate": 0,
+        "failed": 0,
+        "dry_run": 0,
+    }
+    assert notifications == [
+        ("KnowReel", MSG_STARTED, True),
+        ("KnowReel", "KnowReel 笔记已生成：《DeepSeek Super Agent 解析》", True),
+    ]
+
+
+def test_watch_memory_and_db_double_deduplication_without_notification_spam(tmp_path):
+    cfg = _cfg(tmp_path)
+    # 预先在 SQLite 中写入一条已完成的 B 站视频
+    conn = init_db(cfg.db_path)
+    upsert_item(
+        conn,
+        {
+            "platform": "bilibili",
+            "platform_id": "BV1DONE00001",
+            "title": "已完成的老视频",
+            "url": "https://www.bilibili.com/video/BV1DONE00001/",
+            "asr_status": "done",
+            "note_status": "done",
+        },
+    )
+    conn.close()
+
+    # 剪贴板序列：
+    # 0) 初始为空
+    # 1) 复制库中已完成视频（应被 DB 去重直接跳过，0 调用、0 弹窗）
+    # 2) 复制一条新 YouTube 视频（正常处理）
+    # 3) 复制同一条 YouTube 视频但带不同追踪参数（应被内存去重跳过，0 调用、0 弹窗）
+    reader = _seq_reader(
+        [
+            "",
+            "https://www.bilibili.com/video/BV1DONE00001/?vd_source=aaa",
+            "https://youtu.be/NEWVIDEO001?si=111",
+            "https://www.youtube.com/watch?v=NEWVIDEO001&si=222",
+        ]
+    )
+    add_calls: list[str] = []
+    notifications: list[str] = []
+
+    def _mock_add(c, url, *, queue_only=False, limit=1, _outcome=None):
+        add_calls.append(url)
+        return {"platform": "youtube", "imported": 1, "matched": 1, "titles": ["新视频"], "notes": 1}
+
+    stats = run_watch(
+        cfg,
+        interval=0.1,
+        clipboard_reader=reader,
+        notifier=lambda t, m, *, enabled=True: (notifications.append(m), True)[1],
+        add_handler=_mock_add,
+        sleep_fn=lambda _: None,
+        out_fn=lambda _: None,
+        max_polls=3,
+    )
+
+    assert add_calls == ["https://youtu.be/NEWVIDEO001?si=111"]
+    assert stats["processed"] == 1
+    assert stats["skipped_duplicate"] == 2
+    assert len(notifications) == 2  # 仅新视频有开始+完成两次通知，重复项绝不刷屏
+
+
+def test_watch_error_isolation_continues_listening_after_failure(tmp_path):
+    cfg = _cfg(tmp_path)
+    reader = _seq_reader(
+        [
+            "",
+            "https://youtu.be/FAILVID0001",
+            "https://youtu.be/GOODVID0002",
+        ]
+    )
+    notifications: list[str] = []
+    logs: list[str] = []
+
+    def _mock_add(c, url, *, queue_only=False, limit=1, _outcome=None):
+        if "FAILVID0001" in url:
+            raise MediaDownloadError("下载失败 sk-" + "abcdef1234567890abcd")
+        return {"platform": "youtube", "imported": 1, "matched": 1, "titles": ["第二条成功"], "notes": 1}
+
+    stats = run_watch(
+        cfg,
+        interval=0.1,
+        clipboard_reader=reader,
+        notifier=lambda t, m, *, enabled=True: (notifications.append(m), True)[1],
+        add_handler=_mock_add,
+        sleep_fn=lambda _: None,
+        out_fn=logs.append,
+        max_polls=2,
+    )
+
+    assert stats["failed"] == 1
+    assert stats["processed"] == 1
+    # 失败通知必须脱敏且未中断后续监听
+    fail_notifs = [m for m in notifications if m.startswith("KnowReel 处理失败：")]
+    assert len(fail_notifs) == 1
+    assert "abcdef1234567890abcd" not in fail_notifs[0]
+    assert "***" in fail_notifs[0]
+    assert "KnowReel 笔记已生成：《第二条成功》" in notifications
+
+
+def test_watch_dry_run_and_keyboard_interrupt_graceful_exit(tmp_path):
+    cfg = _cfg(tmp_path)
+    reader = _seq_reader(
+        [
+            None,
+            "推荐：https://b23.tv/abcXYZ1！",
+        ]
+    )
+    add_called = {"n": 0}
+    logs: list[str] = []
+
+    def _never_add(*args, **kwargs):
+        add_called["n"] += 1
+        raise AssertionError("dry-run must not call add_handler")
+
+    def _interrupt_after_first_sleep(_secs: float):
+        raise KeyboardInterrupt()
+
+    stats = run_watch(
+        cfg,
+        interval=0.5,
+        dry_run=True,
+        notify=False,
+        clipboard_reader=reader,
+        notifier=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("dry-run must not notify")),
+        add_handler=_never_add,
+        sleep_fn=_interrupt_after_first_sleep,
+        out_fn=logs.append,
+    )
+
+    assert add_called["n"] == 0
+    assert stats["detected"] == 1
+    assert stats["dry_run"] == 1
+    assert any("监听已停止" in line for line in logs)
+
+
+def test_cli_watch_command_wires_flags_and_rejects_invalid_interval(tmp_path, monkeypatch, capsys):
+    cfg = _cfg(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run_watch(c, *, interval=1.0, dry_run=False, notify=True):
+        captured["interval"] = interval
+        captured["dry_run"] = dry_run
+        captured["notify"] = notify
+        return {"detected": 0, "processed": 0, "skipped_duplicate": 0, "failed": 0, "dry_run": 0}
+
+    monkeypatch.setattr(cli, "run_watch", _fake_run_watch)
+    rc = cli.main(["watch", "--interval", "2.5", "--dry-run", "--no-notify"])
+    assert rc == 0
+    assert captured == {"interval": 2.5, "dry_run": True, "notify": False}
+
+    # 非法 --interval <= 0 应由 CLI 捕获 ValueError 并返回退出码 1
+    monkeypatch.setattr(cli, "run_watch", run_watch)
+    rc_bad = cli.main(["watch", "--interval", "0"])
+    assert rc_bad == 1
+    assert "必须大于 0" in capsys.readouterr().err

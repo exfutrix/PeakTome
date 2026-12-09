@@ -662,6 +662,7 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
     adapter = _configure_adapter(get_adapter(platform), cfg)
     newly_added = 0
     target_ids: list[str] = []
+    target_titles: list[str] = []
     seen_ids: set[str] = set()
     with DatabaseMaintenanceLock(cfg.db_path, operation="add", mode="shared"):
         conn = init_db(cfg.db_path)
@@ -675,6 +676,7 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
                 if pid not in seen_ids:
                     seen_ids.add(pid)
                     target_ids.append(pid)
+                    target_titles.append((r.title or "").strip())
             conn.commit()
         finally:
             conn.close()
@@ -683,6 +685,7 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
             "platform": platform,
             "imported": newly_added,
             "matched": len(target_ids),
+            "titles": target_titles,
             "collected": 0,
             "transcribed": 0,
             "notes": 0,
@@ -701,7 +704,13 @@ def run_add(cfg: Config, url: str, *, queue_only: bool = False, limit: int = 10,
         glossary=glossary,
         _outcome=_outcome,
     )
-    return {"platform": platform, "imported": newly_added, "matched": len(target_ids), **stats}
+    return {
+        "platform": platform,
+        "imported": newly_added,
+        "matched": len(target_ids),
+        "titles": target_titles,
+        **stats,
+    }
 
 
 def run_topics(cfg: Config, min_notes: int = 3) -> list[tuple[str, int]]:

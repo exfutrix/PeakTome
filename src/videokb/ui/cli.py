@@ -38,6 +38,7 @@ from videokb.storage import (
     migrate_old_videos,
 )
 from videokb.utils.log import redact_secrets
+from videokb.watch import run_watch
 
 _EXPECTED_CLI_ERRORS = (
     RestoreError,
@@ -76,6 +77,11 @@ def main(argv=None) -> int:
     p_add.add_argument("url")
     p_add.add_argument("--queue-only", action="store_true", help="仅入库，不立即处理")
     p_add.add_argument("--limit", type=int, default=10)
+
+    p_watch = sub.add_parser("watch", help="监听系统剪贴板，自动识别并处理复制的视频链接")
+    p_watch.add_argument("--interval", type=float, default=1.0, help="剪贴板轮询间隔秒数（默认 1.0）")
+    p_watch.add_argument("--dry-run", action="store_true", help="仅检测并打印链接，不执行下载与 LLM 调用")
+    p_watch.add_argument("--no-notify", action="store_true", help="关闭桌面通知")
 
     p_list = sub.add_parser("list", help="列出知识库条目")
     p_list.add_argument("--platform", default=None, help="按平台筛选")
@@ -284,6 +290,14 @@ def main(argv=None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            return 0
+        if args.cmd == "watch":
+            run_watch(
+                cfg,
+                interval=args.interval,
+                dry_run=args.dry_run,
+                notify=not args.no_notify,
+            )
             return 0
         if args.cmd == "topics":
             rows = run_topics(cfg, min_notes=args.min_notes)
