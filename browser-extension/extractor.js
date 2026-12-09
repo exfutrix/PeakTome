@@ -186,32 +186,269 @@
   async function fetchYouTubeSubtitlesSrt(track) {
     if (!track || !track.baseUrl) return "";
     const baseUrl = String(track.baseUrl);
-    try {
-      const sep = baseUrl.includes("?") ? "&" : "?";
-      const jsonResp = await fetch(`${baseUrl}${sep}fmt=json3`, { credentials: "include" });
-      if (jsonResp.ok) {
-        const rawText = await jsonResp.text();
-        if (rawText && rawText.trim().startsWith("{")) {
-          const srt = parseYouTubeJson3(JSON.parse(rawText));
+    const hasFmt = /[?&]fmt=/i.test(baseUrl);
+
+    const tryParseResponseText = (rawText) => {
+      if (!rawText || !rawText.trim()) return "";
+      const trimmed = rawText.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const srt = parseYouTubeJson3(JSON.parse(trimmed));
           if (srt && srt.trim()) return srt;
-        }
+        } catch (_e) {}
+      }
+      const xmlSrt = parseYouTubeXml(trimmed);
+      return xmlSrt && xmlSrt.trim() ? xmlSrt : "";
+    };
+
+    try {
+      const jsonUrl = hasFmt ? baseUrl : `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}fmt=json3`;
+      const jsonResp = await fetch(jsonUrl, { credentials: "include" });
+      if (jsonResp.ok) {
+        const srt = tryParseResponseText(await jsonResp.text());
+        if (srt) return srt;
       }
     } catch (_e) {
-      // 回退 XML 格式
+      // 回退默认格式
     }
-    try {
-      const xmlResp = await fetch(baseUrl, { credentials: "include" });
-      if (xmlResp.ok) {
-        const xmlText = await xmlResp.text();
-        if (xmlText && xmlText.trim()) {
-          const srt = parseYouTubeXml(xmlText);
-          if (srt && srt.trim()) return srt;
+
+    if (!hasFmt) {
+      try {
+        const xmlResp = await fetch(baseUrl, { credentials: "include" });
+        if (xmlResp.ok) {
+          const srt = tryParseResponseText(await xmlResp.text());
+          if (srt) return srt;
         }
+      } catch (_e) {
+        return "";
       }
+    }
+    return "";
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function findSignedTimedtextUrl(videoId) {
+    try {
+      if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") {
+        return "";
+      }
+      const entries = performance.getEntriesByType("resource") || [];
+      const matched = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const name = entries[i] && entries[i].name ? String(entries[i].name) : "";
+        if (!name || !name.includes("/api/timedtext")) continue;
+        try {
+          const u = new URL(name);
+          if (u.searchParams.get("v") !== videoId) continue;
+          const hasPot = Boolean(u.searchParams.get("pot"));
+          matched.push({
+            url: name,
+            hasPot,
+            startTime: Number(entries[i].startTime) || 0,
+            order: i,
+          });
+        } catch (_e) {}
+      }
+      if (!matched.length) return "";
+      matched.sort((a, b) => {
+        if (a.hasPot !== b.hasPot) return a.hasPot ? -1 : 1;
+        if (b.startTime !== a.startTime) return b.startTime - a.startTime;
+        return b.order - a.order;
+      });
+      return matched[0].url;
     } catch (_e) {
       return "";
     }
+  }
+
+  async function fetchFromPerformanceTimedtext(videoId) {
+    let signedUrl = findSignedTimedtextUrl(videoId);
+    if (signedUrl) {
+      const srt = await fetchYouTubeSubtitlesSrt({ baseUrl: signedUrl });
+      if (srt) return srt;
+    }
+
+    // 若未捕获到播放器请求，轻量触发一次字幕加载后立即恢复，避免干扰播放状态
+    let toggledBtn = null;
+    try {
+      const ccBtn = document.querySelector(".ytp-subtitles-button");
+      if (ccBtn && ccBtn.getAttribute("aria-pressed") === "false" && typeof ccBtn.click === "function") {
+        ccBtn.click();
+        toggledBtn = ccBtn;
+        const deadline = Date.now() + 900;
+        while (Date.now() < deadline) {
+          await sleepMs(150);
+          signedUrl = findSignedTimedtextUrl(videoId);
+          if (signedUrl) break;
+        }
+      }
+    } catch (_e) {} finally {
+      if (toggledBtn && toggledBtn.getAttribute("aria-pressed") === "true") {
+        try {
+          toggledBtn.click();
+        } catch (_e) {}
+      }
+    }
+
+    if (signedUrl) {
+      const srt = await fetchYouTubeSubtitlesSrt({ baseUrl: signedUrl });
+      if (srt) return srt;
+    }
     return "";
+  }
+
+  function parseDisplayClockToMs(clockStr) {
+    const cleaned = String(clockStr || "").trim();
+    const parts = cleaned.split(":").map((p) => parseInt(p, 10));
+    if (parts.some((n) => Number.isNaN(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      return (parts[0] * 60 + parts[1]) * 1000;
+    }
+    if (parts.length === 3) {
+      return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+    }
+    return null;
+  }
+
+  function readTranscriptSegmentsFromDom() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
+      return "";
+    }
+    const rawItems = [];
+    const legacyNodes = Array.from(document.querySelectorAll("ytd-transcript-segment-renderer"));
+    if (legacyNodes.length) {
+      for (const node of legacyNodes) {
+        const tsEl = node.querySelector(".segment-timestamp");
+        const txtEl = node.querySelector(".segment-text");
+        const startMs = parseDisplayClockToMs(tsEl ? tsEl.textContent : "");
+        const text = String(txtEl ? txtEl.textContent : "").replace(/\s+/g, " ").trim();
+        if (startMs !== null && text) {
+          rawItems.push({ startMs, text });
+        }
+      }
+    } else {
+      const modernNodes = Array.from(document.querySelectorAll("transcript-segment-view-model"));
+      for (const node of modernNodes) {
+        const tsEl = node.querySelector(".ytwTranscriptSegmentViewModelTimestamp, [class*='Timestamp']");
+        const txtEl = node.querySelector(".yt-core-attributed-string, [class*='SegmentText']");
+        const startMs = parseDisplayClockToMs(tsEl ? tsEl.textContent : "");
+        const text = String(txtEl ? txtEl.textContent : "").replace(/\s+/g, " ").trim();
+        if (startMs !== null && text) {
+          rawItems.push({ startMs, text });
+        }
+      }
+    }
+    if (!rawItems.length) return "";
+    const cues = rawItems.map((item, i) => {
+      const nextStart = i + 1 < rawItems.length ? rawItems[i + 1].startMs : 0;
+      const endMs = nextStart > item.startMs ? nextStart : item.startMs + 2500;
+      return { startMs: item.startMs, endMs, text: item.text };
+    });
+    return cuesToSrt(cues);
+  }
+
+  function findShowTranscriptButton() {
+    if (typeof document === "undefined" || typeof document.querySelector !== "function") {
+      return null;
+    }
+    const direct = document.querySelector("ytd-video-description-transcript-section-renderer button");
+    if (direct) return direct;
+    const buttons = Array.from(document.querySelectorAll("button"));
+    for (const btn of buttons) {
+      const label = `${btn.getAttribute("aria-label") || ""} ${btn.textContent || ""}`.toLowerCase();
+      if (
+        label.includes("show transcript") ||
+        label.includes("显示转录稿") ||
+        label.includes("内容转文字")
+      ) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  async function extractFromTranscriptDom() {
+    // 1) 若页面已渲染转录面板，直接提取
+    const existing = readTranscriptSegmentsFromDom();
+    if (existing) return existing;
+
+    // 2) 尚未渲染则自动定位并触发“显示转录稿 / Show transcript”按钮
+    let btn = findShowTranscriptButton();
+    if (!btn) {
+      try {
+        const expandBtn = document.querySelector("tp-yt-paper-button#expand, #expand");
+        if (expandBtn && typeof expandBtn.click === "function") {
+          expandBtn.click();
+          await sleepMs(250);
+          btn = findShowTranscriptButton();
+        }
+      } catch (_e) {}
+    }
+    if (!btn || typeof btn.click !== "function") return "";
+
+    let openedByUs = false;
+    try {
+      btn.click();
+      openedByUs = true;
+      const deadline = Date.now() + 3600;
+      while (Date.now() < deadline) {
+        await sleepMs(200);
+        const srt = readTranscriptSegmentsFromDom();
+        if (srt) return srt;
+      }
+    } catch (_e) {
+      return "";
+    } finally {
+      if (openedByUs) {
+        try {
+          const closeBtn = document.querySelector(
+            'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-searchable-transcript"] #visibility-button button'
+          );
+          if (closeBtn && typeof closeBtn.click === "function") {
+            closeBtn.click();
+          }
+        } catch (_e) {}
+      }
+    }
+    return "";
+  }
+
+  function getCookieValue(cookieStr, names) {
+    const raw = String(cookieStr || "");
+    if (!raw) return "";
+    const map = {};
+    for (const part of raw.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k && !(k in map)) map[k] = v;
+    }
+    for (const n of names) {
+      if (map[n]) return map[n];
+    }
+    return "";
+  }
+
+  async function computeSapisidHash(sapisid, origin, timestampSec) {
+    if (!sapisid || !origin) return "";
+    if (typeof crypto === "undefined" || !crypto.subtle || typeof crypto.subtle.digest !== "function") {
+      return "";
+    }
+    const ts =
+      timestampSec !== undefined && timestampSec !== null
+        ? Math.floor(Number(timestampSec))
+        : Math.floor(Date.now() / 1000);
+    const input = `${ts} ${sapisid} ${origin}`;
+    const bytes = new TextEncoder().encode(input);
+    const digest = await crypto.subtle.digest("SHA-1", bytes);
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    return `SAPISIDHASH ${ts}_${hex}`;
   }
 
   function getYtCfgValue(key) {
@@ -266,13 +503,29 @@
     const context = getYtCfgValue("INNERTUBE_CONTEXT");
     if (!apiKey || !context) return "";
 
+    const headers = { "Content-Type": "application/json" };
+    const origin =
+      (window.location && window.location.origin) ||
+      (window.location && window.location.href ? new URL(window.location.href).origin : "https://www.youtube.com");
+    const sapisid = getCookieValue(typeof document !== "undefined" ? document.cookie : "", [
+      "__Secure-3PAPISID",
+      "SAPISID",
+    ]);
+    if (sapisid) {
+      const authHash = await computeSapisidHash(sapisid, origin);
+      if (authHash) {
+        headers.Authorization = authHash;
+        headers["X-Origin"] = origin;
+      }
+    }
+
     try {
       const resp = await fetch(
         `/youtubei/v1/get_transcript?key=${encodeURIComponent(String(apiKey))}&prettyPrint=false`,
         {
           method: "POST",
           credentials: "include",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ context, params }),
         }
       );
@@ -396,7 +649,20 @@
     let subtitleSource = "";
     let subtitleError = "";
     if (includeSubtitles) {
-      if (bestTrack) {
+      // 通道 1：复用播放器已签名的 timedtext 请求（优先带 pot= 令牌）
+      subtitlesSrt = await fetchFromPerformanceTimedtext(videoId);
+      if (subtitlesSrt) {
+        subtitleSource = "player_timedtext";
+      }
+      // 通道 2：读取页面原生 Transcript 转录面板 DOM（核心兜底）
+      if (!subtitlesSrt) {
+        subtitlesSrt = await extractFromTranscriptDom();
+        if (subtitlesSrt) {
+          subtitleSource = "transcript_dom";
+        }
+      }
+      // 通道 3：保留 captionTracks.baseUrl + 补齐 SAPISIDHASH 的 get_transcript
+      if (!subtitlesSrt && bestTrack) {
         subtitlesSrt = await fetchYouTubeSubtitlesSrt(bestTrack);
         if (subtitlesSrt) {
           subtitleSource = "caption_track";
@@ -410,7 +676,7 @@
       }
       if (!subtitlesSrt) {
         subtitleError = bestTrack
-          ? "captionTracks 返回空响应且站内 get_transcript 未获取到字幕"
+          ? "播放器 timedtext、页面转录面板与站内 get_transcript 均未获取到有效字幕"
           : "当前视频未提供可用字幕轨道";
       }
     }
@@ -532,6 +798,13 @@
     parseInnertubeTranscript,
     parseYouTubeJson3,
     parseYouTubeXml,
+    findSignedTimedtextUrl,
+    fetchFromPerformanceTimedtext,
+    parseDisplayClockToMs,
+    readTranscriptSegmentsFromDom,
+    extractFromTranscriptDom,
+    getCookieValue,
+    computeSapisidHash,
     fetchYouTubeSubtitlesSrt,
     fetchYouTubeInnertubeTranscriptSrt,
   };

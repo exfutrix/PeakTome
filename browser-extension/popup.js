@@ -162,10 +162,13 @@
       if (resp.status === 202) {
         const ack = await resp.json();
         if (ack.has_subtitles) {
-          const srcHint =
-            fullData.subtitle_source === "innertube_transcript"
-              ? "（已通过站内转录稿直投字幕，跳过下载与 ASR）"
-              : "（已附带字幕，跳过下载与 ASR）";
+          const srcMap = {
+            player_timedtext: "（已通过播放器字幕直投，跳过下载与 ASR）",
+            transcript_dom: "（已通过页面转录稿直投字幕，跳过下载与 ASR）",
+            innertube_transcript: "（已通过站内转录接口直投字幕，跳过下载与 ASR）",
+            caption_track: "（已附带字幕，跳过下载与 ASR）",
+          };
+          const srcHint = srcMap[fullData.subtitle_source] || "（已附带字幕，跳过下载与 ASR）";
           setStatus(`已发送，后台生成笔记中…${srcHint}`, false);
         } else {
           const reason = fullData.subtitle_error

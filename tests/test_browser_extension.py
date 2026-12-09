@@ -49,11 +49,15 @@ def test_browser_extension_endpoints_and_ui_copy_contract():
     assert "已发送，后台生成笔记中" in popup_js
     assert "字幕提取为空" in popup_js
     assert "已回退本地下载模式" in popup_js
+    assert "已通过播放器字幕直投" in popup_js
+    assert "已通过页面转录稿直投字幕" in popup_js
     assert "__KNOWREEL_EXTRACT__" in extractor_js
     assert "ytInitialPlayerResponse" in extractor_js
     assert "/youtubei/v1/get_transcript" in extractor_js
     assert "getTranscriptEndpoint" in extractor_js
     assert "INNERTUBE_API_KEY" in extractor_js
+    assert "SAPISIDHASH" in extractor_js
+    assert "ytd-transcript-segment-renderer" in extractor_js
     assert "bilibili.com" in extractor_js
 
 
@@ -250,3 +254,279 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
     # 确认先尝试了 timedtext baseUrl（带 credentials: include），空响应后走 POST /youtubei/v1/get_transcript
     assert any("/api/timedtext" in c["url"] and c["credentials"] == "include" for c in fetch_calls)
     assert any("/youtubei/v1/get_transcript" in c["url"] and c["method"] == "POST" for c in fetch_calls)
+
+
+def test_youtube_extractor_channel1_performance_pot_url():
+    """通道 1：优先命中 performance 中包含 pot= 的最新 /api/timedtext 资源链接。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+const fetched = [];
+const sandbox = {
+  URL,
+  Date,
+  setTimeout,
+  console,
+  performance: {
+    getEntriesByType: (t) => {
+      if (t !== "resource") return [];
+      return [
+        { name: "https://www.youtube.com/api/timedtext?v=KRPaYW5KEO8&lang=en", startTime: 100 },
+        { name: "https://www.youtube.com/api/timedtext?v=OTHER123456&lang=en&pot=wrongvid", startTime: 200 },
+        { name: "https://www.youtube.com/api/timedtext?v=KRPaYW5KEO8&lang=en&pot=OLD_POT", startTime: 150 },
+        { name: "https://www.youtube.com/api/timedtext?v=KRPaYW5KEO8&lang=en&pot=FRESH_POT&fmt=json3", startTime: 300 },
+      ];
+    },
+  },
+  document: {
+    title: "Pot Test - YouTube",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ innerHTML: "", value: "" }),
+  },
+  window: {
+    location: {
+      href: "https://www.youtube.com/watch?v=KRPaYW5KEO8",
+      hostname: "www.youtube.com",
+      origin: "https://www.youtube.com",
+    },
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: "KRPaYW5KEO8", title: "Pot Test", author: "A", lengthSeconds: "60" },
+      captions: { playerCaptionsTracklistRenderer: { captionTracks: [] } },
+    },
+  },
+  fetch: async (url, opts) => {
+    fetched.push({ url: String(url), credentials: opts && opts.credentials });
+    if (String(url).includes("pot=FRESH_POT")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          events: [{ tStartMs: 2000, dDurationMs: 3000, segs: [{ utf8: "Signed pot subtitle." }] }],
+        }),
+      };
+    }
+    return { ok: true, text: async () => "" };
+  },
+};
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+
+(async () => {
+  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  console.log(JSON.stringify({ res, fetched }));
+})();
+"""
+    env = os.environ.copy()
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout)
+    assert out["res"]["subtitle_source"] == "player_timedtext"
+    assert "00:00:02,000 --> 00:00:05,000" in out["res"]["subtitles_srt"]
+    assert "Signed pot subtitle." in out["res"]["subtitles_srt"]
+    assert len(out["fetched"]) == 1
+    assert "pot=FRESH_POT" in out["fetched"][0]["url"]
+    assert out["fetched"][0]["credentials"] == "include"
+
+
+def test_youtube_extractor_channel2_transcript_dom_extraction():
+    """通道 2：点击原生 Show transcript 按钮并从 DOM 段落提取标准 SRT 后恢复面板原状。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+let panelOpen = false;
+let closedBack = false;
+
+const fakeSegments = [
+  {
+    querySelector: (sel) => {
+      if (sel === ".segment-timestamp") return { textContent: "0:05" };
+      if (sel === ".segment-text") return { textContent: "First DOM transcript line" };
+      return null;
+    },
+  },
+  {
+    querySelector: (sel) => {
+      if (sel === ".segment-timestamp") return { textContent: "1:02:10" };
+      if (sel === ".segment-text") return { textContent: "Second DOM transcript line" };
+      return null;
+    },
+  },
+];
+
+const showBtn = {
+  getAttribute: () => "Show transcript",
+  textContent: "Show transcript",
+  click: () => { panelOpen = true; },
+};
+const closeBtn = {
+  click: () => { closedBack = true; panelOpen = false; },
+};
+
+const sandbox = {
+  URL,
+  Date,
+  setTimeout,
+  console,
+  performance: { getEntriesByType: () => [] },
+  document: {
+    title: "DOM Test - YouTube",
+    getElementById: () => null,
+    querySelector: (sel) => {
+      if (sel === "ytd-video-description-transcript-section-renderer button") return showBtn;
+      if (sel.includes("engagement-panel-searchable-transcript")) return closeBtn;
+      return null;
+    },
+    querySelectorAll: (sel) => {
+      if (sel === "ytd-transcript-segment-renderer") return panelOpen ? fakeSegments : [];
+      return [];
+    },
+    createElement: () => ({ innerHTML: "", value: "" }),
+  },
+  window: {
+    location: {
+      href: "https://www.youtube.com/watch?v=KRPaYW5KEO8",
+      hostname: "www.youtube.com",
+      origin: "https://www.youtube.com",
+    },
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: "KRPaYW5KEO8", title: "DOM Test", author: "B", lengthSeconds: "4000" },
+      captions: { playerCaptionsTracklistRenderer: { captionTracks: [] } },
+    },
+  },
+  fetch: async () => ({ ok: true, text: async () => "" }),
+};
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+
+(async () => {
+  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  console.log(JSON.stringify({ res, closedBack }));
+})();
+"""
+    env = os.environ.copy()
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout)
+    assert out["res"]["subtitle_source"] == "transcript_dom"
+    assert out["closedBack"] is True
+    assert "00:00:05,000 --> 01:02:10,000" in out["res"]["subtitles_srt"]
+    assert "First DOM transcript line" in out["res"]["subtitles_srt"]
+    assert "01:02:10,000 --> 01:02:12,500" in out["res"]["subtitles_srt"]
+    assert "Second DOM transcript line" in out["res"]["subtitles_srt"]
+
+
+def test_youtube_extractor_channel3_sapisidhash_computation_and_header():
+    """通道 3：校验 SAPISIDHASH 算法与 Python hashlib.sha1 一致，并填入 get_transcript 请求头。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import hashlib
+    import os
+
+    ts = 1700000000
+    sid = "TEST_SID_VALUE"
+    origin = "https://www.youtube.com"
+    expected_sha1 = hashlib.sha1(f"{ts} {sid} {origin}".encode("utf-8")).hexdigest()
+    expected_auth = f"SAPISIDHASH {ts}_{expected_sha1}"
+
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+const webcrypto = require("crypto").webcrypto;
+
+const sentHeaders = [];
+const sandbox = {
+  URL,
+  Date,
+  TextEncoder,
+  Uint8Array,
+  crypto: webcrypto,
+  setTimeout,
+  console,
+  performance: { getEntriesByType: () => [] },
+  document: {
+    cookie: "OTHER=1; SAPISID=TEST_SID_VALUE",
+    title: "Hash Test - YouTube",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ innerHTML: "", value: "" }),
+  },
+  window: {
+    location: {
+      href: "https://www.youtube.com/watch?v=KRPaYW5KEO8",
+      hostname: "www.youtube.com",
+      origin: "https://www.youtube.com",
+    },
+    ytInitialData: {
+      currentVideoEndpoint: { watchEndpoint: { videoId: "KRPaYW5KEO8" } },
+      engagementPanels: [{ getTranscriptEndpoint: { params: "P_OK" } }],
+    },
+    ytcfg: {
+      get: (k) => (k === "INNERTUBE_API_KEY" ? "K1" : k === "INNERTUBE_CONTEXT" ? { client: {} } : null),
+    },
+  },
+  fetch: async (url, opts) => {
+    if (String(url).includes("/youtubei/v1/get_transcript")) {
+      sentHeaders.push(opts.headers);
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          actions: [{
+            transcriptSegmentRenderer: {
+              startMs: "0",
+              endMs: "2000",
+              snippet: { simpleText: "Authed line" },
+            },
+          }],
+        }),
+      };
+    }
+    return { ok: true, text: async () => "" };
+  },
+};
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+
+(async () => {
+  const hashVal = await sandbox.window.__KNOWREEL_HELPERS__.computeSapisidHash(
+    "TEST_SID_VALUE",
+    "https://www.youtube.com",
+    1700000000
+  );
+  const srt = await sandbox.window.__KNOWREEL_HELPERS__.fetchYouTubeInnertubeTranscriptSrt("KRPaYW5KEO8");
+  console.log(JSON.stringify({ hashVal, srt, sentHeaders }));
+})();
+"""
+    env = os.environ.copy()
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout)
+    assert out["hashVal"] == expected_auth
+    assert "Authed line" in out["srt"]
+    assert len(out["sentHeaders"]) == 1
+    assert out["sentHeaders"][0]["Authorization"].startswith("SAPISIDHASH ")
+    assert out["sentHeaders"][0]["X-Origin"] == origin
