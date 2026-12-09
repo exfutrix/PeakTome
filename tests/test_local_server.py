@@ -616,3 +616,16 @@ def test_media_url_redirect_max_hops_limit():
         handler.redirect_request(req, None, 302, "Found", None, f"https://v26-web.douyinvod.com/hop{i}.mp4")
     with pytest.raises(ValueError, match="重定向次数超过上限"):
         handler.redirect_request(req, None, 302, "Found", None, "https://v26-web.douyinvod.com/hop4.mp4")
+
+
+
+
+def test_silent_connection_error_classification():
+    from peaktome.local_server import is_silent_connection_error
+
+    assert is_silent_connection_error(ConnectionAbortedError()) is True
+    assert is_silent_connection_error(ConnectionResetError()) is True
+    assert is_silent_connection_error(BrokenPipeError()) is True
+    assert is_silent_connection_error(TimeoutError()) is False
+    assert is_silent_connection_error(ValueError("boom")) is False
+    assert is_silent_connection_error(None) is False

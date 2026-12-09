@@ -5,6 +5,7 @@ import ipaddress
 import json
 import logging
 import queue
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -187,6 +188,11 @@ def _is_same_origin(origin: str | None) -> bool:
         return False
 
 
+def is_silent_connection_error(err: BaseException | None) -> bool:
+    """浏览器/客户端主动断开的连接错误（如 Windows WinError 10053）应静默忽略，不打印 Traceback。"""
+    return isinstance(err, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError))
+
+
 class _ReuseAddrThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -236,6 +242,11 @@ class LocalIngestServer:
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 log.debug("local_server: " + format, *args)
+
+            def handle_error(self, request, client_address):
+                if is_silent_connection_error(sys.exc_info()[1]):
+                    return  # 浏览器主动断开（如 Windows WinError 10053），静默忽略
+                super().handle_error(request, client_address)
 
             def _send_cors_headers(self) -> None:
                 origin = self.headers.get("Origin")
