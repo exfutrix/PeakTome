@@ -942,3 +942,81 @@ async function runTikTok(withSubs) {
     assert m["has_media_url"] is True
     assert m["media_url"] == "https://v16-webapp.tiktok.com/real_video.mp4"
     assert m["media_headers"]["Referer"] == "https://www.tiktok.com/"
+
+
+
+
+def test_youtube_extractor_spa_video_id_mismatch_fetches_latest_tracks():
+    """SPA 切换视频后旧 ytInitialPlayerResponse.videoId 与地址栏 v= 不一致时，应走 innertube 获取最新字幕轨。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+const calls = [];
+const sandbox = {
+  URL, Date, setTimeout, console,
+  performance: { getEntriesByType: () => [] },
+  document: {
+    title: "New Video - YouTube",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ innerHTML: "", value: "" }),
+  },
+  window: {
+    location: {
+      href: "https://www.youtube.com/watch?v=NEWVIDEO001",
+      hostname: "www.youtube.com",
+      origin: "https://www.youtube.com",
+    },
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: "OLDVIDEO001", title: "Old Video", author: "Old", lengthSeconds: "60" },
+      captions: { playerCaptionsTracklistRenderer: { captionTracks: [] } },
+    },
+  },
+  fetch: async (url, opts) => {
+    const u = String(url);
+    calls.push({ url: u, method: (opts && opts.method) || "GET" });
+    if (u.includes("/youtubei/v1/player")) {
+      const body = JSON.parse(opts.body);
+      if (body.context && body.context.client && body.context.client.clientName === "ANDROID") {
+        return {
+          ok: true,
+          text: async () => JSON.stringify({
+            captions: { playerCaptionsTracklistRenderer: { captionTracks: [
+              { languageCode: "en", baseUrl: "https://www.youtube.com/api/timedtext?v=NEWVIDEO001&lang=en" },
+            ] } },
+          }),
+        };
+      }
+    }
+    if (u.includes("lang=en")) {
+      return { ok: true, text: async () => JSON.stringify({ events: [
+        { tStartMs: 1000, dDurationMs: 2000, segs: [{ utf8: "最新字幕内容（SPA 切换后）" }] },
+      ] }) };
+    }
+    return { ok: true, text: async () => "" };
+  },
+};
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+(async () => {
+  const res = await sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
+  console.log(JSON.stringify({ res, calls }));
+})();
+"""
+    env = os.environ.copy()
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout)
+    assert out["res"]["subtitle_source"] == "innertube_mobile"
+    assert "最新字幕内容（SPA 切换后）" in out["res"]["subtitles_srt"]
+    assert out["res"]["title"] == "New Video"

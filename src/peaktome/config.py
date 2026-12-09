@@ -109,6 +109,7 @@ class Config:
     moc_llm_model: str = ""
     asr_engine: str = "bijian"
     asr_fallback_engines: tuple[str, ...] = ()
+    clipboard_ignore_platforms: tuple[str, ...] = ()
     ytdlp_cookies_from_browser: str = ""
     ytdlp_cookiefile: str = ""
     category_dirs: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CATEGORY_DIRS))
@@ -152,6 +153,7 @@ def load_config(env_path: Path | None = None, *, load_dotenv: bool = True) -> Co
         moc_llm_model=os.environ.get("MOC_LLM_MODEL", llm_model),
         asr_engine=(os.environ.get("ASR_ENGINE") or "").strip().lower() or "bijian",
         asr_fallback_engines=_env_csv("ASR_FALLBACK_ENGINES"),
+        clipboard_ignore_platforms=_env_csv("CLIPBOARD_IGNORE_PLATFORMS"),
         ytdlp_cookies_from_browser=os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip(),
         ytdlp_cookiefile=os.environ.get("YTDLP_COOKIEFILE", "").strip(),
         category_dirs=load_category_dirs(data_dir),

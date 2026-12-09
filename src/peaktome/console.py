@@ -66,6 +66,7 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("LLM_MODEL", hot=True),
     ConfigField("ASR_ENGINE", hot=True),
     ConfigField("ASR_FALLBACK_ENGINES", hot=True, csv=True),
+    ConfigField("CLIPBOARD_IGNORE_PLATFORMS", hot=True, csv=True),
     ConfigField("OBSIDIAN_VAULT_DIR", hot=False),
     ConfigField("TIKTOK_DOWNLOAD_DIR", hot=False),
 )
@@ -191,6 +192,7 @@ class ConsoleBackend:
             "LLM_MODEL": getattr(cfg, "llm_model", "") or "",
             "ASR_ENGINE": getattr(cfg, "asr_engine", "") or "",
             "ASR_FALLBACK_ENGINES": ",".join(getattr(cfg, "asr_fallback_engines", ()) or ()),
+            "CLIPBOARD_IGNORE_PLATFORMS": ",".join(getattr(cfg, "clipboard_ignore_platforms", ()) or ()),
             "OBSIDIAN_VAULT_DIR": str(getattr(cfg, "vault_dir", "") or ""),
             "TIKTOK_DOWNLOAD_DIR": os.environ.get("TIKTOK_DOWNLOAD_DIR", "") or "",
         }

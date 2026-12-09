@@ -301,10 +301,11 @@ def test_watch_consumes_http_and_clipboard_tasks_serially_with_dedup(tmp_path):
 
     assert order == [
         "ingest:https://youtu.be/DIq0g3bZ7Bk",
+        "add:https://www.youtube.com/watch?v=DIq0g3bZ7Bk&si=dup",
         "add:https://www.bilibili.com/video/BV1kr4h6fExw/",
     ]
-    assert stats["processed"] == 2
-    assert stats["skipped_duplicate"] == 1
+    assert stats["processed"] == 3
+    assert stats["skipped_duplicate"] == 0
 
 
 def test_watch_http_direct_ingest_observability_logs(tmp_path):

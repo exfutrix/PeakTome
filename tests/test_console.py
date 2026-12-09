@@ -114,7 +114,7 @@ def test_get_config_masks_secret_and_whitelist(tmp_path):
     fields = {f["key"]: f for f in conf["fields"]}
     assert set(fields.keys()) == {
         "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "ASR_ENGINE",
-        "ASR_FALLBACK_ENGINES", "OBSIDIAN_VAULT_DIR", "TIKTOK_DOWNLOAD_DIR",
+        "ASR_FALLBACK_ENGINES", "CLIPBOARD_IGNORE_PLATFORMS", "OBSIDIAN_VAULT_DIR", "TIKTOK_DOWNLOAD_DIR",
     }
     assert fields["LLM_API_KEY"]["value"] == "sk-****3456"
     assert fields["LLM_API_KEY"]["masked"] is True

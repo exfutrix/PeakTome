@@ -292,3 +292,71 @@ def test_watch_hot_reloads_config_per_task(tmp_path):
     assert reloaded
     assert captured and captured[0] is fresh_cfg
     assert stats["processed"] == 1
+
+
+
+def test_http_ingest_not_skipped_after_clipboard_failure(tmp_path):
+    import queue
+
+    from peaktome.watch import WatchTask
+
+    cfg = _cfg(tmp_path)
+    init_db(cfg.db_path)
+    q = queue.Queue()
+    q.put(WatchTask(source="clipboard", url="https://youtu.be/ABC"))
+    q.put(WatchTask(source="http", url="https://youtu.be/ABC", payload={"platform": "youtube", "url": "https://youtu.be/ABC"}))
+
+    add_calls = []
+    ingest_calls = []
+
+    def _mock_add(c, url, *, queue_only=False, limit=1, _outcome=None):
+        add_calls.append(url)
+        return {"platform": "youtube", "imported": 0, "matched": 1, "titles": ["x"], "notes": 0}
+
+    def _mock_ingest(c, payload, _outcome=None):
+        ingest_calls.append(payload["url"])
+        return {"platform": "youtube", "imported": 0, "matched": 1, "titles": ["x"], "notes": 0}
+
+    run_watch(
+        cfg,
+        interval=0.1,
+        clipboard_reader=_seq_reader([None]),
+        notifier=lambda *a, **kw: True,
+        add_handler=_mock_add,
+        ingest_handler=_mock_ingest,
+        config_loader=lambda: cfg,
+        task_queue=q,
+        sleep_fn=lambda _: None,
+        out_fn=lambda _: None,
+        max_polls=1,
+    )
+    # 剪贴板失败后，http 显式投递仍被处理（不被 seen_keys 跳过）
+    assert add_calls == ["https://youtu.be/ABC"]
+    assert ingest_calls == ["https://youtu.be/ABC"]
+
+
+def test_clipboard_ignores_configured_platforms(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.clipboard_ignore_platforms = ("youtube",)
+    init_db(cfg.db_path)
+
+    calls = []
+
+    def _mock_add(c, url, *, queue_only=False, limit=1, _outcome=None):
+        calls.append(url)
+        return {"platform": "youtube", "imported": 1, "matched": 1, "titles": ["x"], "notes": 1}
+
+    stats = run_watch(
+        cfg,
+        interval=0.1,
+        clipboard_reader=_seq_reader(["", "https://www.youtube.com/watch?v=ABC"]),
+        notifier=lambda *a, **kw: True,
+        add_handler=_mock_add,
+        config_loader=lambda: cfg,
+        sleep_fn=lambda _: None,
+        out_fn=lambda _: None,
+        max_polls=2,
+    )
+    # 油管链接被剪贴板忽略，不入队不触发
+    assert calls == []
+    assert stats["detected"] == 0

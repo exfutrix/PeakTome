@@ -28,6 +28,7 @@ from peaktome.utils.share_url import (
     canonicalize_url_key,
     extract_supported_urls,
     extract_video_identity_hint,
+    match_supported_platform,
 )
 
 log = logging.getLogger(__name__)
@@ -257,21 +258,24 @@ def run_watch(
         task_cfg = config_loader()
         url = task.url
         url_key = canonicalize_url_key(url)
-        if url_key in seen_keys:
+        # 剪贴板防抖去重仅对剪贴板来源生效，绝不拦截 http/插件/控制台的显式投递
+        if task.source == "clipboard" and url_key in seen_keys:
             stats["skipped_duplicate"] += 1
-            out_fn(f"[跳过] 本次会话已处理过：{url}")
+            out_fn(f"[跳过] 剪贴板本次会话已处理过：{url}")
             return
 
         done_in_db, existing_title = is_url_completed_in_db(task_cfg.db_path, url)
         if done_in_db:
-            seen_keys.add(url_key)
+            if task.source == "clipboard":
+                seen_keys.add(url_key)
             stats["skipped_duplicate"] += 1
             label = f"《{existing_title}》" if existing_title else url
             out_fn(f"[跳过] 知识库中已完成：{label}")
             return
 
         stats["detected"] += 1
-        seen_keys.add(url_key)
+        if task.source == "clipboard":
+            seen_keys.add(url_key)
 
         if dry_run:
             stats["dry_run"] += 1
@@ -385,7 +389,10 @@ def run_watch(
 
             if current_raw and current_raw != last_raw:
                 last_raw = current_raw
+                ignore_platforms = config_loader().clipboard_ignore_platforms
                 for url in extract_supported_urls(current_raw):
+                    if match_supported_platform(url) in ignore_platforms:
+                        continue  # 静默忽略，不抢跑不污染去重
                     work_queue.put(WatchTask(source="clipboard", url=url))
 
             _drain_queue()

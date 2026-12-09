@@ -792,9 +792,13 @@
         }
       }
       if (!subtitlesSrt) {
-        subtitleError = bestTrack
-          ? "移动端 InnerTube、播放器拦截缓存及页面转录通道均未获取到有效字幕"
-          : "当前视频未提供可用字幕轨道";
+        if (!pr) {
+          subtitleError = "页面播放器数据未就绪或已切换视频，已转交本地 ASR 转写";
+        } else if (bestTrack) {
+          subtitleError = "多种字幕通道均未获取到有效字幕，已转交本地 ASR 转写";
+        } else {
+          subtitleError = "该视频无字幕轨，已转交本地 ASR 转写";
+        }
       }
     }
 
