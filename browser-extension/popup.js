@@ -89,7 +89,7 @@
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const tab = tabs && tabs[0];
     if (!tab || !tab.id || !tab.url || !/^https?:\/\//i.test(tab.url)) {
-      unsupportedReason.textContent = "当前页面不是支持的 YouTube / B 站视频页。";
+      unsupportedReason.textContent = "当前页面不是支持的 YouTube / B 站 / 抖音 / TikTok 视频页。";
       showOnly(unsupportedPanel);
       return;
     }
@@ -98,22 +98,37 @@
     try {
       previewInfo = await runPageExtractor(activeTabId, false);
     } catch (_e) {
-      unsupportedReason.textContent = "无法读取当前页面（请确认在 YouTube 或 B 站视频页打开）。";
+      unsupportedReason.textContent = "无法读取当前页面（请确认在 YouTube / B 站 / 抖音 / TikTok 视频页打开）。";
       showOnly(unsupportedPanel);
       return;
     }
 
     if (!previewInfo || !previewInfo.supported) {
-      unsupportedReason.textContent = (previewInfo && previewInfo.reason) || "当前页面不是支持的 YouTube / B 站视频页。";
+      unsupportedReason.textContent = (previewInfo && previewInfo.reason) || "当前页面不是支持的 YouTube / B 站 / 抖音 / TikTok 视频页。";
       showOnly(unsupportedPanel);
       return;
     }
 
-    platformBadge.textContent = previewInfo.platform === "youtube" ? "YouTube" : "Bilibili";
+    const platformNames = {
+      youtube: "YouTube",
+      bilibili: "Bilibili",
+      douyin: "抖音",
+      tiktok: "TikTok",
+    };
+    platformBadge.textContent = platformNames[previewInfo.platform] || previewInfo.platform;
     if (previewInfo.has_subtitles) {
       const langNote = previewInfo.subtitle_lang ? `（${previewInfo.subtitle_lang}）` : "";
-      subtitleBadge.textContent = `✓ 已检测到现成字幕${langNote}`;
+      subtitleBadge.textContent = `✓ 已检测到字幕（直投笔记）${langNote}`;
       subtitleBadge.className = "tag tag-ok";
+    } else if (previewInfo.has_media_url) {
+      subtitleBadge.textContent = "✓ 已捕获媒体直链（本地拉流转写）";
+      subtitleBadge.className = "tag tag-ok";
+    } else if (previewInfo.platform === "douyin" || previewInfo.platform === "tiktok") {
+      subtitleBadge.textContent = "未捕获到直拉媒体流";
+      subtitleBadge.className = "tag tag-muted";
+      if (previewInfo.media_error) {
+        setStatus(previewInfo.media_error, true);
+      }
     } else {
       subtitleBadge.textContent = "无现成字幕（将由本地自动提取）";
       subtitleBadge.className = "tag tag-muted";
@@ -152,6 +167,27 @@
       if (fullData.subtitles_srt && fullData.subtitles_srt.trim()) {
         payload.subtitles_srt = fullData.subtitles_srt;
       }
+      if (fullData.media_url && fullData.media_url.trim()) {
+        payload.media_url = fullData.media_url.trim();
+        if (fullData.media_headers && typeof fullData.media_headers === "object") {
+          payload.media_headers = fullData.media_headers;
+        }
+      }
+
+      // 抖音/TikTok 若既无字幕也无直链，直接明确提示用户而非静默发送失败
+      if (
+        (fullData.platform === "douyin" || fullData.platform === "tiktok") &&
+        !payload.subtitles_srt &&
+        !payload.media_url
+      ) {
+        setStatus(
+          fullData.media_error || "暂未捕获到可直拉媒体流，可点击播放 1 秒后重试，或使用本地目录同步",
+          true
+        );
+        sendBtn.disabled = false;
+        sendBtn.textContent = "收进 KnowReel";
+        return;
+      }
 
       const resp = await fetch(INGEST_URL, {
         method: "POST",
@@ -168,10 +204,13 @@
             player_timedtext: "（已通过播放器字幕直投，跳过下载与 ASR）",
             transcript_dom: "（已通过页面转录稿直投字幕，跳过下载与 ASR）",
             innertube_transcript: "（已通过站内转录接口直投字幕，跳过下载与 ASR）",
+            tiktok_vtt: "（已通过 TikTok 字幕直投，跳过下载与 ASR）",
             caption_track: "（已附带字幕，跳过下载与 ASR）",
           };
           const srcHint = srcMap[fullData.subtitle_source] || "（已附带字幕，跳过下载与 ASR）";
           setStatus(`已发送，后台生成笔记中…${srcHint}`, false);
+        } else if (ack.has_media_url) {
+          setStatus("已发送，后台拉流转写并生成笔记中…（已捕获媒体直链）", false);
         } else {
           const reason = fullData.subtitle_error
             ? `（${fullData.subtitle_error}）`

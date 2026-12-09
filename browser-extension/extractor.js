@@ -908,9 +908,431 @@
     };
   }
 
+  function isDirectHttpMediaUrl(urlStr) {
+    if (!urlStr || typeof urlStr !== "string") return false;
+    const s = urlStr.trim();
+    if (!s || /^blob:|^data:|^file:/i.test(s)) return false;
+    try {
+      const u = new URL(s);
+      return u.protocol === "http:" || u.protocol === "https:";
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function parseVttTimeToMs(ts) {
+    const cleaned = String(ts || "").trim().replace(",", ".");
+    const m = cleaned.match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\.(\d{3})$/);
+    if (!m) return null;
+    const h = m[1] ? parseInt(m[1], 10) : 0;
+    const min = parseInt(m[2], 10);
+    const sec = parseInt(m[3], 10);
+    const ms = parseInt(m[4], 10);
+    return ((h * 3600 + min * 60 + sec) * 1000) + ms;
+  }
+
+  function parseWebVttToSrt(vttText) {
+    if (!vttText || !String(vttText).trim()) return "";
+    const raw = String(vttText).replace(/^\ufeff/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = raw.split("\n");
+    const cues = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i].trim();
+      if (!line || /^WEBVTT\b/i.test(line)) {
+        i += 1;
+        continue;
+      }
+      if (/^(?:NOTE(?:\s+.*)?|STYLE|REGION)$/i.test(line)) {
+        i += 1;
+        while (i < lines.length && lines[i].trim()) i += 1;
+        continue;
+      }
+      const tsMatch = line.match(
+        /^((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{3})/
+      );
+      if (tsMatch) {
+        const startMs = parseVttTimeToMs(tsMatch[1]);
+        const endMs = parseVttTimeToMs(tsMatch[2]);
+        i += 1;
+        const textLines = [];
+        while (i < lines.length && lines[i].trim()) {
+          textLines.push(lines[i].trim());
+          i += 1;
+        }
+        const cleanedText = textLines
+          .join(" ")
+          .replace(/<[^>]+>/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (startMs !== null && cleanedText) {
+          cues.push({
+            startMs,
+            endMs: endMs !== null && endMs > startMs ? endMs : startMs + 2000,
+            text: cleanedText,
+          });
+        }
+        continue;
+      }
+      i += 1;
+    }
+    return cuesToSrt(cues);
+  }
+
+  function findActiveVideoElement() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
+      return null;
+    }
+    const videos = Array.from(document.querySelectorAll("video"));
+    if (!videos.length) return null;
+    if (videos.length === 1) return videos[0];
+
+    const vh = (typeof window !== "undefined" && window.innerHeight) || 900;
+    const vw = (typeof window !== "undefined" && window.innerWidth) || 1440;
+    let best = videos[0];
+    let bestScore = -1;
+    for (const v of videos) {
+      let score = 0;
+      if (v.paused === false) score += 1000000;
+      try {
+        if (typeof v.getBoundingClientRect === "function") {
+          const r = v.getBoundingClientRect();
+          const ix = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+          const iy = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+          score += ix * iy;
+        }
+      } catch (_e) {}
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    return best;
+  }
+
+  function extractHttpMediaFromVideoEl(videoEl) {
+    if (!videoEl) return { url: "", sawBlob: false };
+    let sawBlob = false;
+    const candidates = [];
+    if (videoEl.currentSrc) candidates.push(String(videoEl.currentSrc));
+    if (videoEl.src) candidates.push(String(videoEl.src));
+    try {
+      if (typeof videoEl.querySelectorAll === "function") {
+        for (const s of Array.from(videoEl.querySelectorAll("source"))) {
+          if (s && s.src) candidates.push(String(s.src));
+        }
+      }
+    } catch (_e) {}
+    for (const c of candidates) {
+      if (/^blob:/i.test(c.trim())) {
+        sawBlob = true;
+        continue;
+      }
+      if (isDirectHttpMediaUrl(c)) {
+        return { url: c.trim(), sawBlob };
+      }
+    }
+    return { url: "", sawBlob };
+  }
+
+  function findMediaResourceInPerformance(patterns) {
+    try {
+      if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") {
+        return "";
+      }
+      const entries = performance.getEntriesByType("resource") || [];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const name = entries[i] && entries[i].name ? String(entries[i].name) : "";
+        if (!isDirectHttpMediaUrl(name)) continue;
+        const low = name.toLowerCase();
+        if (patterns.some((p) => low.includes(p))) {
+          return name;
+        }
+      }
+    } catch (_e) {}
+    return "";
+  }
+
+  function findDouyinAwemeInObj(root, targetId) {
+    if (!root || typeof root !== "object") return null;
+    const stack = [root];
+    const visited = new Set();
+    let fallback = null;
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== "object" || visited.has(cur)) continue;
+      visited.add(cur);
+      const curId = String(cur.awemeId || cur.aweme_id || "").trim();
+      if (curId && /^\d{15,22}$/.test(curId) && (cur.video || cur.desc || cur.authorInfo || cur.author)) {
+        if (targetId && curId === targetId) return cur;
+        if (!fallback) fallback = cur;
+      }
+      const vals = Array.isArray(cur) ? cur : Object.values(cur);
+      for (let i = vals.length - 1; i >= 0; i -= 1) {
+        if (vals[i] && typeof vals[i] === "object") stack.push(vals[i]);
+      }
+    }
+    return fallback;
+  }
+
+  function extractDouyinMediaUrlFromAweme(aweme) {
+    if (!aweme || typeof aweme !== "object") return "";
+    const video = aweme.video || {};
+    const lists = [
+      video.playApi,
+      video.play_addr && video.play_addr.url_list,
+      video.playAddr,
+      video.bit_rate && video.bit_rate[0] && video.bit_rate[0].play_addr && video.bit_rate[0].play_addr.url_list,
+    ];
+    for (const item of lists) {
+      if (typeof item === "string" && isDirectHttpMediaUrl(item)) return item.trim();
+      if (Array.isArray(item)) {
+        for (const cand of item) {
+          if (typeof cand === "string" && isDirectHttpMediaUrl(cand)) return cand.trim();
+          if (cand && typeof cand.src === "string" && isDirectHttpMediaUrl(cand.src)) return cand.src.trim();
+        }
+      }
+    }
+    return "";
+  }
+
+  async function extractDouyin() {
+    const u = new URL(window.location.href);
+    const mPath = u.pathname.match(/\/(?:share\/)?(?:video|note)\/(\d{15,22})/);
+    const modalId = u.searchParams.get("modal_id") || "";
+    let awemeId = (mPath && mPath[1]) || (/^\d{15,22}$/.test(modalId) ? modalId : "");
+
+    let renderData = null;
+    try {
+      const el = document.getElementById("RENDER_DATA");
+      if (el && el.textContent) {
+        renderData = JSON.parse(decodeURIComponent(el.textContent.trim()));
+      }
+    } catch (_e) {}
+
+    const awemeObj =
+      findDouyinAwemeInObj(renderData, awemeId) ||
+      findDouyinAwemeInObj(window.__INITIAL_STATE__, awemeId);
+    if (!awemeId && awemeObj) {
+      awemeId = String(awemeObj.awemeId || awemeObj.aweme_id || "").trim();
+    }
+
+    const activeVideo = findActiveVideoElement();
+    if (!awemeId && activeVideo) {
+      try {
+        const container =
+          typeof activeVideo.closest === "function" ? activeVideo.closest("[data-e2e-vid]") : null;
+        const vidAttr = container && container.getAttribute("data-e2e-vid");
+        if (vidAttr && /^\d{15,22}$/.test(vidAttr)) awemeId = vidAttr;
+      } catch (_e) {}
+    }
+
+    const fromVideo = extractHttpMediaFromVideoEl(activeVideo);
+    let mediaUrl = fromVideo.url;
+    if (!mediaUrl && awemeObj) {
+      mediaUrl = extractDouyinMediaUrlFromAweme(awemeObj);
+    }
+    if (!mediaUrl) {
+      mediaUrl = findMediaResourceInPerformance([
+        "douyinvod.com",
+        "bytevcloud.com",
+        "/aweme/v1/play",
+        "mime_type=video",
+      ]);
+    }
+
+    if (!awemeId && !activeVideo && !mediaUrl) {
+      return { supported: false, reason: "当前抖音页面未检测到正在播放的视频" };
+    }
+
+    const canonicalUrl = awemeId
+      ? `https://www.douyin.com/video/${awemeId}`
+      : window.location.href;
+    const domTitle = (document.title || "").replace(/\s*-\s*抖音\s*$/, "").trim();
+    const title = String((awemeObj && awemeObj.desc) || domTitle || "").trim();
+    const author = String(
+      (awemeObj && ((awemeObj.authorInfo && awemeObj.authorInfo.nickname) || (awemeObj.author && awemeObj.author.nickname))) ||
+        ""
+    ).trim();
+    let duration = 0;
+    if (awemeObj && awemeObj.video && awemeObj.video.duration) {
+      const rawDur = Number(awemeObj.video.duration) || 0;
+      duration = rawDur > 10000 ? Math.round(rawDur / 1000) : Math.round(rawDur);
+    } else if (activeVideo && Number.isFinite(activeVideo.duration) && activeVideo.duration > 0) {
+      duration = Math.round(activeVideo.duration);
+    }
+
+    const ua = typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : "";
+    const mediaHeaders = { Referer: "https://www.douyin.com/" };
+    if (ua) mediaHeaders["User-Agent"] = ua;
+
+    return {
+      supported: true,
+      platform: "douyin",
+      url: canonicalUrl,
+      title,
+      author,
+      description: "",
+      publish_time: "",
+      duration,
+      has_subtitles: false,
+      has_media_url: Boolean(mediaUrl),
+      media_url: mediaUrl,
+      media_headers: mediaUrl ? mediaHeaders : {},
+      media_error:
+        !mediaUrl && fromVideo.sawBlob
+          ? "暂未捕获到可直拉媒体流，可点击播放 1 秒后重试，或使用本地目录同步"
+          : !mediaUrl
+          ? "暂未捕获到可直拉媒体流，可点击播放 1 秒后重试，或使用本地目录同步"
+          : "",
+      subtitles_srt: "",
+    };
+  }
+
+  function findTikTokItemStruct(root, targetId) {
+    if (!root || typeof root !== "object") return null;
+    const stack = [root];
+    const visited = new Set();
+    let fallback = null;
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== "object" || visited.has(cur)) continue;
+      visited.add(cur);
+      if (cur.id && cur.video && typeof cur.video === "object" && /^\d{10,22}$/.test(String(cur.id))) {
+        if (targetId && String(cur.id) === targetId) return cur;
+        if (!fallback) fallback = cur;
+      }
+      const vals = Array.isArray(cur) ? cur : Object.values(cur);
+      for (let i = vals.length - 1; i >= 0; i -= 1) {
+        if (vals[i] && typeof vals[i] === "object") stack.push(vals[i]);
+      }
+    }
+    return fallback;
+  }
+
+  async function extractTikTok(includeSubtitles) {
+    const u = new URL(window.location.href);
+    const mPath = u.pathname.match(/\/(?:@[^/]+\/)?(?:video|v)\/(\d{10,22})/);
+    let videoId = (mPath && mPath[1]) || "";
+
+    let rehydration = null;
+    try {
+      const el =
+        document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__") ||
+        document.getElementById("SIGI_STATE");
+      if (el && el.textContent) {
+        rehydration = JSON.parse(el.textContent.trim());
+      }
+    } catch (_e) {}
+
+    const item = findTikTokItemStruct(rehydration, videoId);
+    if (!videoId && item && item.id) {
+      videoId = String(item.id);
+    }
+
+    const activeVideo = findActiveVideoElement();
+    if (!videoId && !activeVideo) {
+      return { supported: false, reason: "当前 TikTok 页面未检测到正在播放的视频" };
+    }
+
+    const authorObj = (item && item.author) || {};
+    const authorHandle = String(authorObj.uniqueId || "").trim();
+    const author = String(authorObj.nickname || authorHandle || "").trim();
+    const canonicalUrl =
+      videoId && authorHandle
+        ? `https://www.tiktok.com/@${authorHandle}/video/${videoId}`
+        : videoId
+        ? `https://www.tiktok.com/video/${videoId}`
+        : window.location.href;
+
+    const domTitle = (document.title || "").replace(/\s*\|\s*TikTok\s*$/i, "").trim();
+    const title = String((item && item.desc) || domTitle || "").trim();
+    const videoObj = (item && item.video) || {};
+    const duration =
+      Number(videoObj.duration) ||
+      (activeVideo && Number.isFinite(activeVideo.duration) ? Math.round(activeVideo.duration) : 0);
+    let publishTime = "";
+    if (item && item.createTime) {
+      const d = new Date(Number(item.createTime) * 1000);
+      if (!Number.isNaN(d.getTime())) publishTime = d.toISOString().slice(0, 10);
+    }
+
+    // 1) 优先检测 TikTok 页面现成文本字幕（如 WebVTT）
+    const subInfos = Array.isArray(videoObj.subtitleInfos) ? videoObj.subtitleInfos : [];
+    const usableSubs = subInfos.filter((s) => s && isDirectHttpMediaUrl(s.Url || s.url));
+    const bestSub = pickBestLangTrack(
+      usableSubs,
+      (s) => (s && (s.LanguageCodeName || s.languageCode || s.LanguageID)) || "",
+      (s) => String((s && s.Source) || "").toUpperCase() === "ASR"
+    );
+
+    let subtitlesSrt = "";
+    let subtitleSource = "";
+    if (includeSubtitles && bestSub) {
+      const subUrl = String(bestSub.Url || bestSub.url);
+      try {
+        const resp = await fetch(subUrl, { credentials: "include" });
+        if (resp.ok) {
+          const vtt = await resp.text();
+          subtitlesSrt = parseWebVttToSrt(vtt);
+          if (subtitlesSrt) subtitleSource = "tiktok_vtt";
+        }
+      } catch (_e) {
+        subtitlesSrt = "";
+      }
+    }
+
+    // 2) 媒体直链兜底（过滤 blob:）
+    const fromVideo = extractHttpMediaFromVideoEl(activeVideo);
+    let mediaUrl = fromVideo.url;
+    if (!mediaUrl) {
+      for (const cand of [videoObj.playAddr, videoObj.downloadAddr]) {
+        if (typeof cand === "string" && isDirectHttpMediaUrl(cand)) {
+          mediaUrl = cand.trim();
+          break;
+        }
+      }
+    }
+    if (!mediaUrl) {
+      mediaUrl = findMediaResourceInPerformance([
+        "tiktokcdn",
+        "tiktokv.com",
+        "mime_type=video",
+      ]);
+    }
+
+    const ua = typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : "";
+    const mediaHeaders = { Referer: "https://www.tiktok.com/" };
+    if (ua) mediaHeaders["User-Agent"] = ua;
+
+    return {
+      supported: true,
+      platform: "tiktok",
+      url: canonicalUrl,
+      title,
+      author,
+      description: "",
+      publish_time: publishTime,
+      duration,
+      has_subtitles: Boolean(bestSub),
+      subtitle_lang: bestSub ? String(bestSub.LanguageCodeName || bestSub.languageCode || "") : "",
+      subtitle_source: subtitleSource,
+      subtitles_srt: subtitlesSrt,
+      has_media_url: Boolean(mediaUrl),
+      media_url: mediaUrl,
+      media_headers: mediaUrl ? mediaHeaders : {},
+      media_error:
+        !bestSub && !mediaUrl
+          ? "暂未捕获到可直拉媒体流，可点击播放 1 秒后重试"
+          : "",
+    };
+  }
+
   window.__KNOWREEL_HELPERS__ = {
     formatSrtTimeMs,
     cuesToSrt,
+    isDirectHttpMediaUrl,
+    parseWebVttToSrt,
     findTranscriptParams,
     parseInnertubeTranscript,
     parseYouTubeJson3,
@@ -939,6 +1361,17 @@
     if (host === "bilibili.com" || host.endsWith(".bilibili.com")) {
       return extractBilibili(includeSubtitles);
     }
-    return { supported: false, reason: "当前页面不是支持的 YouTube / B 站视频页" };
+    if (
+      host === "douyin.com" ||
+      host.endsWith(".douyin.com") ||
+      host === "iesdouyin.com" ||
+      host.endsWith(".iesdouyin.com")
+    ) {
+      return extractDouyin();
+    }
+    if (host === "tiktok.com" || host.endsWith(".tiktok.com")) {
+      return extractTikTok(includeSubtitles);
+    }
+    return { supported: false, reason: "当前页面不是支持的 YouTube / B 站 / 抖音 / TikTok 视频页" };
   };
 })();

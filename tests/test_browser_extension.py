@@ -749,3 +749,192 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
     assert out["res"]["subtitle_source"] == "player_intercept"
     assert "00:00:05,000 --> 00:00:07,500" in out["res"]["subtitles_srt"]
     assert "Intercepted via XHR." in out["res"]["subtitles_srt"]
+
+
+def test_douyin_extractor_detail_modal_and_blob_filtering():
+    """抖音网页版：支持详情页与 ?modal_id= 浮层提取，过滤 blob: 并提取真实 https 媒体直链。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+
+async function runCase(href, videoSrc, renderDataObj, perfEntries) {
+  const sandbox = {
+    URL,
+    Date,
+    console,
+    navigator: { userAgent: "MockUA/1.0" },
+    performance: { getEntriesByType: () => perfEntries || [] },
+    document: {
+      title: "抖音测试 - 抖音",
+      getElementById: (id) => {
+        if (id === "RENDER_DATA" && renderDataObj) {
+          return { textContent: encodeURIComponent(JSON.stringify(renderDataObj)) };
+        }
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        if (sel === "video" && videoSrc) {
+          return [{ currentSrc: videoSrc, src: videoSrc, paused: false, duration: 45.6, querySelectorAll: () => [] }];
+        }
+        return [];
+      },
+      createElement: () => ({ innerHTML: "", value: "" }),
+    },
+    window: {
+      location: { href, hostname: "www.douyin.com", origin: "https://www.douyin.com" },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.location = sandbox.window.location;
+  vm.createContext(sandbox);
+  vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+  return sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+}
+
+(async () => {
+  // 1) 浮层 ?modal_id= 播放页：video 为 blob:，从 RENDER_DATA 提取真实 https 直链
+  const modalRes = await runCase(
+    "https://www.douyin.com/discover?modal_id=7123456789012345678",
+    "blob:https://www.douyin.com/fake-mse-id",
+    {
+      aweme: {
+        detail: {
+          awemeId: "7123456789012345678",
+          desc: "浮层视频标题",
+          authorInfo: { nickname: "测试博主" },
+          video: { duration: 45000, playApi: "https://v26-web.douyinvod.com/real_stream.mp4" },
+        },
+      },
+    },
+    []
+  );
+
+  // 2) 详情页仅检测到 blob: 且无直链 -> 必须过滤 blob: 并给出明确提示
+  const blobOnlyRes = await runCase(
+    "https://www.douyin.com/video/7123456789012345679",
+    "blob:https://www.douyin.com/only-blob",
+    null,
+    []
+  );
+  console.log(JSON.stringify({ modalRes, blobOnlyRes }));
+})();
+"""
+    env = os.environ.copy()
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout)
+
+    m = out["modalRes"]
+    assert m["supported"] is True
+    assert m["platform"] == "douyin"
+    assert m["url"] == "https://www.douyin.com/video/7123456789012345678"
+    assert m["title"] == "浮层视频标题"
+    assert m["author"] == "测试博主"
+    assert m["has_media_url"] is True
+    assert m["media_url"] == "https://v26-web.douyinvod.com/real_stream.mp4"
+    assert m["media_headers"]["Referer"] == "https://www.douyin.com/"
+
+    b = out["blobOnlyRes"]
+    assert b["supported"] is True
+    assert b["has_media_url"] is False
+    assert b["media_url"] == ""
+    assert "暂未捕获到可直拉媒体流" in b["media_error"]
+
+
+def test_tiktok_extractor_prefers_webvtt_subtitles_and_falls_back_to_media_url():
+    """TikTok 网页版：有 WebVTT 字幕时优先转 SRT 直投，无字幕时提取真实 https 媒体直链。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+
+async function runTikTok(withSubs) {
+  const rehydration = {
+    __DEFAULT_SCOPE__: {
+      "webapp.video-detail": {
+        itemInfo: {
+          itemStruct: {
+            id: "7300000000000000001",
+            desc: "TikTok Knowledge Clip",
+            createTime: 1700000000,
+            author: { uniqueId: "alice", nickname: "Alice" },
+            video: {
+              duration: 65,
+              playAddr: "https://v16-webapp.tiktok.com/real_video.mp4",
+              subtitleInfos: withSubs
+                ? [{ LanguageCodeName: "eng-US", Url: "https://v16-webapp.tiktok.com/sub.vtt", Source: "MT" }]
+                : [],
+            },
+          },
+        },
+      },
+    },
+  };
+  const sandbox = {
+    URL,
+    Date,
+    console,
+    navigator: { userAgent: "MockUA/1.0" },
+    performance: { getEntriesByType: () => [] },
+    document: {
+      title: "TikTok Knowledge Clip | TikTok",
+      getElementById: (id) =>
+        id === "__UNIVERSAL_DATA_FOR_REHYDRATION__" ? { textContent: JSON.stringify(rehydration) } : null,
+      querySelectorAll: () => [],
+      createElement: () => ({ innerHTML: "", value: "" }),
+    },
+    window: {
+      location: {
+        href: "https://www.tiktok.com/@alice/video/7300000000000000001",
+        hostname: "www.tiktok.com",
+        origin: "https://www.tiktok.com",
+      },
+    },
+    fetch: async () => ({
+      ok: true,
+      text: async () => "WEBVTT\n\n00:00:01.000 --> 00:00:04.200\nHello from TikTok VTT.\n",
+    }),
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.location = sandbox.window.location;
+  vm.createContext(sandbox);
+  vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+  return sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+}
+
+(async () => {
+  const withSubRes = await runTikTok(true);
+  const mediaOnlyRes = await runTikTok(false);
+  console.log(JSON.stringify({ withSubRes, mediaOnlyRes }));
+})();
+"""
+    env = os.environ.copy()
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout)
+
+    s = out["withSubRes"]
+    assert s["platform"] == "tiktok"
+    assert s["url"] == "https://www.tiktok.com/@alice/video/7300000000000000001"
+    assert s["subtitle_source"] == "tiktok_vtt"
+    assert "00:00:01,000 --> 00:00:04,200" in s["subtitles_srt"]
+    assert "Hello from TikTok VTT." in s["subtitles_srt"]
+
+    m = out["mediaOnlyRes"]
+    assert m["has_subtitles"] is False
+    assert m["has_media_url"] is True
+    assert m["media_url"] == "https://v16-webapp.tiktok.com/real_video.mp4"
+    assert m["media_headers"]["Referer"] == "https://www.tiktok.com/"
