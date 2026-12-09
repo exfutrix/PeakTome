@@ -10,6 +10,14 @@
   "host_permissions": [
     "http://127.0.0.1/*"
   ],
+  "content_scripts": [
+    {
+      "matches": ["*://*.youtube.com/*"],
+      "js": ["interceptor.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_title": "收进 KnowReel"

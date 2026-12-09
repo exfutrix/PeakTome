@@ -183,29 +183,30 @@
     return cuesToSrt(cues);
   }
 
-  async function fetchYouTubeSubtitlesSrt(track) {
+  function parseTimedtextRawToSrt(rawText) {
+    if (!rawText || !String(rawText).trim()) return "";
+    const trimmed = String(rawText).trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const srt = parseYouTubeJson3(JSON.parse(trimmed));
+        if (srt && srt.trim()) return srt;
+      } catch (_e) {}
+    }
+    const xmlSrt = parseYouTubeXml(trimmed);
+    return xmlSrt && xmlSrt.trim() ? xmlSrt : "";
+  }
+
+  async function fetchYouTubeSubtitlesSrt(track, options) {
     if (!track || !track.baseUrl) return "";
     const baseUrl = String(track.baseUrl);
     const hasFmt = /[?&]fmt=/i.test(baseUrl);
-
-    const tryParseResponseText = (rawText) => {
-      if (!rawText || !rawText.trim()) return "";
-      const trimmed = rawText.trim();
-      if (trimmed.startsWith("{")) {
-        try {
-          const srt = parseYouTubeJson3(JSON.parse(trimmed));
-          if (srt && srt.trim()) return srt;
-        } catch (_e) {}
-      }
-      const xmlSrt = parseYouTubeXml(trimmed);
-      return xmlSrt && xmlSrt.trim() ? xmlSrt : "";
-    };
+    const credentials = (options && options.credentials) || "include";
 
     try {
       const jsonUrl = hasFmt ? baseUrl : `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}fmt=json3`;
-      const jsonResp = await fetch(jsonUrl, { credentials: "include" });
+      const jsonResp = await fetch(jsonUrl, { credentials });
       if (jsonResp.ok) {
-        const srt = tryParseResponseText(await jsonResp.text());
+        const srt = parseTimedtextRawToSrt(await jsonResp.text());
         if (srt) return srt;
       }
     } catch (_e) {
@@ -214,9 +215,9 @@
 
     if (!hasFmt) {
       try {
-        const xmlResp = await fetch(baseUrl, { credentials: "include" });
+        const xmlResp = await fetch(baseUrl, { credentials });
         if (xmlResp.ok) {
-          const srt = tryParseResponseText(await xmlResp.text());
+          const srt = parseTimedtextRawToSrt(await xmlResp.text());
           if (srt) return srt;
         }
       } catch (_e) {
@@ -224,6 +225,108 @@
       }
     }
     return "";
+  }
+
+  async function fetchSubtitlesViaInnerTubeClients(videoId) {
+    if (!videoId) return "";
+    const apiKey = getYtCfgValue("INNERTUBE_API_KEY");
+    const endpoint = apiKey
+      ? `/youtubei/v1/player?key=${encodeURIComponent(String(apiKey))}&prettyPrint=false`
+      : "/youtubei/v1/player?prettyPrint=false";
+
+    const clients = [
+      { clientName: "ANDROID", clientVersion: "20.10.38", hl: "zh-CN" },
+      { clientName: "IOS", clientVersion: "20.10.4", hl: "zh-CN" },
+    ];
+
+    for (const client of clients) {
+      for (const credMode of ["omit", "include"]) {
+        try {
+          const resp = await fetch(endpoint, {
+            method: "POST",
+            credentials: credMode,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              context: { client },
+              videoId,
+            }),
+          });
+          if (!resp.ok) continue;
+          const rawText = await resp.text();
+          if (!rawText || !rawText.trim().startsWith("{")) continue;
+          const data = JSON.parse(rawText);
+          const tracks =
+            (data &&
+              data.captions &&
+              data.captions.playerCaptionsTracklistRenderer &&
+              data.captions.playerCaptionsTracklistRenderer.captionTracks) ||
+            [];
+          if (!tracks.length) continue;
+          const bestTrack = pickBestLangTrack(
+            tracks,
+            (t) => t && t.languageCode,
+            (t) => Boolean(t && t.kind === "asr")
+          );
+          if (!bestTrack || !bestTrack.baseUrl) continue;
+          const srt = await fetchYouTubeSubtitlesSrt(bestTrack, { credentials: credMode });
+          if (srt) return srt;
+        } catch (_e) {
+          continue;
+        }
+      }
+    }
+    return "";
+  }
+
+  function readInterceptorCacheSrt(videoId) {
+    try {
+      const cache = window.__KNOWREEL_SUBTITLE_CACHE__;
+      if (!cache || !cache[videoId] || !cache[videoId].text) return "";
+      return parseTimedtextRawToSrt(cache[videoId].text);
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  async function fetchFromInterceptorCache(videoId) {
+    const cached = readInterceptorCacheSrt(videoId);
+    if (cached) return cached;
+
+    let toggledBtn = null;
+    let triggered = false;
+    try {
+      const player = typeof document !== "undefined" ? document.getElementById("movie_player") : null;
+      if (player && typeof player.loadModule === "function") {
+        try {
+          player.loadModule("captions");
+          triggered = true;
+        } catch (_e) {}
+      }
+      const ccBtn =
+        typeof document !== "undefined" && typeof document.querySelector === "function"
+          ? document.querySelector(".ytp-subtitles-button")
+          : null;
+      if (ccBtn && ccBtn.getAttribute("aria-pressed") === "false" && typeof ccBtn.click === "function") {
+        ccBtn.click();
+        toggledBtn = ccBtn;
+        triggered = true;
+      }
+      if (triggered) {
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline) {
+          await sleepMs(150);
+          const srt = readInterceptorCacheSrt(videoId);
+          if (srt) return srt;
+        }
+      }
+    } catch (_e) {} finally {
+      if (toggledBtn && toggledBtn.getAttribute("aria-pressed") === "true") {
+        try {
+          toggledBtn.click();
+        } catch (_e) {}
+      }
+    }
+    return readInterceptorCacheSrt(videoId);
   }
 
   function sleepMs(ms) {
@@ -649,19 +752,33 @@
     let subtitleSource = "";
     let subtitleError = "";
     if (includeSubtitles) {
-      // 通道 1：复用播放器已签名的 timedtext 请求（优先带 pot= 令牌）
-      subtitlesSrt = await fetchFromPerformanceTimedtext(videoId);
+      // 引擎 1（首选）：MAIN world 调用 ANDROID / IOS InnerTube Player 接口
+      subtitlesSrt = await fetchSubtitlesViaInnerTubeClients(videoId);
       if (subtitlesSrt) {
-        subtitleSource = "player_timedtext";
+        subtitleSource = "innertube_mobile";
       }
-      // 通道 2：读取页面原生 Transcript 转录面板 DOM（核心兜底）
+      // 引擎 2（兜底）：document_start 被动拦截缓存 + 静默触发播放器字幕
+      if (!subtitlesSrt) {
+        subtitlesSrt = await fetchFromInterceptorCache(videoId);
+        if (subtitlesSrt) {
+          subtitleSource = "player_intercept";
+        }
+      }
+      // 通道 3：复用播放器已签名的 performance timedtext 资源（优先带 pot=）
+      if (!subtitlesSrt) {
+        subtitlesSrt = await fetchFromPerformanceTimedtext(videoId);
+        if (subtitlesSrt) {
+          subtitleSource = "player_timedtext";
+        }
+      }
+      // 通道 4：读取页面原生 Transcript 转录面板 DOM
       if (!subtitlesSrt) {
         subtitlesSrt = await extractFromTranscriptDom();
         if (subtitlesSrt) {
           subtitleSource = "transcript_dom";
         }
       }
-      // 通道 3：保留 captionTracks.baseUrl + 补齐 SAPISIDHASH 的 get_transcript
+      // 通道 5：保留 captionTracks.baseUrl + 补齐 SAPISIDHASH 的 get_transcript
       if (!subtitlesSrt && bestTrack) {
         subtitlesSrt = await fetchYouTubeSubtitlesSrt(bestTrack);
         if (subtitlesSrt) {
@@ -676,7 +793,7 @@
       }
       if (!subtitlesSrt) {
         subtitleError = bestTrack
-          ? "播放器 timedtext、页面转录面板与站内 get_transcript 均未获取到有效字幕"
+          ? "移动端 InnerTube、播放器拦截缓存及页面转录通道均未获取到有效字幕"
           : "当前视频未提供可用字幕轨道";
       }
     }
@@ -798,6 +915,10 @@
     parseInnertubeTranscript,
     parseYouTubeJson3,
     parseYouTubeXml,
+    parseTimedtextRawToSrt,
+    fetchSubtitlesViaInnerTubeClients,
+    readInterceptorCacheSrt,
+    fetchFromInterceptorCache,
     findSignedTimedtextUrl,
     fetchFromPerformanceTimedtext,
     parseDisplayClockToMs,

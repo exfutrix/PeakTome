@@ -29,11 +29,20 @@ def test_browser_extension_manifest_v3_and_minimal_permissions():
     assert set(manifest["permissions"]) == {"activeTab", "scripting"}
     assert manifest["host_permissions"] == ["http://127.0.0.1/*"]
 
+    # content_scripts 注册 document_start MAIN world 拦截器
+    cs = manifest.get("content_scripts") or []
+    assert len(cs) == 1
+    assert cs[0]["matches"] == ["*://*.youtube.com/*"]
+    assert cs[0]["js"] == ["interceptor.js"]
+    assert cs[0]["run_at"] == "document_start"
+    assert cs[0]["world"] == "MAIN"
+
     popup_file = EXT_DIR / manifest["action"]["default_popup"]
     assert popup_file.is_file()
     assert (EXT_DIR / "popup.css").is_file()
     assert (EXT_DIR / "popup.js").is_file()
     assert (EXT_DIR / "extractor.js").is_file()
+    assert (EXT_DIR / "interceptor.js").is_file()
 
 
 def test_browser_extension_endpoints_and_ui_copy_contract():
@@ -49,6 +58,8 @@ def test_browser_extension_endpoints_and_ui_copy_contract():
     assert "已发送，后台生成笔记中" in popup_js
     assert "字幕提取为空" in popup_js
     assert "已回退本地下载模式" in popup_js
+    assert "已通过移动端接口直投字幕" in popup_js
+    assert "已通过播放器拦截直投字幕" in popup_js
     assert "已通过播放器字幕直投" in popup_js
     assert "已通过页面转录稿直投字幕" in popup_js
     assert "__KNOWREEL_EXTRACT__" in extractor_js
@@ -65,7 +76,7 @@ def test_browser_extension_js_syntax_and_srt_payload_contract():
     # 若环境装有 node，顺带执行纯语法检查（--check）
     node = shutil.which("node")
     if node:
-        for js_name in ("extractor.js", "popup.js"):
+        for js_name in ("interceptor.js", "extractor.js", "popup.js"):
             proc = subprocess.run(
                 [node, "--check", str(EXT_DIR / js_name)],
                 capture_output=True,
@@ -333,9 +344,10 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
     assert out["res"]["subtitle_source"] == "player_timedtext"
     assert "00:00:02,000 --> 00:00:05,000" in out["res"]["subtitles_srt"]
     assert "Signed pot subtitle." in out["res"]["subtitles_srt"]
-    assert len(out["fetched"]) == 1
-    assert "pot=FRESH_POT" in out["fetched"][0]["url"]
-    assert out["fetched"][0]["credentials"] == "include"
+    timedtext_calls = [c for c in out["fetched"] if "/api/timedtext" in c["url"]]
+    assert len(timedtext_calls) == 1
+    assert "pot=FRESH_POT" in timedtext_calls[0]["url"]
+    assert timedtext_calls[0]["credentials"] == "include"
 
 
 def test_youtube_extractor_channel2_transcript_dom_extraction():
@@ -530,3 +542,210 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
     assert len(out["sentHeaders"]) == 1
     assert out["sentHeaders"][0]["Authorization"].startswith("SAPISIDHASH ")
     assert out["sentHeaders"][0]["X-Origin"] == origin
+
+
+def test_youtube_extractor_engine1_android_innertube_player():
+    """引擎 1：MAIN world 调用 ANDROID InnerTube /youtubei/v1/player 解析字幕轨并转标准 SRT。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+const calls = [];
+const sandbox = {
+  URL,
+  Date,
+  setTimeout,
+  console,
+  performance: { getEntriesByType: () => [] },
+  document: {
+    title: "Android Test - YouTube",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ innerHTML: "", value: "" }),
+  },
+  window: {
+    location: {
+      href: "https://www.youtube.com/watch?v=KRPaYW5KEO8",
+      hostname: "www.youtube.com",
+      origin: "https://www.youtube.com",
+    },
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: "KRPaYW5KEO8", title: "Android Test", author: "Ch", lengthSeconds: "90" },
+      captions: { playerCaptionsTracklistRenderer: { captionTracks: [] } },
+    },
+  },
+  fetch: async (url, opts) => {
+    const u = String(url);
+    calls.push({ url: u, method: (opts && opts.method) || "GET", credentials: opts && opts.credentials });
+    if (u.includes("/youtubei/v1/player")) {
+      const body = JSON.parse(opts.body);
+      if (body.context && body.context.client && body.context.client.clientName === "ANDROID") {
+        return {
+          ok: true,
+          text: async () => JSON.stringify({
+            captions: {
+              playerCaptionsTracklistRenderer: {
+                captionTracks: [
+                  { languageCode: "en", baseUrl: "https://www.youtube.com/api/timedtext?v=KRPaYW5KEO8&lang=en" },
+                  { languageCode: "zh-Hans", baseUrl: "https://www.youtube.com/api/timedtext?v=KRPaYW5KEO8&lang=zh-Hans" },
+                ],
+              },
+            },
+          }),
+        };
+      }
+    }
+    if (u.includes("lang=zh-Hans")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          events: [
+            { tStartMs: 1200, dDurationMs: 2800, segs: [{ utf8: "移动端接口直投中文字幕。" }] },
+          ],
+        }),
+      };
+    }
+    return { ok: true, text: async () => "" };
+  },
+};
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+
+(async () => {
+  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  console.log(JSON.stringify({ res, calls }));
+})();
+"""
+    env = os.environ.copy()
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout)
+    assert out["res"]["subtitle_source"] == "innertube_mobile"
+    assert "00:00:01,200 --> 00:00:04,000" in out["res"]["subtitles_srt"]
+    assert "移动端接口直投中文字幕。" in out["res"]["subtitles_srt"]
+    assert out["calls"][0]["url"].startswith("/youtubei/v1/player")
+    assert out["calls"][0]["credentials"] == "omit"
+
+
+def test_youtube_interceptor_caches_fetch_and_xhr_and_extractor_consumes():
+    """引擎 2：interceptor.js 拦截 fetch 与 XHR /api/timedtext 缓存（最多 5 条）并由 extractor 消费转 SRT。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    interceptor_code = (EXT_DIR / "interceptor.js").read_text(encoding="utf-8")
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+
+class FakeXHR {
+  constructor() {
+    this._listeners = {};
+    this.status = 200;
+    this.responseText = "";
+  }
+  addEventListener(ev, fn) {
+    this._listeners[ev] = this._listeners[ev] || [];
+    this._listeners[ev].push(fn);
+  }
+  open(method, url) {
+    this._url = url;
+  }
+  send() {
+    if (String(this._url).includes("v=XHRVID00001")) {
+      this.responseText = JSON.stringify({
+        events: [{ tStartMs: 5000, dDurationMs: 2500, segs: [{ utf8: "Intercepted via XHR." }] }],
+      });
+    } else {
+      this.responseText = JSON.stringify({
+        events: [{ tStartMs: 1000, dDurationMs: 2000, segs: [{ utf8: "LRU filler entry." }] }],
+      });
+    }
+    for (const fn of (this._listeners.load || [])) {
+      fn.call(this);
+    }
+  }
+}
+
+const sandbox = {
+  URL,
+  Date,
+  setTimeout,
+  console,
+  performance: { getEntriesByType: () => [] },
+  document: {
+    title: "Intercept Test - YouTube",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ innerHTML: "", value: "" }),
+  },
+  window: {
+    location: {
+      href: "https://www.youtube.com/watch?v=XHRVID00001",
+      hostname: "www.youtube.com",
+      origin: "https://www.youtube.com",
+    },
+    XMLHttpRequest: FakeXHR,
+    fetch: async (url) => {
+      if (String(url).includes("v=FETCHVID001")) {
+        const body = JSON.stringify({
+          events: [{ tStartMs: 3000, dDurationMs: 2000, segs: [{ utf8: "Intercepted via fetch." }] }],
+        });
+        return { ok: true, clone: () => ({ text: async () => body }), text: async () => body };
+      }
+      return { ok: true, clone: () => ({ text: async () => "" }), text: async () => "" };
+    },
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: "XHRVID00001", title: "Intercept Test", author: "Ch", lengthSeconds: "60" },
+      captions: { playerCaptionsTracklistRenderer: { captionTracks: [] } },
+    },
+  },
+};
+sandbox.fetch = (...args) => sandbox.window.fetch(...args);
+sandbox.XMLHttpRequest = sandbox.window.XMLHttpRequest;
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.INTERCEPTOR_CODE, sandbox);
+vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+
+(async () => {
+  // 1) 通过 fetch 拦截缓存 1 条并等待微任务落盘
+  await sandbox.window.fetch("https://www.youtube.com/api/timedtext?v=FETCHVID001&lang=en&fmt=json3");
+  await new Promise((r) => setTimeout(r, 15));
+  // 2) 通过 XHR 拦截缓存 5 条（共 6 条，验证 LRU 最多保留 5 条，最早的 FETCHVID001 被淘汰）
+  for (const vid of ["FILLVID0001", "FILLVID0002", "FILLVID0003", "FILLVID0004", "XHRVID00001"]) {
+    const x = new sandbox.window.XMLHttpRequest();
+    x.open("GET", `https://www.youtube.com/api/timedtext?v=${vid}&lang=en&fmt=json3`);
+    x.send();
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  const cacheKeys = Object.keys(sandbox.window.__KNOWREEL_SUBTITLE_CACHE__);
+  const res = await sandbox.window.__KNOWREEL_EXTRACT__({ includeSubtitles: true });
+  console.log(JSON.stringify({ cacheKeys, res }));
+})();
+"""
+    env = os.environ.copy()
+    env["INTERCEPTOR_CODE"] = interceptor_code
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout)
+    assert len(out["cacheKeys"]) == 5
+    assert "FETCHVID001" not in out["cacheKeys"]
+    assert "XHRVID00001" in out["cacheKeys"]
+    assert out["res"]["subtitle_source"] == "player_intercept"
+    assert "00:00:05,000 --> 00:00:07,500" in out["res"]["subtitles_srt"]
+    assert "Intercepted via XHR." in out["res"]["subtitles_srt"]

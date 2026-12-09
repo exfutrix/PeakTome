@@ -163,6 +163,8 @@
         const ack = await resp.json();
         if (ack.has_subtitles) {
           const srcMap = {
+            innertube_mobile: "（已通过移动端接口直投字幕，跳过下载与 ASR）",
+            player_intercept: "（已通过播放器拦截直投字幕，跳过下载与 ASR）",
             player_timedtext: "（已通过播放器字幕直投，跳过下载与 ASR）",
             transcript_dom: "（已通过页面转录稿直投字幕，跳过下载与 ASR）",
             innertube_transcript: "（已通过站内转录接口直投字幕，跳过下载与 ASR）",
