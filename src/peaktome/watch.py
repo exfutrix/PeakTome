@@ -4,14 +4,23 @@ from __future__ import annotations
 import logging
 import queue
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from peaktome.config import Config, load_config
+from peaktome.console import ConsoleBackend, ConsoleHub, query_items_by_status
+from peaktome.doctor import run_doctor
 from peaktome.local_server import DEFAULT_LOCAL_PORT, LocalIngestServer
-from peaktome.pipeline import normalize_subtitles_to_srt, run_add, run_ingest_payload
+from peaktome.pipeline import (
+    normalize_subtitles_to_srt,
+    run_add,
+    run_backup,
+    run_ingest_payload,
+    run_incremental,
+)
 from peaktome.utils.clipboard import read_clipboard_text
 from peaktome.utils.log import redact_secrets
 from peaktome.utils.notify import send_desktop_notification
@@ -111,6 +120,7 @@ def run_watch(
     out_fn: Callable[[str], None] = print,
     max_polls: int | None = None,
     config_loader: Callable[[], Config] = load_config,
+    hub: ConsoleHub | None = None,
     task_queue: queue.Queue[WatchTask] | None = None,
 ) -> dict[str, int]:
     """持续监听系统剪贴板与本地 127.0.0.1 HTTP 接收口，单进程串行处理视频链接。
@@ -136,12 +146,103 @@ def run_watch(
     seen_keys: set[str] = set()
     work_queue: queue.Queue[WatchTask] = task_queue if task_queue is not None else queue.Queue()
 
+    # 控制台：SSE 事件中心 + 日志桥接（out_fn 同时推送到 hub）
+    if hub is None:
+        hub = ConsoleHub()
+    _raw_out = out_fn
+
+    def _log(msg: str) -> None:
+        _raw_out(msg)
+        hub.publish({"type": "log", "ts": time.strftime("%H:%M:%S"), "msg": msg})
+
+    out_fn = _log  # type: ignore[assignment]
+
+    env_path = Path.cwd() / ".env"
+
+    def _list_items(status: str) -> list[dict[str, Any]]:
+        return query_items_by_status(config_loader().db_path, status)
+
+    def _run_doctor_action() -> dict[str, Any]:
+        c = config_loader()
+        try:
+            return run_doctor(c, env_file=env_path if env_path.exists() else None).to_dict()
+        except Exception as e:
+            return {"overall_status": "UNKNOWN", "error": redact_secrets(str(e))[:200]}
+
+    def _run_backup_action() -> dict[str, Any]:
+        c = config_loader()
+        try:
+            res = run_backup(c)
+            return {"ok": True, "backup_path": str(res.backup_path)}
+        except Exception as e:
+            return {"ok": False, "error": redact_secrets(str(e))[:200]}
+
+    def _trigger_sync_douyin() -> dict[str, Any]:
+        def _run() -> None:
+            c = config_loader()
+            hub.publish({"type": "log", "ts": time.strftime("%H:%M:%S"), "msg": "[维护] 抖音本地目录同步开始"})
+            try:
+                st = run_incremental(c, platform="douyin", limit=50)
+                hub.publish({"type": "log", "ts": time.strftime("%H:%M:%S"), "msg": f"[维护] 抖音同步完成 {st}"})
+            except Exception as e:
+                hub.publish({"type": "log", "ts": time.strftime("%H:%M:%S"), "msg": f"[维护] 抖音同步失败 {redact_secrets(str(e))[:160]}"})
+
+        threading.Thread(target=_run, name="peaktome-sync-douyin", daemon=True).start()
+        return {"queued": True}
+
+    def _retry_task(platform: str, platform_id: str) -> bool:
+        c = config_loader()
+        if not c.db_path.exists():
+            return False
+        conn = sqlite3.connect(str(c.db_path))
+        try:
+            cur = conn.execute(
+                "UPDATE items SET "
+                "asr_status=CASE WHEN asr_status='failed' THEN 'pending' ELSE asr_status END, "
+                "note_status=CASE WHEN note_status='failed' THEN 'pending' ELSE note_status END, "
+                "error='' WHERE platform=? AND platform_id=?",
+                (platform, platform_id),
+            )
+            conn.commit()
+            ok = cur.rowcount > 0
+            row = conn.execute("SELECT url FROM items WHERE platform=? AND platform_id=?", (platform, platform_id)).fetchone()
+            url = row[0] if row else ""
+            if ok and url:
+                work_queue.put(WatchTask(source="retry", url=url))
+            return ok
+        finally:
+            conn.close()
+
+    def _get_queue_status() -> dict[str, Any]:
+        try:
+            doc = run_doctor(config_loader(), env_file=env_path if env_path.exists() else None)
+            doc_brief = {"overall_status": doc.overall_status, "exit_code": doc.exit_code}
+        except Exception:
+            doc_brief = {"overall_status": "UNKNOWN"}
+        return {
+            "doctor": doc_brief,
+            "queue": {"detected": stats["detected"], "processed": stats["processed"], "failed": stats["failed"]},
+            "health": "ok" if doc_brief.get("overall_status") == "PASS" else "degraded",
+        }
+
+    backend = ConsoleBackend(
+        hub=hub,
+        get_cfg=config_loader,
+        env_path=env_path,
+        list_items=_list_items,
+        run_doctor_action=_run_doctor_action,
+        run_backup_action=_run_backup_action,
+        trigger_sync_douyin=_trigger_sync_douyin,
+        retry_task=_retry_task,
+        get_queue_status=_get_queue_status,
+    )
+
     server: LocalIngestServer | None = None
     if enable_server:
         def _enqueue_http_payload(payload: dict[str, Any]) -> None:
             work_queue.put(WatchTask(source="http", url=str(payload["url"]), payload=payload))
 
-        server = LocalIngestServer(on_ingest=_enqueue_http_payload, port=port)
+        server = LocalIngestServer(on_ingest=_enqueue_http_payload, port=port, backend=backend)
         server.start()
 
     # 启动防误触：记录初始剪贴板基线，不触发处理

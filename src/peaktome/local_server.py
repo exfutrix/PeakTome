@@ -4,12 +4,15 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import queue
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from peaktome import __version__
+from peaktome.console import INDEX_HTML, ConsoleBackend
 from peaktome.utils.log import redact_secrets
 from peaktome.utils.share_url import match_supported_platform
 
@@ -164,6 +167,26 @@ def validate_ingest_request(data: Any) -> tuple[dict[str, Any] | None, str]:
     return cleaned, ""
 
 
+def _is_local_host(host: str | None) -> bool:
+    """Host 头仅允许 127.0.0.1 / localhost / ::1（含端口）。"""
+    if not host:
+        return False
+    h = host.split(":", 1)[0].strip().lower()
+    return h in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_same_origin(origin: str | None) -> bool:
+    """Origin 若存在，必须为本机回环源（拦截恶意网页跨站请求）；无 Origin 时放行（依赖 Host 校验）。"""
+    if not origin:
+        return True
+    try:
+        parts = urlsplit(origin.strip())
+        host = (parts.hostname or "").lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
 class _ReuseAddrThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -178,12 +201,14 @@ class LocalIngestServer:
         on_ingest: Callable[[dict[str, Any]], None],
         port: int = DEFAULT_LOCAL_PORT,
         host: str = DEFAULT_LOCAL_HOST,
+        backend: ConsoleBackend | None = None,
     ):
         if host != DEFAULT_LOCAL_HOST:
             raise ValueError(f"安全限制：本地接收口仅允许绑定 {DEFAULT_LOCAL_HOST}，禁止绑定 {host!r}")
         if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
             raise ValueError(f"无效端口号: {port!r}（范围 0-65535）")
         self._on_ingest = on_ingest
+        self._backend = backend
         self._host = host
         self._requested_port = port
         self._httpd: ThreadingHTTPServer | None = None
@@ -204,6 +229,7 @@ class LocalIngestServer:
             return
 
         on_ingest = self._on_ingest
+        backend = self._backend
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -235,6 +261,91 @@ class LocalIngestServer:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
+            def _require_local(self) -> bool:
+                """写操作/触发类接口的跨站防护：校验 Host + Origin（若存在）。"""
+                if not _is_local_host(self.headers.get("Host")):
+                    self._send_json(403, {"error": "forbidden_host"})
+                    return False
+                if not _is_same_origin(self.headers.get("Origin")):
+                    self._send_json(403, {"error": "forbidden_origin"})
+                    return False
+                return True
+
+            def _read_json_body(self, max_bytes: int) -> tuple[dict[str, Any] | None, str]:
+                raw_len = self.headers.get("Content-Length")
+                try:
+                    content_len = int(raw_len) if raw_len is not None else 0
+                except ValueError:
+                    return None, "invalid_content_length"
+                if content_len <= 0:
+                    return None, "empty_body"
+                if content_len > max_bytes:
+                    return None, "payload_too_large"
+                raw_body = self.rfile.read(content_len)
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return None, "invalid_json"
+                if not isinstance(parsed, dict):
+                    return None, "not_object"
+                return parsed, ""
+
+            def _handle_sse(self, backend: ConsoleBackend) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                sub = backend.hub.subscribe()
+                try:
+                    snap = json.dumps({"type": "snapshot", "events": backend.hub.snapshot()}, ensure_ascii=False)
+                    self.wfile.write(f"data: {snap}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            ev = sub.get(timeout=15.0)
+                        except queue.Empty:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            continue
+                        self.wfile.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    backend.hub.unsubscribe(sub)
+
+            def _handle_console_post(self, path: str) -> None:
+                if backend is None:
+                    self._send_json(503, {"error": "console_disabled"})
+                    return
+                if not self._require_local():
+                    return
+                if path == "/api/config":
+                    body, err = self._read_json_body(64 * 1024)
+                    if body is None:
+                        self._send_json(400, {"error": err})
+                        return
+                    self._send_json(200, backend.set_config(body))
+                    return
+                if path.startswith("/api/tasks/") and path.endswith("/retry"):
+                    query = urlsplit(self.path).query
+                    platform = (parse_qs(query).get("platform") or [""])[0]
+                    task_id = path[len("/api/tasks/"):-len("/retry")]
+                    ok = backend.retry(platform, task_id)
+                    self._send_json(200, {"retried": ok, "platform": platform, "platform_id": task_id})
+                    return
+                if path == "/api/actions/doctor":
+                    self._send_json(200, backend.run_doctor())
+                    return
+                if path == "/api/actions/backup":
+                    self._send_json(200, backend.run_backup())
+                    return
+                if path == "/api/actions/sync-douyin":
+                    self._send_json(202, backend.sync_douyin())
+                    return
+                self._send_json(404, {"error": "not_found"})
+
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 if path == "/api/health":
@@ -247,12 +358,53 @@ class LocalIngestServer:
                         },
                     )
                     return
+                if path == "/":
+                    if backend is None:
+                        self._send_json(503, {"error": "console_disabled"})
+                        return
+                    raw = INDEX_HTML.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if path == "/api/events":
+                    if backend is None:
+                        self._send_json(503, {"error": "console_disabled"})
+                        return
+                    self._handle_sse(backend)
+                    return
+                if path == "/api/status":
+                    if backend is None:
+                        self._send_json(503, {"error": "console_disabled"})
+                        return
+                    self._send_json(200, backend.status())
+                    return
+                if path == "/api/config":
+                    if backend is None:
+                        self._send_json(503, {"error": "console_disabled"})
+                        return
+                    self._send_json(200, backend.get_config())
+                    return
+                if path == "/api/items":
+                    if backend is None:
+                        self._send_json(503, {"error": "console_disabled"})
+                        return
+                    query = urlsplit(self.path).query
+                    status = (parse_qs(query).get("status") or ["processing"])[0]
+                    self._send_json(200, {"items": backend.list_items(status)})
+                    return
                 self._send_json(404, {"error": "not_found"})
 
             def do_POST(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 if path != "/api/ingest":
-                    self._send_json(404, {"error": "not_found"})
+                    self._handle_console_post(path)
+                    return
+
+                if not _is_local_host(self.headers.get("Host")):
+                    self._send_json(403, {"error": "forbidden_host"})
                     return
 
                 raw_len = self.headers.get("Content-Length")
