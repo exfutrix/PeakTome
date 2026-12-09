@@ -184,7 +184,13 @@ def run_watch(
                     subtitles_srt=task.payload.get("subtitles_srt"),
                     subtitles=task.payload.get("subtitles"),
                 )
-                sub_info = f"含有效字幕 {len(srt_preview)} 字符" if srt_preview else "未附带有效字幕"
+                has_media = bool(task.payload.get("media_url"))
+                if srt_preview:
+                    sub_info = f"含有效字幕 {len(srt_preview)} 字符"
+                elif has_media:
+                    sub_info = "含媒体直链"
+                else:
+                    sub_info = "未附带有效字幕或媒体直链"
                 out_fn(f"[dry-run] 检测到新视频链接（浏览器直投，{sub_info}）：{url}")
             else:
                 out_fn(f"[dry-run] 检测到新视频链接（剪贴板）：{url}")
@@ -194,8 +200,12 @@ def run_watch(
             raw_srt = task.payload.get("subtitles_srt")
             raw_list = task.payload.get("subtitles")
             valid_srt = normalize_subtitles_to_srt(subtitles_srt=raw_srt, subtitles=raw_list)
+            has_media = bool(task.payload.get("media_url"))
+            plat = str(task.payload.get("platform") or "").strip() or "unknown"
             if valid_srt:
                 out_fn(f"[HTTP直投] 收到字幕（{len(valid_srt)} 字符），跳过 yt-dlp 直接生成笔记：{url}")
+            elif has_media:
+                out_fn(f"[HTTP直投] 收到媒体直链（{plat}），跳过平台解析直接拉流转写：{url}")
             else:
                 has_raw = bool(
                     (isinstance(raw_srt, str) and raw_srt.strip())

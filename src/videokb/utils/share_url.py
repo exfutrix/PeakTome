@@ -19,7 +19,9 @@ _BILIBILI_BV_RE = re.compile(r"(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])")
 _BILIBILI_AV_RE = re.compile(r"/(av\d+)(?:/|$|\?)", re.IGNORECASE)
 _YOUTUBE_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
 _YOUTUBE_PATH_ID_RE = re.compile(r"^/(?:shorts|live|embed|v)/([0-9A-Za-z_-]{11})(?:/|$)")
-_DOUYIN_PATH_ID_RE = re.compile(r"^/(?:video|note)/(\d+)(?:/|$)")
+_DOUYIN_PATH_ID_RE = re.compile(r"^/(?:share/)?(?:video|note)/(\d+)(?:/|$)")
+_TIKTOK_PATH_ID_RE = re.compile(r"^/(?:@[^/]+/)?(?:video|v)/(\d+)(?:/|$)")
+_NUMERIC_ID_RE = re.compile(r"^\d{10,22}$")
 
 _TRACKING_QUERY_KEYS: frozenset[str] = frozenset(
     {
@@ -90,6 +92,8 @@ def match_supported_platform(url: str) -> str | None:
         or host.endswith(".iesdouyin.com")
     ):
         return "douyin"
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        return "tiktok"
     return None
 
 
@@ -147,6 +151,15 @@ def extract_video_identity_hint(url: str) -> tuple[str, str] | None:
         m_dy = _DOUYIN_PATH_ID_RE.match(path)
         if m_dy:
             return ("douyin", m_dy.group(1))
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+            if k == "modal_id" and _NUMERIC_ID_RE.fullmatch(v):
+                return ("douyin", v)
+        return None
+
+    if platform == "tiktok":
+        m_tt = _TIKTOK_PATH_ID_RE.match(path)
+        if m_tt:
+            return ("tiktok", m_tt.group(1))
         return None
 
     return None

@@ -75,6 +75,16 @@ def test_identity_hint_and_canonicalize_url_key():
         "douyin",
         "7123456789012345678",
     )
+    assert extract_video_identity_hint("https://www.douyin.com/discover?modal_id=7123456789012345678") == (
+        "douyin",
+        "7123456789012345678",
+    )
+    assert extract_video_identity_hint("https://www.tiktok.com/@alice/video/7300000000000000001") == (
+        "tiktok",
+        "7300000000000000001",
+    )
+    assert match_supported_platform("https://vm.tiktok.com/ZM6abc123/") == "tiktok"
+    assert match_supported_platform("https://vt.tiktok.com/ZS6xyz456/") == "tiktok"
     assert extract_video_identity_hint("https://b23.tv/abcXYZ1") is None
 
     # 同一视频不同分享追踪参数归一为同一去重键

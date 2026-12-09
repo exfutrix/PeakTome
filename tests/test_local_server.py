@@ -366,3 +366,224 @@ def test_watch_http_direct_ingest_observability_logs(tmp_path):
     assert "跳过 yt-dlp 直接生成笔记" in joined
     assert "[HTTP直投] 未收到有效字幕（原因：扩展未附带字幕），回退至标准流程" in joined
     assert "[HTTP直投] 未收到有效字幕（原因：附带字幕未通过有效正文校验），回退至标准流程" in joined
+
+
+# ---- 4. Goal 5 子批次 A：media_url SSRF 防护、白名单头、流式拉流转写与抖音/TikTok 去重 ----
+
+def test_media_url_ssrf_and_headers_whitelist_validation():
+    from videokb.local_server import sanitize_media_headers, validate_media_url
+
+    # 拒绝非法协议与本机/内网地址
+    blocked_urls = [
+        "",
+        "file:///etc/passwd",
+        "blob:https://www.douyin.com/1234-5678",
+        "data:video/mp4;base64,AAAA",
+        "ftp://cdn.example.com/video.mp4",
+        "http://127.0.0.1:17865/api/health",
+        "http://localhost/secret",
+        "http://192.168.1.10/video.mp4",
+        "http://10.0.0.5/video.mp4",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/video.mp4",
+        "http://intranet/video.mp4",
+    ]
+    for bad in blocked_urls:
+        url, err = validate_media_url(bad)
+        assert url is None and err, f"Expected rejection for {bad}"
+
+    # 放行公网 https/http 链接
+    ok_url, ok_err = validate_media_url("https://v26-web.douyinvod.com/abc/video.mp4?expires=123")
+    assert ok_url == "https://v26-web.douyinvod.com/abc/video.mp4?expires=123"
+    assert ok_err == ""
+
+    # media_headers 仅白名单放行 Referer / User-Agent / Origin
+    cleaned_hdrs, hdr_err = sanitize_media_headers(
+        {
+            "referer": "https://www.douyin.com/",
+            "User-Agent": "Mozilla/5.0",
+            "origin": "https://www.douyin.com",
+            "Authorization": "Bearer secret",
+            "X-Custom-Evil": "drop-me",
+            "Host": "127.0.0.1",
+        }
+    )
+    assert hdr_err == ""
+    assert cleaned_hdrs == {
+        "Referer": "https://www.douyin.com/",
+        "User-Agent": "Mozilla/5.0",
+        "Origin": "https://www.douyin.com",
+    }
+
+    # HTTP 接收口验证：合法 media_url 返回 202 且 has_media_url=True，非法返回 400
+    received: list[dict[str, Any]] = []
+    srv = LocalIngestServer(on_ingest=received.append, port=0)
+    srv.start()
+    try:
+        st_ok, _, body_ok = _request(
+            srv.port,
+            "POST",
+            "/api/ingest",
+            body={
+                "url": "https://www.douyin.com/video/7123456789012345678",
+                "media_url": "https://v26-web.douyinvod.com/stream.mp4",
+                "media_headers": {"Referer": "https://www.douyin.com/"},
+            },
+        )
+        assert st_ok == 202
+        ack = json.loads(body_ok)
+        assert ack["has_media_url"] is True
+        assert ack["platform"] == "douyin"
+
+        st_bad, _, _ = _request(
+            srv.port,
+            "POST",
+            "/api/ingest",
+            body={
+                "url": "https://www.douyin.com/video/7123456789012345678",
+                "media_url": "blob:https://www.douyin.com/abc",
+            },
+        )
+        assert st_bad == 400
+    finally:
+        srv.stop()
+
+
+def test_media_url_direct_ingest_streams_transcribes_and_dedups_douyin_aweme_id(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    import httpx
+    import videokb.pipeline as pl
+    from videokb.storage import init_db, upsert_item
+
+    # 封死 run_add / get_adapter，证明媒体直链路径绝不走平台解析或 yt-dlp
+    monkeypatch.setattr(pl, "run_add", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call run_add")))
+    monkeypatch.setattr(pl, "get_adapter", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call get_adapter")))
+
+    # Mock httpx.Client.stream 返回模拟视频字节流
+    stream_calls: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        url = "https://v26-web.douyinvod.com/stream.mp4"
+        headers = {"content-length": "16"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_bytes(self, chunk_size=65536):
+            yield b"FAKE_MP4_STREAM!"
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None):
+            stream_calls.append({"method": method, "url": url, "headers": headers})
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    monkeypatch.setattr(pl, "_extract_audio_with_ffmpeg", lambda media_path, audio_out, **kw: media_path)
+
+    class _FakeTranscriber:
+        def transcribe(self, media_path, *, language="auto", out_dir):
+            assert media_path.is_file() and media_path.stat().st_size == 16
+            out = Path(out_dir) / "transcribed.srt"
+            out.write_text(
+                "1\n00:00:00,000 --> 00:00:05,000\n这是抖音网页版媒体直链转写出的有效正文。\n",
+                encoding="utf-8",
+            )
+            return out
+
+    class _MockProvider:
+        name = "mock"
+        model = "mock-v2"
+
+        def structured_json(self, messages, *, temperature=0.2):
+            return {
+                "category": "AI工具与Agent",
+                "tags": ["抖音", "Media Direct"],
+                "core_conclusion": "通过抖音网页版媒体直链直接转写并生成笔记。",
+                "structured_notes": "## 核心做法\n\n本地流式拉流后直接转写。",
+                "timeline": ["[00:00] 媒体直链转写"],
+                "uncertainties": [],
+                "further_study": [],
+            }
+
+    # 1) 抖音浮层播放 URL（?modal_id=<aweme_id>）走媒体直链成功生成笔记
+    aweme_id = "7123456789012345678"
+    payload = {
+        "url": f"https://www.douyin.com/discover?modal_id={aweme_id}",
+        "title": "抖音直链测试视频",
+        "author": "抖音博主",
+        "media_url": "https://v26-web.douyinvod.com/stream.mp4?sig=xyz",
+        "media_headers": {"Referer": "https://www.douyin.com/", "Authorization": "drop"},
+    }
+    res = run_ingest_payload(cfg, payload, provider=_MockProvider(), transcriber=_FakeTranscriber())
+    assert res["platform"] == "douyin"
+    assert res["direct_media"] is True
+    assert res["transcribed"] == 1
+    assert res["notes"] == 1
+    assert len(stream_calls) == 1
+    assert stream_calls[0]["headers"] == {"Referer": "https://www.douyin.com/"}
+
+    # 验证 SQLite 主键与本地目录同步完全一致：(platform='douyin', platform_id=aweme_id)
+    conn = sqlite3.connect(str(cfg.db_path))
+    row = conn.execute(
+        "SELECT asr_status, note_status, title FROM items WHERE platform='douyin' AND platform_id=?",
+        (aweme_id,),
+    ).fetchone()
+    conn.close()
+    assert row == ("done", "done", "抖音直链测试视频")
+
+    # 2) 与本地目录同步已有记录自动去重：再次通过标准 /video/<aweme_id> 直投必须 0 拉流、0 ASR、0 笔记
+    stream_calls.clear()
+    payload_dup = {
+        **payload,
+        "url": f"https://www.douyin.com/video/{aweme_id}",
+    }
+    res_dup = run_ingest_payload(cfg, payload_dup, provider=_MockProvider(), transcriber=_FakeTranscriber())
+    assert res_dup["notes"] == 0
+    assert res_dup["imported"] == 0
+    assert stream_calls == []
+
+    # 3) TikTok 媒体直链也可正常处理且 watch 日志不泄露签名参数
+    q: queue.Queue[WatchTask] = queue.Queue()
+    q.put(
+        WatchTask(
+            source="http",
+            url="https://www.tiktok.com/@creator/video/7300000000000000001",
+            payload={
+                "url": "https://www.tiktok.com/@creator/video/7300000000000000001",
+                "platform": "tiktok",
+                "title": "TikTok Demo",
+                "media_url": "https://v16-webapp.tiktok.com/video.mp4?x-signature=TOPSECRET999",
+            },
+        )
+    )
+    logs: list[str] = []
+    run_watch(
+        cfg,
+        interval=0.05,
+        enable_server=False,
+        clipboard_reader=lambda: "",
+        notifier=lambda *a, **kw: True,
+        ingest_handler=lambda c, p, *, _outcome=None: {"platform": "tiktok", "imported": 1, "matched": 1, "titles": ["TikTok Demo"], "notes": 1},
+        sleep_fn=lambda _: None,
+        out_fn=logs.append,
+        max_polls=1,
+        task_queue=q,
+    )
+    joined = "\n".join(logs)
+    assert "[HTTP直投] 收到媒体直链（tiktok），跳过平台解析直接拉流转写" in joined
+    assert "TOPSECRET999" not in joined

@@ -6,6 +6,7 @@ class Platform(str, Enum):
     DOUYIN = "douyin"
     YOUTUBE = "youtube"
     BILIBILI = "bilibili"
+    TIKTOK = "tiktok"
 
 
 class ItemStatus(str, Enum):

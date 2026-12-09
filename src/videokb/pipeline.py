@@ -655,6 +655,8 @@ def detect_platform(url: str) -> str:
         return "bilibili"
     if "douyin.com" in u or "iesdouyin.com" in u:
         return "douyin"
+    if "tiktok.com" in u:
+        return "tiktok"
     raise ValueError(f"无法识别链接的平台: {url}")
 
 
@@ -809,6 +811,96 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 pass
 
 
+_MAX_DIRECT_MEDIA_BYTES = 300 * 1024 * 1024  # 300 MB 单文件流式保护上限
+
+
+def _download_media_url_to_file(
+    media_url: str,
+    headers: dict[str, str],
+    dest_path: Path,
+    *,
+    max_bytes: int = _MAX_DIRECT_MEDIA_BYTES,
+    timeout: float = 120.0,
+) -> Path:
+    """使用 httpx 安全流式拉取公网媒体直链至临时文件（含重定向 SSRF 复检与最大体积保护）。"""
+    import httpx
+    from videokb.local_server import sanitize_media_headers, validate_media_url
+
+    valid_url, url_err = validate_media_url(media_url)
+    if valid_url is None:
+        raise ValueError(url_err)
+    safe_headers, hdr_err = sanitize_media_headers(headers)
+    if safe_headers is None:
+        raise ValueError(hdr_err)
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    downloaded = 0
+    with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+        with client.stream("GET", valid_url, headers=safe_headers) as resp:
+            final_url = str(resp.url)
+            final_ok, final_err = validate_media_url(final_url)
+            if final_ok is None:
+                raise ValueError(f"媒体重定向目标被拒绝: {final_err}")
+            resp.raise_for_status()
+            raw_cl = resp.headers.get("content-length")
+            if raw_cl and raw_cl.isdigit() and int(raw_cl) > max_bytes:
+                raise ValueError(f"媒体文件体积超出上限（>{max_bytes // (1024 * 1024)} MB）")
+            with dest_path.open("wb") as f:
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    downloaded += len(chunk)
+                    if downloaded > max_bytes:
+                        raise ValueError(f"媒体流下载体积超出上限（>{max_bytes // (1024 * 1024)} MB）")
+                    f.write(chunk)
+
+    if downloaded <= 0 or not dest_path.is_file() or dest_path.stat().st_size <= 0:
+        raise RuntimeError("媒体直链下载结果为空文件（0 字节）")
+    return dest_path
+
+
+def _extract_audio_with_ffmpeg(media_path: Path, audio_out_path: Path, *, timeout: int = 300) -> Path:
+    """若系统存在 ffmpeg，将临时视频流提取为轻量 m4a 音频供 ASR 使用；否则直接返回原媒体路径。"""
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return media_path
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(media_path),
+        "-vn",
+        "-acodec",
+        "aac",
+        "-b:a",
+        "128k",
+        str(audio_out_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode == 0 and audio_out_path.is_file() and audio_out_path.stat().st_size > 0:
+        return audio_out_path
+    return media_path
+
+
+def _resolve_ingest_identity(url: str, platform: str) -> str:
+    import hashlib
+
+    hint = extract_video_identity_hint(url)
+    if hint is not None and hint[0] == platform:
+        return hint[1]
+    return "web_" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+
+
 def run_ingest_payload(
     cfg: Config,
     payload: dict,
@@ -818,8 +910,12 @@ def run_ingest_payload(
     glossary=None,
     _outcome: dict | None = None,
 ) -> dict:
-    """处理本地接收口投递的视频载荷：带有效字幕时直投生成笔记（跳过下载与 ASR），否则回退 run_add。"""
-    import hashlib
+    """处理本地接收口投递的视频载荷（三级优先级）：
+    1. 带有效字幕 -> 字幕直投（跳过下载与 ASR，直接生成 v2 笔记）
+    2. 无有效字幕但带合法 media_url -> 流式拉流 -> ffmpeg 提音频 -> ASR -> Wave 0-C -> v2 笔记
+    3. 两者皆无 -> 回退标准 run_add(url) 流程
+    """
+    from videokb.local_server import sanitize_media_headers, validate_media_url
 
     if _outcome is not None:
         _outcome.update({"asr_failed": 0, "note_failed": 0, "aborted": False})
@@ -836,8 +932,20 @@ def run_ingest_payload(
         subtitles=payload.get("subtitles"),
     )
 
-    # 无有效字幕时，自动回退到现有 run_add(url) 标准流程
-    if not srt_text:
+    raw_media_url = payload.get("media_url")
+    valid_media_url: str | None = None
+    safe_media_headers: dict[str, str] = {}
+    if isinstance(raw_media_url, str) and raw_media_url.strip():
+        valid_media_url, m_err = validate_media_url(raw_media_url)
+        if valid_media_url is None:
+            raise ValueError(m_err)
+        hdrs, h_err = sanitize_media_headers(payload.get("media_headers"))
+        if hdrs is None:
+            raise ValueError(h_err)
+        safe_media_headers = hdrs
+
+    # 优先级 3：既无有效字幕也无合法 media_url -> 回退现有 run_add(url) 标准流程
+    if not srt_text and not valid_media_url:
         return run_add(
             cfg,
             url,
@@ -849,13 +957,7 @@ def run_ingest_payload(
             _outcome=_outcome,
         )
 
-    # 字幕直投路径：跳过 yt-dlp 下载与本地 ASR，直接落盘 SRT + 复用 v2 笔记生成与 Obsidian 安全写入
-    hint = extract_video_identity_hint(url)
-    if hint is not None and hint[0] == platform:
-        platform_id = hint[1]
-    else:
-        platform_id = "web_" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
-
+    platform_id = _resolve_ingest_identity(url, platform)
     title = str(payload.get("title") or "").strip() or f"{platform}_{platform_id}"
     author = str(payload.get("author") or "").strip()
     description = str(payload.get("description") or "").strip()
@@ -872,14 +974,16 @@ def run_ingest_payload(
 
     transcript_dir = platform_scoped_dir(cfg.archive_dir / "transcripts", platform)
     srt_path = transcript_dir / f"{safe_identity_stem(platform, platform_id)}.srt"
-    _atomic_write_text(srt_path, srt_text)
-    nv = int(_check_transcript_density(srt_text))
+    used_direct_subtitles = bool(srt_text)
+    used_direct_media = False
 
-    with DatabaseMaintenanceLock(cfg.db_path, operation="ingest", mode="shared"):
+    # 前置快速去重：若该 (platform, platform_id) 已在 SQLite 中完成（例如抖音本地目录已同步同 aweme_id），
+    # 直接跳过，避免不必要的网络拉流、ASR 或 LLM 调用。
+    with DatabaseMaintenanceLock(cfg.db_path, operation="ingest_check", mode="shared"):
         assert_no_incomplete_restore(cfg.db_path)
-        conn = init_db(cfg.db_path)
+        conn_check = init_db(cfg.db_path)
         try:
-            existing = conn.execute(
+            existing = conn_check.execute(
                 "SELECT title, note_status FROM items WHERE platform=? AND platform_id=?",
                 (platform, platform_id),
             ).fetchone()
@@ -892,9 +996,37 @@ def run_ingest_payload(
                     "collected": 0,
                     "transcribed": 0,
                     "notes": 0,
-                    "direct_subtitles": True,
+                    "direct_subtitles": used_direct_subtitles,
+                    "direct_media": bool(valid_media_url and not used_direct_subtitles),
                 }
+        finally:
+            conn_check.close()
 
+    # 优先级 2：媒体直链直投（不持 SQLite 写锁执行网络流式下载、ffmpeg 提音频与 ASR，异常自动清理临时目录）
+    if not srt_text and valid_media_url:
+        used_direct_media = True
+        resolved_transcriber = transcriber or VideoCaptionerTranscriber(engine=cfg.asr_engine)
+        with tempfile.TemporaryDirectory(prefix="knowreel_media_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            raw_media_file = tmp_root / f"{safe_identity_stem(platform, platform_id)}.mp4"
+            _download_media_url_to_file(valid_media_url, safe_media_headers, raw_media_file)
+            audio_target = tmp_root / f"{safe_identity_stem(platform, platform_id)}.audio.m4a"
+            asr_input = _extract_audio_with_ffmpeg(raw_media_file, audio_target)
+            produced_srt = resolved_transcriber.transcribe(asr_input, language="auto", out_dir=tmp_root)
+            if not produced_srt or not Path(produced_srt).is_file():
+                raise EmptyTranscriptError("媒体直链转写未生成有效字幕文件")
+            srt_text = Path(produced_srt).read_text(encoding="utf-8", errors="ignore")
+            ok_t, reason_t = validate_transcript_text(srt_text)
+            if not ok_t:
+                raise EmptyTranscriptError(f"媒体直链转写结果校验失败: {reason_t}")
+
+    _atomic_write_text(srt_path, srt_text)
+    nv = int(_check_transcript_density(srt_text))
+
+    with DatabaseMaintenanceLock(cfg.db_path, operation="ingest", mode="shared"):
+        assert_no_incomplete_restore(cfg.db_path)
+        conn = init_db(cfg.db_path)
+        try:
             rec = VideoRecord(
                 platform=Platform(platform),
                 platform_id=platform_id,
@@ -905,7 +1037,7 @@ def run_ingest_payload(
                 publish_time=publish_time,
                 duration=duration,
                 source_type=SourceType.MANUAL,
-                subtitle_path=str(srt_path),
+                subtitle_path=str(srt_path) if used_direct_subtitles else "",
                 transcript_path=str(srt_path),
                 needs_visual=bool(nv),
             )
@@ -918,7 +1050,7 @@ def run_ingest_payload(
                     description = CASE WHEN ? != '' THEN ? ELSE description END,
                     publish_time = CASE WHEN ? != '' THEN ? ELSE publish_time END,
                     duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
-                    subtitle_path = ?,
+                    subtitle_path = CASE WHEN ? != '' THEN ? ELSE subtitle_path END,
                     transcript_path = ?,
                     asr_status = 'done',
                     note_status = CASE WHEN note_status = 'done' THEN 'done' ELSE 'pending' END,
@@ -933,7 +1065,8 @@ def run_ingest_payload(
                     description, description,
                     publish_time, publish_time,
                     duration, duration,
-                    str(srt_path),
+                    str(srt_path) if used_direct_subtitles else "",
+                    str(srt_path) if used_direct_subtitles else "",
                     str(srt_path),
                     nv,
                     _now(),
@@ -974,9 +1107,10 @@ def run_ingest_payload(
         "matched": 1,
         "titles": [title],
         "collected": 0,
-        "transcribed": 0,
+        "transcribed": 1 if used_direct_media else 0,
         "notes": notes_count,
-        "direct_subtitles": True,
+        "direct_subtitles": used_direct_subtitles,
+        "direct_media": used_direct_media,
     }
 
 
