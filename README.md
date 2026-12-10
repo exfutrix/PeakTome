@@ -76,6 +76,8 @@ python -m peaktome watch
 
 `peaktome watch` 启动后，打开 http://127.0.0.1:17865，不用开命令行、不用记子命令：
 
+![PeakTome 控制台](docs/assets/console.png)
+
 | 板块 | 能做什么 |
 |---|---|
 | **总览与投递** | 顶部粘贴链接直接投递（抖音 / YouTube / Bilibili）；状态灯显示体检结果，点击可重新体检 |

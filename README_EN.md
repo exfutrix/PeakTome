@@ -76,6 +76,8 @@ Open **http://127.0.0.1:17865** in your browser — that is the PeakTome console
 
 Once `peaktome watch` is running, open http://127.0.0.1:17865. No command line, no subcommands to memorize:
 
+![PeakTome console](docs/assets/console.png)
+
 | Section | What you can do |
 |---|---|
 | **Overview & submit** | Paste a link at the top to submit it (Douyin / YouTube / Bilibili); the status light shows the health-check result — click it to re-run the check |

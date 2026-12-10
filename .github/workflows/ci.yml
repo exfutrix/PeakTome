@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # 每周一 03:00 UTC 定时巡检（依赖是否仍可安装、测试是否仍绿）
+    - cron: "0 3 * * 1"
 
 jobs:
   test:
