@@ -342,6 +342,22 @@ def check_note_write_eligibility(
     return "ok"
 
 
+# 分类 → 专题 MOC 的确定性映射（无对应分类 MOC 时回退总索引）
+CATEGORY_MOC_MAP: dict[str, str] = {
+    "AI与大模型": "MOC-AI与大模型",
+    "AI工具与Agent": "MOC-AI工具与Agent",
+    "Python与开发": "MOC-Python与开发",
+    "职业与行业分析": "MOC-职业与行业分析",
+}
+DEFAULT_MOC = "99-专题汇总-MOC"
+
+
+def resolve_moc_name(category: Any) -> str:
+    """按笔记分类确定性映射专题 MOC 文件名；未知/收件箱/其他学习资料回退总索引。"""
+    c = str(category or "").strip()
+    return CATEGORY_MOC_MAP.get(c, DEFAULT_MOC)
+
+
 def write_note_safely(
     note_path: Path,
     frontmatter: dict[str, Any],
@@ -369,6 +385,14 @@ def write_note_safely(
     if isinstance(vault_dir, str) and not vault_dir.strip():
         raise ValueError("write_note_safely() requires a non-empty 'vault_dir' path")
     vault_root = Path(vault_dir)
+
+    # 确定性 MOC 回链 + 复习日期（由 Python 渲染层生成，而非 LLM）
+    _is_moc = str(frontmatter.get("source_type") or "") == "moc_synthesis"
+    _moc_name = "" if _is_moc else resolve_moc_name(frontmatter.get("category"))
+    _next_review = "" if _is_moc else (dt.date.today() + dt.timedelta(days=7)).isoformat()
+    _ai_block_with_moc = (
+        (f"专题：[[{_moc_name}]]\n\n" if _moc_name else "") + ai_block_markdown.strip()
+    )
 
     ok, _ = validate_vault_note_target(vault_root, note_path)
     if not ok:
@@ -398,7 +422,7 @@ def write_note_safely(
             return status
         replaced = (
             existing[:start_idx]
-            + f"{AI_START}\n{ai_block_markdown.strip()}\n{AI_END}"
+            + f"{AI_START}\n{_ai_block_with_moc}\n{AI_END}"
             + existing[end_idx + len(AI_END):]
         )
         _atomic_write(note_path, replaced)
@@ -421,6 +445,10 @@ def write_note_safely(
         "tags": sanitize_obsidian_tags(frontmatter.get("tags", [])) or ["视频知识库"],
         "synced_at": dt.date.today().isoformat(),
     }
+    if _moc_name:
+        frontmatter_dict["moc"] = f"[[{_moc_name}]]"
+    if _next_review:
+        frontmatter_dict["next_review"] = _next_review
     # 跳过值为空字符串的可选字段（如 collection: ''），减少 frontmatter 视觉噪音（保留 platform/platform_id/title/manual_lock/tags 等核心字段）
     frontmatter_dict = {
         k: v for k, v in frontmatter_dict.items() if not (isinstance(v, str) and not v)
@@ -437,7 +465,7 @@ def write_note_safely(
         + f"> 作者：{frontmatter.get('author', '未知')} | 来源：{frontmatter.get('source_type', 'favorite')} | "
         + f"提示：手工修改本笔记后可将顶部 `manual_lock` 改为 `true` 永久锁定。\n\n"
         + f"{AI_START}\n"
-        + ai_block_markdown.strip()
+        + _ai_block_with_moc
         + f"\n{AI_END}\n\n"
         + "## 我的批注与实践记录\n\n"
         + "<!-- 在此区域自由补充你的思考、实验结果或双链，自动同步永不覆盖此区域 -->\n"

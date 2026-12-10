@@ -68,7 +68,9 @@ def test_ai_zone_preserves_special_chars(tmp_path):
     assert write_note_safely(p, fm, content, allow_update_ai_zone=True, vault_dir=tmp_path) == "updated_ai_zone"
     text = p.read_text(encoding="utf-8")
     m = re.search(r"<!-- AI-SYNC-START -->(.*?)<!-- AI-SYNC-END -->", text, re.DOTALL)
-    assert m.group(1).strip() == content.strip()
+    zone = m.group(1).strip()
+    assert "专题：[[99-专题汇总-MOC]]" in zone
+    assert zone.endswith(content.strip())
 
 
 def test_ai_zone_empty_content(tmp_path):
@@ -79,7 +81,7 @@ def test_ai_zone_empty_content(tmp_path):
     assert write_note_safely(p, fm, "", allow_update_ai_zone=True, vault_dir=tmp_path) == "updated_ai_zone"
     text = p.read_text(encoding="utf-8")
     m = re.search(r"<!-- AI-SYNC-START -->(.*?)<!-- AI-SYNC-END -->", text, re.DOTALL)
-    assert m.group(1).strip() == ""
+    assert m.group(1).strip() == "专题：[[99-专题汇总-MOC]]"
 
 
 def test_parse_frontmatter_identity():
@@ -275,3 +277,48 @@ def test_fm_skips_empty_optional_fields(tmp_path):
     assert "platform_id:" in text
     assert "title:" in text
     assert "manual_lock:" in text
+
+
+
+def test_write_created_has_moc_and_next_review(tmp_path):
+    import datetime as dt
+
+    from peaktome.knowledge import parse_frontmatter
+
+    p = tmp_path / "note.md"
+    assert write_note_safely(p, FM, "AI 正文", vault_dir=tmp_path) == "created"
+    text = p.read_text(encoding="utf-8")
+    fm = parse_frontmatter(text)
+    assert fm.get("moc") == "[[MOC-AI与大模型]]"
+    expected = (dt.date.today() + dt.timedelta(days=7)).isoformat()
+    assert fm.get("next_review") == expected
+    assert "专题：[[MOC-AI与大模型]]" in text
+
+
+def test_moc_fallback_to_index_for_unknown_category(tmp_path):
+    from peaktome.knowledge import parse_frontmatter
+
+    p = tmp_path / "note.md"
+    fm = dict(FM)
+    fm["category"] = "其他学习资料"
+    assert write_note_safely(p, fm, "AI 正文", vault_dir=tmp_path) == "created"
+    text = p.read_text(encoding="utf-8")
+    assert parse_frontmatter(text).get("moc") == "[[99-专题汇总-MOC]]"
+    assert "专题：[[99-专题汇总-MOC]]" in text
+
+
+def test_manual_lock_preserves_moc_and_next_review(tmp_path):
+    from peaktome.knowledge import parse_frontmatter
+
+    p = tmp_path / "note.md"
+    assert write_note_safely(p, FM, "AI 正文", vault_dir=tmp_path) == "created"
+    text = p.read_text(encoding="utf-8")
+    fm_before = parse_frontmatter(text)
+    locked = text.replace("manual_lock: false", "manual_lock: true")
+    p.write_text(locked + "\n我的人工批注\n", encoding="utf-8")
+    assert write_note_safely(p, FM, "试图覆盖", allow_update_ai_zone=True, vault_dir=tmp_path) == "skipped_locked"
+    after = p.read_text(encoding="utf-8")
+    assert parse_frontmatter(after).get("moc") == fm_before.get("moc")
+    assert parse_frontmatter(after).get("next_review") == fm_before.get("next_review")
+    assert "我的人工批注" in after
+    assert "试图覆盖" not in after

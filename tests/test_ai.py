@@ -511,3 +511,13 @@ def test_generate_note_retries_on_schema_violation_and_fails_closed(tmp_path):
     c.close()
     assert row[0] == "failed"
     assert row[1]
+
+
+
+def test_prompts_contain_review_self_test_rule():
+    from peaktome.ai.prompts import REDUCE_FINAL_SYSTEM_PROMPT, SINGLE_VIDEO_SYSTEM_PROMPT
+
+    for prompt in (SINGLE_VIDEO_SYSTEM_PROMPT, REDUCE_FINAL_SYSTEM_PROMPT):
+        assert "## 复习自测" in prompt
+        assert "> [!faq]-" in prompt
+        assert "低密度豁免" in prompt
