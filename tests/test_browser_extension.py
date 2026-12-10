@@ -1046,7 +1046,7 @@ sandbox.globalThis = sandbox;
 sandbox.location = sandbox.window.location;
 vm.createContext(sandbox);
 vm.runInContext(process.env.INTERCEPTOR_CODE, sandbox);
-sandbox.window.fetch("https://rr1---sn-xxx.googlevideo.com/videoplayback?expire=1&id=o-AbC&itag=140&mime=audio/mp4&signature=SIG&range=0-99999&rn=1&rbuf=0&ratebypass=yes");
+sandbox.window.fetch("https://rr1---sn-xxx.googlevideo.com/videoplayback?expire=1&id=o-AbC&itag=140&mime=audio%2Fmp4&signature=SIG&range=0-99999&rn=1&rbuf=0&alr=yes&requiressl=yes&ratebypass=yes");
 console.log(JSON.stringify(sandbox.window.__PEAKTOME_AUDIO_CACHE__ || {}));
 """
     env = os.environ.copy()
@@ -1060,5 +1060,104 @@ console.log(JSON.stringify(sandbox.window.__PEAKTOME_AUDIO_CACHE__ || {}));
     assert "range=" not in url
     assert "rn=" not in url
     assert "rbuf=" not in url
-    assert "ratebypass=" not in url
+    assert "alr=" not in url
+    assert "ratebypass=" in url
+    assert "requiressl=" in url
     assert "signature=SIG" in url  # 签名与鉴权参数保留
+
+
+
+
+def test_youtube_audio_stream_fetch_request_object():
+    """fetch(new Request(url)) 也能被拦截并按 videoId 缓存音频流。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    interceptor_code = (EXT_DIR / "interceptor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+const sandbox = {
+  URL, Date, console,
+  window: {
+    location: { href: "https://www.youtube.com/watch?v=REQ12345678", origin: "https://www.youtube.com", hostname: "www.youtube.com" },
+    ytInitialPlayerResponse: { videoDetails: { videoId: "REQ12345678" } },
+    fetch: async () => ({ ok: true, clone: () => ({ text: async () => "" }) }),
+  },
+};
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.INTERCEPTOR_CODE, sandbox);
+sandbox.window.fetch(new Request("https://rr1---sn.googlevideo.com/videoplayback?mime=audio/mp4&signature=REQ&range=0-9&rn=1&rbuf=0"));
+console.log(JSON.stringify(sandbox.window.__PEAKTOME_AUDIO_CACHE__ || {}));
+"""
+    env = os.environ.copy()
+    env["INTERCEPTOR_CODE"] = interceptor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    assert proc.returncode == 0, proc.stderr
+    cache = json.loads(proc.stdout)
+    entry = cache.get("REQ12345678") or {}
+    url = entry.get("url") or ""
+    assert url, "Request 对象投递未按 videoId 缓存"
+    assert "signature=REQ" in url
+    assert "range=" not in url
+
+
+def test_youtube_extractor_streamingdata_fallback():
+    """无 mime=audio 的 SABR 流时，从 streamingData.adaptiveFormats 兜底音频轨。"""
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    extractor_code = (EXT_DIR / "extractor.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+const sandbox = {
+  URL, Date, setTimeout, console,
+  performance: { getEntriesByType: () => [] },
+  document: {
+    title: "Fallback Video - YouTube",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ innerHTML: "", value: "" }),
+    documentElement: { getAttribute: () => null },
+  },
+  window: {
+    location: { href: "https://www.youtube.com/watch?v=ABC123DEF45", hostname: "www.youtube.com", origin: "https://www.youtube.com" },
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: "ABC123DEF45", title: "Fallback Video", author: "A", lengthSeconds: "60" },
+      streamingData: { adaptiveFormats: [
+        { mimeType: "video/mp4", url: "" },
+        { mimeType: "audio/mp4; codecs=mp4a", url: "https://rr1---sn.googlevideo.com/videoplayback?mime=audio/mp4&signature=AUDIO_SIG&range=0-999&rn=1&rbuf=0&alr=yes&requiressl=yes" },
+      ] },
+    },
+  },
+  fetch: async () => ({ ok: true, text: async () => "" }),
+};
+sandbox.globalThis = sandbox;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
+(async () => {
+  const res = await sandbox.window.__PEAKTOME_EXTRACT__({ includeSubtitles: true });
+  console.log(JSON.stringify(res));
+})();
+"""
+    env = os.environ.copy()
+    env["EXTRACTOR_CODE"] = extractor_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    assert res.get("has_media_url") is True
+    media_url = res.get("media_url") or ""
+    assert "AUDIO_SIG" in media_url
+    assert "range=" not in media_url
+    assert "rn=" not in media_url
+    assert "rbuf=" not in media_url
+    assert "alr=" not in media_url

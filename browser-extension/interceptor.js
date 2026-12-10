@@ -67,10 +67,10 @@
   }
 
   function stripRangeParams(urlStr) {
-    // 移除分片/字节区间控制参数，保留签名与鉴权参数，使后端能拉取完整音频流
+    // 仅移除分片/字节区间控制参数，保留签名与 requiressl/ratebypass（避免破坏 sparams 签名导致 403）
     try {
       const u = new URL(String(urlStr || ""), window.location.origin || "https://www.youtube.com");
-      ["range", "rn", "rbuf", "initcwndbps", "ratebypass", "requiressl"].forEach(function (k) {
+      ["range", "rn", "rbuf", "alr"].forEach(function (k) {
         u.searchParams.delete(k);
       });
       return u.href;
@@ -79,9 +79,23 @@
     }
   }
 
+  // 供 extractor.js 复用同一套分片参数清理逻辑
+  window.__PEAKTOME_STRIP_RANGE__ = stripRangeParams;
+
   function isAudioStreamUrl(urlStr) {
     const s = String(urlStr || "");
     return s.indexOf("googlevideo.com/videoplayback") !== -1 && /[?&]mime=audio/i.test(s);
+  }
+
+  function syncAudioCacheToDom() {
+    try {
+      const vid = getCurrentVideoId();
+      const entry = vid ? audioCache[vid] : null;
+      const data = { videoId: vid || "", url: entry && entry.url ? entry.url : "" };
+      if (document.documentElement) {
+        document.documentElement.setAttribute("data-peaktome-audio", JSON.stringify(data));
+      }
+    } catch (_e) {}
   }
 
   function storeAudioStream(urlStr) {
@@ -89,6 +103,7 @@
     const vid = getCurrentVideoId();
     if (!vid) return;
     audioCache[vid] = { url: stripRangeParams(urlStr), updatedAt: Date.now() };
+    syncAudioCacheToDom();
   }
 
   // 1) 轻量包装 window.fetch
@@ -100,6 +115,8 @@
           ? input
           : input && typeof input.url === "string"
           ? input.url
+          : input && typeof input.href === "string"
+          ? input.href
           : "";
       const meta = reqUrl.includes("/api/timedtext") ? extractVideoIdFromTimedtextUrl(reqUrl) : null;
       if (isAudioStreamUrl(reqUrl)) storeAudioStream(reqUrl);

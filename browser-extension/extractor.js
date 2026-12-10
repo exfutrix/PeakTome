@@ -721,12 +721,66 @@
     return null;
   }
 
+  function stripRangeParamsLocal(urlStr) {
+    // 与 interceptor.js 保持一致：仅移除分片参数，保留签名与 requiressl/ratebypass
+    const fn = window.__PEAKTOME_STRIP_RANGE__;
+    if (typeof fn === "function") {
+      try {
+        return fn(urlStr);
+      } catch (_e) {}
+    }
+    try {
+      const u = new URL(String(urlStr || ""), "https://www.youtube.com");
+      ["range", "rn", "rbuf", "alr"].forEach(function (k) {
+        u.searchParams.delete(k);
+      });
+      return u.href;
+    } catch (_e) {
+      return String(urlStr || "");
+    }
+  }
+
   function readYouTubeAudioStream(videoId) {
+    // 1) 主世界缓存（interceptor.js 拦截 googlevideo videoplayback）
     try {
       const cache = window.__PEAKTOME_AUDIO_CACHE__ || {};
       const entry = cache[videoId];
       if (entry && typeof entry.url === "string" && entry.url) return entry.url;
     } catch (_e) {}
+
+    // 2) 跨世界 dataset 同步（若 extractor 在 Isolated World 运行）
+    try {
+      const raw = document.documentElement && document.documentElement.getAttribute("data-peaktome-audio");
+      if (raw) {
+        const data = JSON.parse(raw);
+        if (data && data.videoId === videoId && data.url) return data.url;
+      }
+    } catch (_e) {}
+
+    // 3) 兜底 1：performance 资源扫描（mime=audio 的 videoplayback 请求）
+    try {
+      const entries = (typeof performance !== "undefined" && performance.getEntriesByType && performance.getEntriesByType("resource")) || [];
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const name = entries[i] && entries[i].name;
+        if (typeof name === "string" && name.indexOf("googlevideo.com/videoplayback") !== -1 && /[?&]mime=audio/i.test(name)) {
+          return stripRangeParamsLocal(name);
+        }
+      }
+    } catch (_e) {}
+
+    // 4) 兜底 2：ytInitialPlayerResponse.streamingData.adaptiveFormats（SABR 流无 mime=audio）
+    try {
+      const initResp = window.ytInitialPlayerResponse;
+      const fmts = initResp && initResp.streamingData && initResp.streamingData.adaptiveFormats;
+      if (Array.isArray(fmts)) {
+        for (const f of fmts) {
+          if (f && typeof f.mimeType === "string" && f.mimeType.indexOf("audio/") === 0 && typeof f.url === "string" && f.url) {
+            return stripRangeParamsLocal(f.url);
+          }
+        }
+      }
+    } catch (_e) {}
+
     return "";
   }
 
