@@ -142,6 +142,7 @@ def extract_info(
     flat: bool = False,
     cookies_from_browser: str | None = None,
     cookiefile: str | None = None,
+    no_check_certificate: bool = False,
 ) -> dict:
     """提取单条/列表元数据（不下载）。flat=True 仅枚举列表条目（快）。"""
     opts: dict[str, Any] = {
@@ -156,6 +157,8 @@ def extract_info(
         cookiefile=cookiefile,
     )
     opts.update(cookie_opts)
+    if no_check_certificate:
+        opts["nocheckcertificate"] = True
     ytdlp_mod = _ytdlp()
     dl_errors = _ytdlp_error_types(ytdlp_mod)
     try:
@@ -178,6 +181,7 @@ def download_media(
     platform_id: str | None = None,
     cookies_from_browser: str | None = None,
     cookiefile: str | None = None,
+    no_check_certificate: bool = False,
 ) -> Path:
     """下载媒体到平台隔离目录，返回文件路径（默认只取音频，供 ASR）。
 
@@ -206,6 +210,8 @@ def download_media(
         cookiefile=cookiefile,
     )
     opts.update(cookie_opts)
+    if no_check_certificate:
+        opts["nocheckcertificate"] = True
     ytdlp_mod = _ytdlp()
     dl_errors = _ytdlp_error_types(ytdlp_mod)
     try:
@@ -304,6 +310,7 @@ def download_subtitles(
     langs: list[str] | None = None,
     cookies_from_browser: str | None = None,
     cookiefile: str | None = None,
+    no_check_certificate: bool = False,
 ) -> Path | None:
     """下载官方字幕（含自动字幕）到平台隔离目录，返回最佳有效 .srt/.vtt 路径或 None。
 
@@ -332,6 +339,8 @@ def download_subtitles(
         cookiefile=cookiefile,
     )
     opts.update(cookie_opts)
+    if no_check_certificate:
+        opts["nocheckcertificate"] = True
     ytdlp_mod = _ytdlp()
     dl_errors = _ytdlp_error_types(ytdlp_mod)
     try:

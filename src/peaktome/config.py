@@ -112,6 +112,7 @@ class Config:
     clipboard_ignore_platforms: tuple[str, ...] = ()
     ytdlp_cookies_from_browser: str = ""
     ytdlp_cookiefile: str = ""
+    ytdlp_no_check_certificate: bool = False
     category_dirs: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CATEGORY_DIRS))
     note_direct_max_chars: int = 12000
     note_chunk_max_chars: int = 8000
@@ -156,6 +157,7 @@ def load_config(env_path: Path | None = None, *, load_dotenv: bool = True) -> Co
         clipboard_ignore_platforms=_env_csv("CLIPBOARD_IGNORE_PLATFORMS"),
         ytdlp_cookies_from_browser=os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip(),
         ytdlp_cookiefile=os.environ.get("YTDLP_COOKIEFILE", "").strip(),
+        ytdlp_no_check_certificate=os.environ.get("YTDLP_NO_CHECK_CERTIFICATE", "").strip().lower() in ("1", "true", "yes", "on"),
         category_dirs=load_category_dirs(data_dir),
         note_direct_max_chars=_env_int("NOTE_DIRECT_MAX_CHARS", 12000),
         note_chunk_max_chars=_env_int("NOTE_CHUNK_MAX_CHARS", 8000),

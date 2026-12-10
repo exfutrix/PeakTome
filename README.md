@@ -196,6 +196,11 @@ PeakTome/
 | `PEAKTOME_VAULT_DIR` | Obsidian 知识库目录 | `<DATA_DIR>/ObsidianVault` |
 | `PEAKTOME_DB_PATH` | SQLite 数据库文件路径 | `<ARCHIVE_DIR>/sync_state.db` |
 | `NOTE_*` | 长视频分段 Map-Reduce 预算与成本护栏（见 `.env.example`） | 内置安全默认值 |
+| `YTDLP_COOKIES_FROM_BROWSER` | 从本机浏览器读取 Cookie（`firefox` / `edge` / `chrome`，可带配置档） | 空 |
+| `YTDLP_COOKIEFILE` | Netscape 格式 `cookies.txt` 文件路径 | 空 |
+| `YTDLP_NO_CHECK_CERTIFICATE` | 跳过 TLS 证书校验（企业/代理 MITM 环境用，默认关闭） | `false` |
+
+> ⚠️ Cookie 与证书校验属**结构性配置**：修改后需重启 `peaktome watch` 方可生效（`LLM_API_KEY` / `ASR_ENGINE` 等逐任务配置则下一条任务即生效）。
 
 ## 测试与故障排查
 

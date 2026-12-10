@@ -115,6 +115,7 @@ def test_get_config_masks_secret_and_whitelist(tmp_path):
     assert set(fields.keys()) == {
         "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "ASR_ENGINE",
         "ASR_FALLBACK_ENGINES", "CLIPBOARD_IGNORE_PLATFORMS", "OBSIDIAN_VAULT_DIR", "TIKTOK_DOWNLOAD_DIR",
+        "YTDLP_COOKIES_FROM_BROWSER", "YTDLP_COOKIEFILE", "YTDLP_NO_CHECK_CERTIFICATE",
     }
     assert fields["LLM_API_KEY"]["value"] == "sk-****3456"
     assert fields["LLM_API_KEY"]["masked"] is True
@@ -257,3 +258,28 @@ def test_status_uses_cached_doctor_unchecked_then_cached(tmp_path):
     assert st2["doctor"]["checked_at"] is not None
     assert st2["health"] == "ok"
     assert calls["n"] == 1
+
+
+
+def test_config_whitelist_includes_ytdlp_fields_and_restart_hint(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.ytdlp_cookies_from_browser = "firefox"
+    cfg.ytdlp_no_check_certificate = True
+    backend = _backend(tmp_path, cfg=cfg)
+
+    conf = backend.get_config()
+    fields = {f["key"]: f for f in conf["fields"]}
+    assert "YTDLP_COOKIES_FROM_BROWSER" in fields
+    assert "YTDLP_COOKIEFILE" in fields
+    assert "YTDLP_NO_CHECK_CERTIFICATE" in fields
+    # 三个字段均为结构性配置（hot=False）
+    assert fields["YTDLP_COOKIES_FROM_BROWSER"]["hot"] is False
+    assert fields["YTDLP_COOKIEFILE"]["hot"] is False
+    assert fields["YTDLP_NO_CHECK_CERTIFICATE"]["hot"] is False
+    assert fields["YTDLP_NO_CHECK_CERTIFICATE"]["value"] == "true"
+
+    # 保存结构性配置 → 返回 restart（非 hot）
+    res = backend.set_config({"YTDLP_COOKIES_FROM_BROWSER": "edge"})
+    assert res["saved"] is True
+    assert res["restart"] == ["YTDLP_COOKIES_FROM_BROWSER"]
+    assert res["hot"] == []

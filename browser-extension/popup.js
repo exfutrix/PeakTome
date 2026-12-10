@@ -215,10 +215,7 @@
         } else if (ack.has_media_url) {
           setStatus("已发送，后台拉流转写并生成笔记中…（已捕获媒体直链）", false);
         } else {
-          const reason = fullData.subtitle_error
-            ? `（${fullData.subtitle_error}）`
-            : "";
-          setStatus(`字幕提取为空${reason}，已回退本地下载模式`, true);
+          setStatus("已回退至本地下载与 ASR 队列（将自动下载、转写并生成笔记）", false);
         }
         sendBtn.textContent = "已发送 ✓";
       } else {

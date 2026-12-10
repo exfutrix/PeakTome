@@ -252,6 +252,21 @@ def run_watch(
         f"PeakTome 监听已启动（{mode_desc} | 轮询间隔 {interval:g}s | 桌面通知：{notify_desc} | "
         f"本地接收口：{server_desc} | 按 Ctrl+C 退出）"
     )
+    # 启动时打印脱敏配置摘要（ASR 引擎 + Cookie 状态），帮助用户发现"改完配置忘记重启"的问题
+    try:
+        _boot_cfg = config_loader()
+        if _boot_cfg.ytdlp_cookies_from_browser:
+            _cookie_state = f"browser:{_boot_cfg.ytdlp_cookies_from_browser}"
+        elif _boot_cfg.ytdlp_cookiefile:
+            _cookie_state = f"file:已配置({Path(_boot_cfg.ytdlp_cookiefile).name})"
+        else:
+            _cookie_state = "未配置"
+        _cert_state = "跳过证书校验" if _boot_cfg.ytdlp_no_check_certificate else "校验证书"
+        out_fn(
+            f"配置摘要：ASR 引擎={_boot_cfg.asr_engine} | Cookies={_cookie_state} | TLS={_cert_state}"
+        )
+    except Exception as _e:  # 摘要打印失败不影响监听启动
+        log.debug("启动配置摘要打印失败: %s", _e)
 
     def _consume_task(task: WatchTask) -> None:
         # 每条任务前重新读取最新 .env 配置（LLM_API_KEY / ASR_ENGINE 等热更新，无需重启 watch）

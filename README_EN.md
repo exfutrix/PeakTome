@@ -195,6 +195,11 @@ See [.env.example](.env.example) for the complete template. Common variables:
 | `PEAKTOME_VAULT_DIR` | Obsidian vault directory | `<DATA_DIR>/ObsidianVault` |
 | `PEAKTOME_DB_PATH` | SQLite database path | `<ARCHIVE_DIR>/sync_state.db` |
 | `NOTE_*` | Long-video chunked Map-Reduce budgets & cost guardrails (see `.env.example`) | Safe built-in defaults |
+| `YTDLP_COOKIES_FROM_BROWSER` | Read cookies from the local browser (`firefox` / `edge` / `chrome`, optionally with a profile) | empty |
+| `YTDLP_COOKIEFILE` | Path to a Netscape-format `cookies.txt` file | empty |
+| `YTDLP_NO_CHECK_CERTIFICATE` | Skip TLS certificate verification (for corporate/proxy MITM; disabled by default) | `false` |
+
+> ⚠️ Cookie and certificate settings are **structural**: restart `peaktome watch` after changing them (per-task settings such as `LLM_API_KEY` / `ASR_ENGINE` take effect on the next task).
 
 ## Testing, diagnostics & troubleshooting
 

@@ -360,3 +360,28 @@ def test_clipboard_ignores_configured_platforms(tmp_path):
     # 油管链接被剪贴板忽略，不入队不触发
     assert calls == []
     assert stats["detected"] == 0
+
+
+
+def test_watch_startup_prints_sanitized_config_summary(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.asr_engine = "jianying"
+    cfg.ytdlp_cookies_from_browser = "firefox"
+    out_lines = []
+    run_watch(
+        cfg,
+        interval=0.1,
+        enable_server=False,
+        config_loader=lambda: cfg,
+        clipboard_reader=lambda: "",
+        notifier=lambda *a, **kw: True,
+        add_handler=lambda *a, **kw: {"platform": "x", "imported": 0, "matched": 0, "titles": [], "notes": 0},
+        sleep_fn=lambda _: None,
+        out_fn=lambda m: out_lines.append(m),
+        max_polls=1,
+    )
+    summary = next((l for l in out_lines if "配置摘要" in l), "")
+    assert summary, "未打印配置摘要"
+    assert "ASR 引擎=jianying" in summary
+    assert "browser:firefox" in summary
+    assert "TLS=校验证书" in summary

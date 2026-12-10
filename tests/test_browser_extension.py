@@ -56,8 +56,7 @@ def test_browser_extension_endpoints_and_ui_copy_contract():
     assert "/api/health" in popup_js
     assert "/api/ingest" in popup_js
     assert "已发送，后台生成笔记中" in popup_js
-    assert "字幕提取为空" in popup_js
-    assert "已回退本地下载模式" in popup_js
+    assert "已回退至本地下载与 ASR 队列" in popup_js
     assert "已通过移动端接口直投字幕" in popup_js
     assert "已通过播放器拦截直投字幕" in popup_js
     assert "已通过播放器字幕直投" in popup_js
@@ -1161,3 +1160,68 @@ vm.runInContext(process.env.EXTRACTOR_CODE, sandbox);
     assert "rn=" not in media_url
     assert "rbuf=" not in media_url
     assert "alr=" not in media_url
+
+
+
+def test_popup_youtube_no_subtitle_no_media_submits_ingest():
+    node = shutil.which("node")
+    if not node:
+        return
+
+    import os
+
+    popup_code = (EXT_DIR / "popup.js").read_text(encoding="utf-8")
+    harness = r"""
+const vm = require("vm");
+const fetchCalls = [];
+const els = {};
+["health-badge","offline-panel","unsupported-panel","unsupported-reason","video-panel","platform-badge","subtitle-badge","video-title","video-author","send-btn","retry-btn","status-msg"].forEach(id => {
+  els[id] = {
+    classList: { add(){}, remove(){} },
+    textContent: "", disabled: false, className: "",
+    _handlers: {},
+    addEventListener(ev, fn) { this._handlers[ev] = fn; },
+  };
+});
+const fullData = {
+  supported: true, platform: "youtube",
+  url: "https://www.youtube.com/watch?v=ABC123DEF45",
+  title: "T", author: "A", description: "", publish_time: "", duration: 0,
+  has_subtitles: false, subtitles_srt: "", subtitle_source: "", subtitle_error: "该视频无字幕轨",
+  has_media_url: false, media_url: "", media_headers: {}, media_error: "未捕获到音频流",
+};
+const sandbox = {
+  URL, Date, setTimeout, clearTimeout, AbortController, console,
+  fetch: async (url, opts) => {
+    const u = String(url);
+    if (u.includes("/api/health")) {
+      return { ok: true, json: async () => ({ status: "ok", version: "0.1.0" }) };
+    }
+    fetchCalls.push({ url: u, body: opts && opts.body ? String(opts.body) : "" });
+    return { status: 202, json: async () => ({ has_subtitles: false, has_media_url: false }) };
+  },
+  document: { getElementById: (id) => els[id] },
+  chrome: {
+    scripting: { executeScript: async (arg) => (arg.files ? [{}] : [{ result: fullData }]) },
+    tabs: { query: async () => [{ id: 1, url: "https://www.youtube.com/watch?v=ABC123DEF45" }] },
+  },
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(process.env.POPUP_CODE, sandbox);
+(async () => {
+  await new Promise(r => setTimeout(r, 100));
+  await els["send-btn"]._handlers.click();
+  await new Promise(r => setTimeout(r, 100));
+  console.log(JSON.stringify(fetchCalls));
+})();
+"""
+    env = os.environ.copy()
+    env["POPUP_CODE"] = popup_code
+    proc = subprocess.run([node, "-e", harness], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    assert proc.returncode == 0, proc.stderr
+    calls = json.loads(proc.stdout)
+    assert len(calls) == 1, f"应提交一次 /api/ingest，实际 {len(calls)}"
+    assert "/api/ingest" in calls[0]["url"]
+    assert "youtube.com/watch?v=ABC123DEF45" in calls[0]["body"]
+    assert "media_url" not in calls[0]["body"]  # 不附带 media_url

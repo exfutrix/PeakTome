@@ -138,6 +138,8 @@ def _configure_adapter(adapter, cfg: Config):
             adapter.cookies_from_browser = cfg.ytdlp_cookies_from_browser
         if cfg.ytdlp_cookiefile and not adapter.cookiefile:
             adapter.cookiefile = cfg.ytdlp_cookiefile
+        if cfg.ytdlp_no_check_certificate and not adapter.no_check_certificate:
+            adapter.no_check_certificate = True
     return adapter
 
 

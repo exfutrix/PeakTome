@@ -69,6 +69,9 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("CLIPBOARD_IGNORE_PLATFORMS", hot=True, csv=True),
     ConfigField("OBSIDIAN_VAULT_DIR", hot=False),
     ConfigField("TIKTOK_DOWNLOAD_DIR", hot=False),
+    ConfigField("YTDLP_COOKIES_FROM_BROWSER", hot=False),
+    ConfigField("YTDLP_COOKIEFILE", hot=False),
+    ConfigField("YTDLP_NO_CHECK_CERTIFICATE", hot=False),
 )
 
 _CONFIG_FIELD_BY_KEY = {f.key: f for f in CONFIG_FIELDS}
@@ -195,6 +198,9 @@ class ConsoleBackend:
             "CLIPBOARD_IGNORE_PLATFORMS": ",".join(getattr(cfg, "clipboard_ignore_platforms", ()) or ()),
             "OBSIDIAN_VAULT_DIR": str(getattr(cfg, "vault_dir", "") or ""),
             "TIKTOK_DOWNLOAD_DIR": os.environ.get("TIKTOK_DOWNLOAD_DIR", "") or "",
+            "YTDLP_COOKIES_FROM_BROWSER": getattr(cfg, "ytdlp_cookies_from_browser", "") or "",
+            "YTDLP_COOKIEFILE": getattr(cfg, "ytdlp_cookiefile", "") or "",
+            "YTDLP_NO_CHECK_CERTIFICATE": "true" if getattr(cfg, "ytdlp_no_check_certificate", False) else "false",
         }
         fields: list[dict[str, Any]] = []
         for f in CONFIG_FIELDS:

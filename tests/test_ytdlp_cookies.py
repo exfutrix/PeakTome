@@ -313,3 +313,38 @@ def test_ytdlp_not_a_bot_hint_suggests_plugin_direct_ingest():
     assert "插件" in msg
     assert "直投" in msg
     assert "Cookie" in msg
+
+
+
+def test_ytdlp_no_check_certificate_passthrough(monkeypatch):
+    import peaktome.media.ytdlp as yt
+
+    captured = {}
+
+    class _YDL:
+        def __init__(self, opts):
+            captured["opts"] = opts
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def extract_info(self, url, download=False):
+            return {"id": "x", "title": "t"}
+
+    class _Err(Exception):
+        pass
+
+    class _Mod:
+        YoutubeDL = _YDL
+        class utils:
+            DownloadError = _Err
+            ExtractorError = _Err
+
+    monkeypatch.setattr(yt, "_ytdlp", lambda: _Mod)
+    monkeypatch.setattr(yt, "_ytdlp_error_types", lambda m: (m.utils.DownloadError, m.utils.ExtractorError))
+
+    yt.extract_info("https://example.com/watch?v=x")
+    assert captured["opts"].get("nocheckcertificate") is None
+
+    yt.extract_info("https://example.com/watch?v=x", no_check_certificate=True)
+    assert captured["opts"].get("nocheckcertificate") is True

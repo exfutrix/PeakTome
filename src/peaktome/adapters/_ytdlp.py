@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from peaktome.adapters.base import PlatformAdapter
 from peaktome.media import ytdlp
@@ -34,16 +35,20 @@ class YtDlpAdapterBase(PlatformAdapter):
         *,
         cookies_from_browser: str | None = None,
         cookiefile: str | None = None,
+        no_check_certificate: bool = False,
     ) -> None:
         self.cookies_from_browser = cookies_from_browser
         self.cookiefile = cookiefile
+        self.no_check_certificate = no_check_certificate
 
-    def _cookie_kwargs(self) -> dict[str, str]:
-        kwargs: dict[str, str] = {}
+    def _cookie_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
         if self.cookies_from_browser:
             kwargs["cookies_from_browser"] = self.cookies_from_browser
         if self.cookiefile:
             kwargs["cookiefile"] = self.cookiefile
+        if self.no_check_certificate:
+            kwargs["no_check_certificate"] = True
         return kwargs
 
     def _extract_info(self, url: str, *, flat: bool = False) -> dict:
