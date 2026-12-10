@@ -1,0 +1,5 @@
+# PeakTome 本地 FastAPI 服务层依赖（与核心包 peaktome 解耦，独立安装）
+fastapi
+uvicorn[standard]
+pydantic-settings
+python-dotenv
