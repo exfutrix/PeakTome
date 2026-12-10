@@ -48,7 +48,7 @@ PeakTome/
 │       ├── knowledge/               # Vault 安全边界（vault_scan.py）+ Obsidian 防覆盖写入（obsidian.py）+ 只读 Note Validator（validator.py）
 │       ├── storage/                 # SQLite 持久化（db.py）+ 在线备份/安全恢复（backup.py）+ 迁移（migrations.py）
 │       ├── media/                   # yt-dlp 封装（ytdlp.py）
-│       ├── ui/                      # CLI（cli.py，18 个子命令）
+│       ├── ui/                      # CLI（cli.py，19 个子命令）
 │       └── utils/                   # 日志脱敏（log.py）+ 路径安全与保留名防护（paths.py）
 ├── tests/                           # pytest 自动化测试套件
 ├── docs/                            # 本文档 / architecture.md / release-plan.md
@@ -146,7 +146,7 @@ error          失败原因
 
 ---
 
-## 6. CLI 命令完整参考（18 个子命令）
+## 6. CLI 命令完整参考（19 个子命令）
 
 **入口**：`python -m peaktome <命令>`（或安装后直接 `peaktome <命令>`；未 editable 安装时需将 `PYTHONPATH` 指向 `src/`）。
 
@@ -275,6 +275,47 @@ python -m peaktome selftest      # 本地自检（不调用外部 API）
 ```bash
 python -m peaktome migrate       # 旧库迁移（videos → items，幂等）
 ```
+
+### 6.19 watch —— 常驻监听（剪贴板 + 本地接收口 / 控制台）
+常驻监听：剪贴板 + 本地 `127.0.0.1:17865` 接收口与控制台。
+
+```bash
+python -m peaktome watch                      # 默认：剪贴板 + 本地 17865 接收口
+python -m peaktome watch --interval 1.0       # 剪贴板轮询间隔（秒）
+python -m peaktome watch --dry-run            # 只识别不处理
+python -m peaktome watch --no-notify          # 关闭桌面通知
+python -m peaktome watch --port 17865         # 本地 HTTP 接收口端口
+python -m peaktome watch --no-server          # 不启动本地 HTTP 接收口
+```
+
+启动后：
+- **控制台**：浏览器打开 http://127.0.0.1:17865，即可投递链接、看实时队列与日志、改配置、做维护（详见 6.20）。
+- **浏览器插件**：仓库 `browser-extension/`，Chrome/Edge 开发者模式手动加载，可直投字幕/音频流，绕过 YouTube 机器人校验（详见 6.20）。
+
+### 6.20 控制台与浏览器插件（`watch` 启动后可用）
+
+**控制台（http://127.0.0.1:17865）**
+
+| 板块 | 能做什么 |
+|---|---|
+| **总览与投递** | 顶部粘贴链接直接投递（抖音 / YouTube / Bilibili）；状态灯显示体检结果，点击可重新体检 |
+| **实时队列与日志** | 实时看当前任务走到哪一步（拉流 → 提音频 → ASR → 生成笔记）；失败的任务点一下就能重试 |
+| **配置中心** | 表单改 `.env`：LLM Key、模型、ASR 引擎、Obsidian Vault 路径、抖音同步目录；Key 只写不回显，保存时打码显示 |
+| **状态与维护** | 按处理中 / 失败 / 已完成筛选视频，点击直达 Obsidian 笔记；一键备份、一键体检、同步抖音本地目录 |
+
+控制台只绑定本机（127.0.0.1），修改配置、同步、重试等操作会校验 Host 与 Origin，防止别的网页跨站调用；状态灯使用缓存结果，不会在页面加载时同步跑全套 `doctor`。
+
+**浏览器插件（`browser-extension/`）**
+
+YouTube 经常对下载工具报 `Sign in to confirm you're not a bot`。插件走另一条路：你在浏览器里正常播放视频，插件把**现成字幕**直接发给本地服务；没有字幕的视频，插件把浏览器里正在播的**音频流**直投进来转写，全程不走 yt-dlp，也就不会触发机器人校验。
+
+安装（Chrome / Edge，未上架应用商店，需手动加载）：
+
+1. 打开 `chrome://extensions`（Edge 是 `edge://extensions`），打开右上角**开发者模式**。
+2. 点**加载已解压的扩展程序**，选择仓库里的 `browser-extension/` 目录。
+3. 先在终端启动 `peaktome watch`，再打开一个 YouTube / B 站 / 抖音 / TikTok 视频页，点插件图标 → **收进 PeakTome**。
+
+插件只向 `http://127.0.0.1/*` 发请求，不上传任何数据到第三方。
 
 ---
 

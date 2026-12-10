@@ -12,7 +12,7 @@
 
 ```text
 仓库根文件
-  README.md / README_EN.md        # 中英文文档（已同步 18 个 CLI 命令与功能边界）
+  README.md / README_EN.md        # 中英文文档（已同步 19 个 CLI 命令与功能边界）
   LICENSE                         # MIT（核心代码）
   CONTRIBUTING.md                 # 贡献指南
   CODE_OF_CONDUCT.md              # 社区行为准则

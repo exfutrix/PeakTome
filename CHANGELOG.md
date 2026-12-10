@@ -4,10 +4,18 @@
 
 ## [Unreleased]
 
+### Changed
+- README（中英）重写：控制台、浏览器插件与故障排查前置。
+
+## [1.0.0] - 2026-12-10
+
 ### Added
+- **本地 Web 控制台（SSE）**：`peaktome watch` 内置 `127.0.0.1:17865` 单页控制台，提供实时队列与脱敏日志（SSE 推送 + 心跳 + 断线重连）、链接投递、白名单配置中心（API Key 只写不回显）、按处理中/失败/已完成筛选与一键维护（体检 / 备份 / 抖音同步）；状态灯使用缓存结果，不在页面加载时同步跑全套 `doctor`。
+- **浏览器扩展（`browser-extension/`）**：Chrome/Edge 手动加载；YouTube 有字幕时直投现成字幕，无字幕时捕获浏览器音频流直投转写，绕过 yt-dlp 机器人校验；兼容 YouTube SPA 导航与 `range` 分片参数清洗。
+- **笔记回链与间隔复习**：新笔记确定性写入 Frontmatter `moc: "[[专题索引]]"`、正文 `专题：[[...]]` 与 `next_review`（生成日 + 7 天）；可选生成 `## 复习自测` 折叠问答（低密度视频自动省略）。
 - **长视频分段 Map-Reduce 处理**：支持按字符与估算 Token 预算自动分段、逐段提炼与层级归约，内置成本护栏（`NOTE_*` 配置项）及可断点续跑的 Checkpoint 缓存。
 - **SQLite 在线备份与安全恢复**：新增 `backup`、`verify-backup`、`restore`、`recover-restore` 四个子命令，基于 SQLite Online Backup API、跨平台内核文件锁（Windows `LockFileEx` / POSIX `flock`）、SHA-256 元数据校验、恢复前安全副本与 Restore Journal 实现崩溃可恢复的数据库运维。
-- **更多管理 CLI 子命令**：补齐 `add`、`retry`、`topics`、`doctor` 及上述备份恢复命令，CLI 子命令扩展至 18 个。
+- **更多管理 CLI 子命令**：补齐 `add`、`retry`、`topics`、`doctor` 及上述备份恢复命令，CLI 子命令扩展至 19 个。
 - **只读确定性 Note Validator（`peaktome.knowledge.validator`）**：只读校验 Markdown Frontmatter、平台身份冲突与 AI-SYNC 区块边界；`validate_vault()` 默认以 `managed_only` 模式适配真实混合内容 Obsidian Vault，自动跳过隐藏目录（`.obsidian` / `.trash` / `.git` 等），拒绝符号链接与越界路径，并在 `manual_lock: true` 时对缺失 AI-SYNC 标记降级为 warning。
 - **只读环境诊断（`peaktome doctor`）**：新增 `peaktome doctor [--json]`，只读检查运行环境、配置、目录、SQLite（`mode=ro&immutable=1`，先检 Restore Journal 与非空 WAL）和 Obsidian 状态，提供稳定退出码（`0`/`1`/`2`），绝不输出密钥/Token/Cookie 值。
 - **可校验视频时间戳深链接（`peaktome.ai.timestamps`）**：基于真实解析的 SRT/VTT 字幕区间 `[start_sec, end_sec]` 核验时间戳，为 YouTube 与 Bilibili 生成 Obsidian 兼容跳转链接；不支持平台与未核验时间戳保持纯文本，跳过代码块与已有链接，严格幂等且不改写原始 `.srt`。
@@ -16,6 +24,8 @@
 - **Stage 0 端到端可靠性验证套件与 Stage 1 Early A/B/C 自动化测试**，全程在隔离临时目录运行，不触碰真实个人数据或外部付费 API。
 
 ### Fixed & Hardened
+- **剪贴板 / 插件去重隔离**：剪贴板会话去重仅作用于剪贴板来源，`/api/ingest`（插件/控制台）显式投递不再被误跳过；仅跳过真正 `completed` 的任务，`failed` 任务可重新入队。
+- **本地 HTTP 服务连接重置静默**：浏览器主动断开（如 Windows WinError 10053）不再打印 Traceback。
 - **采集与 AI Provider 可靠性**：修复核心采集边界（明确抖音仅支持本地目录导入、拒绝抖音 URL 直传），加固 OpenAI 兼容 Provider 重试/超时逻辑，并对输出开头 `<think>...</think>` 推理块实施严格 fail-closed 剥离（阻断未闭合或畸形标签被 `json_repair` 误修复）。
 - **Obsidian 防覆盖与写入安全**：改用 `PyYAML` 安全序列化 YAML Frontmatter，增强 BOM/CRLF 兼容、原子写入故障保护、平台身份映射与完整 Windows 保留设备名防护（含 `CON`/`PRN`/`AUX`/`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9` 及上标 `COM¹`–`COM³`、`LPT¹`–`LPT³`）。
 - **MOC 专题汇总可靠性**：修复损坏 YAML 笔记的标签正则兜底解析；移除静默的 2500/3200 字截断限制，改为无损读取完整笔记并在超出 Token 预算时自动分批层级汇总。

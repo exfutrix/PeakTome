@@ -21,7 +21,7 @@
 
 ```text
                         ┌──────────────────────────────────────────────┐
-                        │  CLI 入口（src/peaktome/ui/cli.py，18 个子命令）│
+                        │  CLI 入口（src/peaktome/ui/cli.py，19 个子命令）│
                         │  incremental / import / add / list / search  │
                         │  show / reanalyze / failures / retry         │
                         │  topics / moc / backup / verify-backup       │
@@ -64,7 +64,7 @@
 | Knowledge, Vault Boundary & Validator | `src/peaktome/knowledge/` | **已实现** | `vault_scan.py`（共享只读 Vault 扫描与边界校验，排除隐藏目录、符号链接与 Windows NTFS Junction）、`obsidian.py`（PyYAML 安全序列化、强制 `vault_dir` 契约、`manual_lock` + AI-SYNC 隔离 + 身份一致校验、`.md.tmp` 原子写入与写入资格预检）、`validator.py`（只读确定性校验，仅 Python API，尚无 `peaktome validate` CLI） |
 | Storage & Backup/Restore | `src/peaktome/storage/` | **已实现** | `db.py`（`items` 表、WAL、路径与音视频分离）、`backup.py`（Online Backup + 内核锁 + Restore Journal）、`migrations.py`（`videos` → `items` 幂等迁移） |
 | Read-Only Doctor | `src/peaktome/doctor.py` | **已实现** | 23 项只读检查（环境/配置/目录/SQLite `immutable=1`/Obsidian），退出码 `0`/`1`/`2` |
-| CLI | `src/peaktome/ui/cli.py` | **已实现** | 18 个子命令（`argparse`），可预期错误脱敏输出到 `stderr` 且返回非零退出码（批量部分失败亦返回 `1`） |
+| CLI | `src/peaktome/ui/cli.py` | **已实现** | 19 个子命令（`argparse`），可预期错误脱敏输出到 `stderr` 且返回非零退出码（批量部分失败亦返回 `1`） |
 | 日志脱敏与路径工具 | `src/peaktome/utils/` | **已实现** | `log.py`（API Key / JSON 引号凭据 / Bearer / URL 凭据 / PEM / Cookie 脱敏）、`paths.py`（路径隔离与 Windows 保留设备名防护） |
 | OCR / 关键帧视觉分析 | — | **未来规划（暂未实现）** | 拟在后续阶段按需引入，不提前增加重依赖 |
 | 全文/向量检索（FTS/Vector） | — | **未来规划（暂未实现）** | 当前已提供 SQLite `search` 关键词/分类/标签/作者检索 |
