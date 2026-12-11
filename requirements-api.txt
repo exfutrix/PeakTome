@@ -1,4 +1,5 @@
 # PeakTome 本地 FastAPI 服务层依赖（与核心包 peaktome 解耦，独立安装）
+# 等价安装：pip install -e ".[api]"  （CI / [test] 已通过 peaktome[api] 拉入）
 fastapi
 uvicorn[standard]
 pydantic-settings
