@@ -7,8 +7,8 @@
 
 ## 本次只做
 
-1. **容器与配置**：新增 `docker-compose.qdrant.yml` 一键拉起本地 Qdrant 服务；在 `.env.example` 补充 `QDRANT_URL`（默认 `http://127.0.0.1:6333`）与 `EMBEDDING_MODEL`（默认轻量中文 BGE 模型）配置项；在 `requirements-api.txt` 补齐 `qdrant-client` 等必要依赖。
-2. **独立向量模块**：新建 `peaktome/rag/vector_store.py`，实现 Markdown 笔记/转写文本的固定窗口分块（Chunking）、向量化写入 Qdrant（按 `platform:platform_id + chunk_idx` 幂等去重）以及 Top-K 语义召回。
+1. **容器与配置**：新增 `docker-compose.qdrant.yml` 一键拉起本地 Qdrant 服务；在 `.env.example` 补充 `QDRANT_URL`（默认 `http://127.0.0.1:6333`）与 `EMBEDDING_MODEL`（默认轻量中文 BGE 模型）配置项；将 `qdrant-client` 等必要依赖写入 `pyproject.toml` 的 `[project.optional-dependencies] api`（CI 安装的是 `peaktome[api]` / `peaktome[test]`），并同步补到 `requirements-api.txt`（不可只改后者）。
+2. **独立向量模块**：新建 `src/peaktome/rag/vector_store.py`，实现 Markdown 笔记/转写文本的固定窗口分块（Chunking）、向量化写入 Qdrant（按 `platform:platform_id + chunk_idx` 幂等去重）以及 Top-K 语义召回。
 3. **API 无损升级**：升级 `api/server.py` 中的 `POST /api/v1/search`，新增可选参数 `mode`（`keyword` / `vector` / `hybrid`，默认 `hybrid`）；若 Qdrant 未启动或连接超时，自动记录日志并平滑降级为现有 SQLite `LIKE` 检索，确保接口不崩溃。
 
 ## 本次明确不做
