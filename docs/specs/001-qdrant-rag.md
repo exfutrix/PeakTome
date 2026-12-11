@@ -13,7 +13,7 @@
 
 ## 本次明确不做
 
-- **不修改**现有 CLI 视频抓取、ASR 转写与 `peaktome/pipeline.py` 核心逻辑。
+- **不修改**现有 CLI 视频抓取、ASR 转写与 `src/peaktome/pipeline.py` 核心逻辑。
 - **不做**独立前端页面，也不在本次引入 Rerank 重排模型与 50 条测试集评测（留给 `Spec 002`）。
 - **不触碰**真实 `archive/sync_state.db` 与本地 `.env` 文件。
 
