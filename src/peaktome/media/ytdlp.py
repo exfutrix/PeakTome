@@ -136,6 +136,22 @@ def _ytdlp():
     return yt_dlp
 
 
+def _apply_sleep_opts(
+    opts: dict[str, Any],
+    *,
+    sleep_interval: float = 0.0,
+    max_sleep_interval: float = 0.0,
+    sleep_interval_subtitles: float = 0.0,
+) -> None:
+    """将随机请求间隔注入 yt-dlp opts（仅当 > 0，避免默认/单条产生真实 time.sleep）。"""
+    if sleep_interval > 0:
+        opts["sleep_interval"] = sleep_interval
+    if max_sleep_interval > 0:
+        opts["max_sleep_interval"] = max_sleep_interval
+    if sleep_interval_subtitles > 0:
+        opts["sleep_interval_subtitles"] = sleep_interval_subtitles
+
+
 def extract_info(
     url: str,
     *,
@@ -143,6 +159,8 @@ def extract_info(
     cookies_from_browser: str | None = None,
     cookiefile: str | None = None,
     no_check_certificate: bool = False,
+    sleep_interval: float = 0.0,
+    max_sleep_interval: float = 0.0,
 ) -> dict:
     """提取单条/列表元数据（不下载）。flat=True 仅枚举列表条目（快）。"""
     opts: dict[str, Any] = {
@@ -159,6 +177,7 @@ def extract_info(
     opts.update(cookie_opts)
     if no_check_certificate:
         opts["nocheckcertificate"] = True
+    _apply_sleep_opts(opts, sleep_interval=sleep_interval, max_sleep_interval=max_sleep_interval)
     ytdlp_mod = _ytdlp()
     dl_errors = _ytdlp_error_types(ytdlp_mod)
     try:
@@ -182,6 +201,8 @@ def download_media(
     cookies_from_browser: str | None = None,
     cookiefile: str | None = None,
     no_check_certificate: bool = False,
+    sleep_interval: float = 0.0,
+    max_sleep_interval: float = 0.0,
 ) -> Path:
     """下载媒体到平台隔离目录，返回文件路径（默认只取音频，供 ASR）。
 
@@ -212,6 +233,7 @@ def download_media(
     opts.update(cookie_opts)
     if no_check_certificate:
         opts["nocheckcertificate"] = True
+    _apply_sleep_opts(opts, sleep_interval=sleep_interval, max_sleep_interval=max_sleep_interval)
     ytdlp_mod = _ytdlp()
     dl_errors = _ytdlp_error_types(ytdlp_mod)
     try:
@@ -311,6 +333,9 @@ def download_subtitles(
     cookies_from_browser: str | None = None,
     cookiefile: str | None = None,
     no_check_certificate: bool = False,
+    sleep_interval: float = 0.0,
+    max_sleep_interval: float = 0.0,
+    sleep_interval_subtitles: float = 0.0,
 ) -> Path | None:
     """下载官方字幕（含自动字幕）到平台隔离目录，返回最佳有效 .srt/.vtt 路径或 None。
 
@@ -341,6 +366,12 @@ def download_subtitles(
     opts.update(cookie_opts)
     if no_check_certificate:
         opts["nocheckcertificate"] = True
+    _apply_sleep_opts(
+        opts,
+        sleep_interval=sleep_interval,
+        max_sleep_interval=max_sleep_interval,
+        sleep_interval_subtitles=sleep_interval_subtitles,
+    )
     ytdlp_mod = _ytdlp()
     dl_errors = _ytdlp_error_types(ytdlp_mod)
     try:

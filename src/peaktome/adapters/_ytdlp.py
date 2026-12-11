@@ -36,10 +36,16 @@ class YtDlpAdapterBase(PlatformAdapter):
         cookies_from_browser: str | None = None,
         cookiefile: str | None = None,
         no_check_certificate: bool = False,
+        sleep_interval: float = 0.0,
+        max_sleep_interval: float = 0.0,
+        sleep_interval_subtitles: float = 0.0,
     ) -> None:
         self.cookies_from_browser = cookies_from_browser
         self.cookiefile = cookiefile
         self.no_check_certificate = no_check_certificate
+        self.sleep_interval = sleep_interval
+        self.max_sleep_interval = max_sleep_interval
+        self.sleep_interval_subtitles = sleep_interval_subtitles
 
     def _cookie_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
@@ -49,6 +55,10 @@ class YtDlpAdapterBase(PlatformAdapter):
             kwargs["cookiefile"] = self.cookiefile
         if self.no_check_certificate:
             kwargs["no_check_certificate"] = True
+        if self.sleep_interval > 0:
+            kwargs["sleep_interval"] = self.sleep_interval
+        if self.max_sleep_interval > 0:
+            kwargs["max_sleep_interval"] = self.max_sleep_interval
         return kwargs
 
     def _extract_info(self, url: str, *, flat: bool = False) -> dict:
@@ -102,6 +112,7 @@ class YtDlpAdapterBase(PlatformAdapter):
             dest_dir,
             platform=self.platform.value,
             platform_id=item.platform_id,
+            sleep_interval_subtitles=self.sleep_interval_subtitles,
             **self._cookie_kwargs(),
         )
 

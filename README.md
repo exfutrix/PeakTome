@@ -136,6 +136,13 @@ Cookie、证书这类**结构性配置**改完必须重启 `peaktome watch` 才�
 
 还搞不定就跑 `python -m peaktome doctor`（只读诊断，不改文件、不调外部 API、不输出 Key），把结果贴到 Issue 里。
 
+## YouTube 账号安全与防限流建议
+
+1. **优先使用浏览器插件采集**：有字幕的视频直接通过扩展读取当前页面字幕轨，几乎不产生额外下载请求；仅无字幕视频才回退本地 `yt-dlp` 音频下载。
+2. **使用独立小号导出 `cookies.txt`**：强烈建议单独注册学习用小号导出 Cookie，避免绑定主力 Gmail / 支付服务的主号承受风控风险。
+3. **合理控制批量队列间隔**：批量导入合集时保持串行，并利用 `YTDLP_SLEEP_INTERVAL` / `YTDLP_MAX_SLEEP_INTERVAL`（默认 2–5 秒随机间隔）降低 `429` 限流概率；设为 `0` 可关闭。
+4. **保持出口 IP 稳定**：导出 Cookie 与后台运行期间尽量使用同一地区 / 稳定网络节点，避免频繁跨区切换触发人机校验。
+
 ## 工作原理
 
 ```text
@@ -231,6 +238,9 @@ python -m peaktome show <platform_id> --platform douyin
 | `YTDLP_COOKIES_FROM_BROWSER` | 从本机浏览器读 Cookie（`chrome` / `edge` / `firefox`，可带配置档） | 空 |
 | `YTDLP_COOKIEFILE` | Netscape 格式 `cookies.txt` 路径 | 空 |
 | `YTDLP_NO_CHECK_CERTIFICATE` | 跳过 TLS 证书校验（企业 / 代理 MITM 环境用，默认关闭） | `false` |
+| `YTDLP_SLEEP_INTERVAL` | yt-dlp 随机请求间隔（秒，防限流） | `2.0` |
+| `YTDLP_MAX_SLEEP_INTERVAL` | 随机间隔上限（秒） | `5.0` |
+| `YTDLP_SLEEP_SUBTITLES` | 字幕提取请求间隔（秒） | `1.0` |
 
 ## 备份与恢复
 

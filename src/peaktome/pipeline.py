@@ -140,6 +140,12 @@ def _configure_adapter(adapter, cfg: Config):
             adapter.cookiefile = cfg.ytdlp_cookiefile
         if cfg.ytdlp_no_check_certificate and not adapter.no_check_certificate:
             adapter.no_check_certificate = True
+        if cfg.ytdlp_sleep_interval and not adapter.sleep_interval:
+            adapter.sleep_interval = cfg.ytdlp_sleep_interval
+        if cfg.ytdlp_max_sleep_interval and not adapter.max_sleep_interval:
+            adapter.max_sleep_interval = cfg.ytdlp_max_sleep_interval
+        if cfg.ytdlp_sleep_subtitles and not adapter.sleep_interval_subtitles:
+            adapter.sleep_interval_subtitles = cfg.ytdlp_sleep_subtitles
     return adapter
 
 

@@ -120,7 +120,7 @@ def test_stage0_full_end_to_end_workflow(tmp_path, monkeypatch):
     )
 
     # --- 流程 1 & 3：手动 URL 导入（YouTube）+ 重复去重 ---
-    def _fake_extract_info(url, *, flat=False):
+    def _fake_extract_info(url, *, flat=False, **kwargs):
         vid = "ytShort0001" if "ytShort0001" in url else "ytLong00002"
         return {
             "id": vid,
@@ -132,7 +132,7 @@ def test_stage0_full_end_to_end_workflow(tmp_path, monkeypatch):
             "duration": 180 if vid == "ytShort0001" else 3600,
         }
 
-    def _fake_download_subtitles(url, dest_dir, *, platform_id, platform=None, langs=None):
+    def _fake_download_subtitles(url, dest_dir, *, platform_id, platform=None, langs=None, **kwargs):
         # 双分支验证 F-11：ytLong00002 有官方字幕（跳过音频下载）；ytShort0001 无官方字幕（按需下载音频 + ASR）
         if platform_id == "ytShort0001":
             return None
@@ -149,7 +149,7 @@ def test_stage0_full_end_to_end_workflow(tmp_path, monkeypatch):
 
     downloaded_ids: list[str] = []
 
-    def _fake_download_media(url, dest_dir, *, audio_only=True, platform=None, platform_id=None):
+    def _fake_download_media(url, dest_dir, *, audio_only=True, platform=None, platform_id=None, **kwargs):
         downloaded_ids.append(str(platform_id))
         pdir = dest_dir / (platform or "youtube")
         pdir.mkdir(parents=True, exist_ok=True)

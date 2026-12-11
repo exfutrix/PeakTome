@@ -61,6 +61,16 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
 def _env_csv(name: str) -> tuple[str, ...]:
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
@@ -113,6 +123,9 @@ class Config:
     ytdlp_cookies_from_browser: str = ""
     ytdlp_cookiefile: str = ""
     ytdlp_no_check_certificate: bool = False
+    ytdlp_sleep_interval: float = 2.0
+    ytdlp_max_sleep_interval: float = 5.0
+    ytdlp_sleep_subtitles: float = 1.0
     category_dirs: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CATEGORY_DIRS))
     note_direct_max_chars: int = 12000
     note_chunk_max_chars: int = 8000
@@ -142,6 +155,8 @@ def load_config(env_path: Path | None = None, *, load_dotenv: bool = True) -> Co
     db_path = Path(_env_first(str(archive_dir / "sync_state.db"), "PEAKTOME_DB_PATH", "SYNC_DB_PATH")).expanduser()
 
     llm_model = os.environ.get("LLM_MODEL", "deepseek-chat")
+    ytdlp_sleep_interval = _env_float("YTDLP_SLEEP_INTERVAL", 2.0)
+    ytdlp_max_sleep_interval = max(_env_float("YTDLP_MAX_SLEEP_INTERVAL", 5.0), ytdlp_sleep_interval)
     return Config(
         data_dir=data_dir,
         archive_dir=archive_dir,
@@ -158,6 +173,9 @@ def load_config(env_path: Path | None = None, *, load_dotenv: bool = True) -> Co
         ytdlp_cookies_from_browser=os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip(),
         ytdlp_cookiefile=os.environ.get("YTDLP_COOKIEFILE", "").strip(),
         ytdlp_no_check_certificate=os.environ.get("YTDLP_NO_CHECK_CERTIFICATE", "").strip().lower() in ("1", "true", "yes", "on"),
+        ytdlp_sleep_interval=ytdlp_sleep_interval,
+        ytdlp_max_sleep_interval=ytdlp_max_sleep_interval,
+        ytdlp_sleep_subtitles=_env_float("YTDLP_SLEEP_SUBTITLES", 1.0),
         category_dirs=load_category_dirs(data_dir),
         note_direct_max_chars=_env_int("NOTE_DIRECT_MAX_CHARS", 12000),
         note_chunk_max_chars=_env_int("NOTE_CHUNK_MAX_CHARS", 8000),
