@@ -20,6 +20,8 @@ api = [
     "uvicorn[standard]",
     "pydantic-settings",
     "python-dotenv",
+    "qdrant-client>=1.9",
+    "fastembed>=0.3",
 ]
 test = [
     "pytest>=7",
