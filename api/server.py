@@ -11,10 +11,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Literal, Optional
 
 from dotenv import load_dotenv
 
@@ -30,6 +31,8 @@ from peaktome.pipeline import run_ingest_payload
 from peaktome.storage.db import init_db
 from peaktome.utils import redact_secrets
 
+log = logging.getLogger(__name__)
+
 
 # --------------------------------------------------------------------------
 # 配置
@@ -38,6 +41,9 @@ class APISettings(BaseSettings):
     peaktome_api_key: str = "dev-peaktome-2026"
     peaktome_db_path: str = ""
     peaktome_api_port: int = 8000
+    # 与 .env 字段名逐字对齐
+    qdrant_url: str = "http://127.0.0.1:6333"
+    embedding_model: str = "BAAI/bge-small-zh-v1.5"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -48,6 +54,9 @@ API_KEY: str = _SETTINGS.peaktome_api_key or "dev-peaktome-2026"
 # 复用 peaktome 自身配置加载（读取 PEAKTOME_DATA_DIR / PEAKTOME_DB_PATH / LLM_* / ASR_* 等）
 _CFG = load_config(load_dotenv=False)
 DB_PATH: Path = Path(_SETTINGS.peaktome_db_path or _CFG.db_path).expanduser().resolve()
+
+_VECTOR_STORE: Any = None
+_VECTOR_STORE_INIT_ERROR: Optional[str] = None
 
 
 # --------------------------------------------------------------------------
@@ -71,6 +80,7 @@ class IngestResponse(BaseModel):
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=200)
     top_k: int = Field(default=5, ge=1, le=20)
+    mode: Literal["keyword", "vector", "hybrid"] = "hybrid"
 
 
 class SearchItem(BaseModel):
@@ -83,6 +93,17 @@ class SearchItem(BaseModel):
 
 class SearchResponse(BaseModel):
     items: List[SearchItem]
+    elapsed_ms: int
+
+
+class ReindexRequest(BaseModel):
+    limit: Optional[int] = Field(default=None, ge=1, le=100000)
+
+
+class ReindexResponse(BaseModel):
+    indexed_docs: int
+    indexed_chunks: int
+    skipped: int
     elapsed_ms: int
 
 
@@ -207,13 +228,142 @@ def _search_items(query: str, top_k: int) -> List[SearchItem]:
         conn.close()
 
 
+def _get_vector_store() -> Any:
+    """懒加载 VectorStore；连接/模型失败抛出异常，由上层降级。"""
+    global _VECTOR_STORE, _VECTOR_STORE_INIT_ERROR
+    if _VECTOR_STORE is not None:
+        return _VECTOR_STORE
+    if _VECTOR_STORE_INIT_ERROR:
+        raise ConnectionError(_VECTOR_STORE_INIT_ERROR)
+    try:
+        from peaktome.rag.vector_store import (
+            VectorStore,
+            connect_qdrant,
+            make_fastembed_fn,
+        )
+
+        client = connect_qdrant(_SETTINGS.qdrant_url, timeout=3.0)
+        # 轻量连通性探测
+        client.get_collections()
+        embed_fn, dim = make_fastembed_fn(_SETTINGS.embedding_model)
+        _VECTOR_STORE = VectorStore(
+            client=client,
+            embed_fn=embed_fn,
+            vector_size=dim,
+        )
+        return _VECTOR_STORE
+    except Exception as e:
+        msg = redact_secrets(str(e))
+        _VECTOR_STORE_INIT_ERROR = msg
+        log.warning("Qdrant/embedding unavailable, will degrade to SQLite: %s", msg)
+        raise ConnectionError(msg) from e
+
+
+def _hits_to_search_items(hits: list) -> List[SearchItem]:
+    # 同一视频多 chunk 时保留最高分
+    best: dict[str, SearchItem] = {}
+    for h in hits:
+        vid = f"{h.platform}:{h.platform_id}"
+        item = SearchItem(
+            video_id=vid,
+            title=h.title or "",
+            snippet=(h.text or "")[:200],
+            timestamp=h.publish_time or "",
+            score=round(float(h.score), 4),
+        )
+        prev = best.get(vid)
+        if prev is None or item.score > prev.score:
+            best[vid] = item
+    return sorted(best.values(), key=lambda x: x.score, reverse=True)
+
+
+def _search_vector(query: str, top_k: int) -> List[SearchItem]:
+    store = _get_vector_store()
+    hits = store.search(query, top_k=max(top_k * 3, top_k))
+    return _hits_to_search_items(hits)[:top_k]
+
+
+def _merge_hybrid(keyword_items: List[SearchItem], vector_items: List[SearchItem], top_k: int) -> List[SearchItem]:
+    merged: dict[str, SearchItem] = {}
+    for it in keyword_items:
+        merged[it.video_id] = it
+    for it in vector_items:
+        prev = merged.get(it.video_id)
+        if prev is None:
+            merged[it.video_id] = it
+        else:
+            # 混合：取较高分，保留更长 snippet
+            score = max(prev.score, it.score)
+            snippet = prev.snippet if len(prev.snippet) >= len(it.snippet) else it.snippet
+            merged[it.video_id] = SearchItem(
+                video_id=it.video_id,
+                title=prev.title or it.title,
+                snippet=snippet,
+                timestamp=prev.timestamp or it.timestamp,
+                score=round(score, 4),
+            )
+    return sorted(merged.values(), key=lambda x: x.score, reverse=True)[:top_k]
+
+
+def _search_dispatch(query: str, top_k: int, mode: str) -> List[SearchItem]:
+    mode_norm = (mode or "hybrid").lower()
+    if mode_norm == "keyword":
+        return _search_items(query, top_k)
+
+    vector_items: List[SearchItem] = []
+    vector_ok = False
+    try:
+        vector_items = _search_vector(query, top_k)
+        vector_ok = True
+    except Exception as e:
+        log.warning(
+            "vector search degraded to SQLite keyword: %s",
+            redact_secrets(str(e)),
+        )
+
+    if mode_norm == "vector":
+        if vector_ok:
+            return vector_items
+        return _search_items(query, top_k)
+
+    # hybrid
+    keyword_items = _search_items(query, top_k)
+    if not vector_ok:
+        return keyword_items
+    return _merge_hybrid(keyword_items, vector_items, top_k)
+
+
+def _read_note_text(path: str) -> str:
+    return Path(path).expanduser().read_text(encoding="utf-8")
+
+
+def _reindex_from_db(limit: Optional[int] = None) -> dict[str, int]:
+    from peaktome.rag.vector_store import reindex_items
+
+    store = _get_vector_store()
+    conn = _open_db()
+    try:
+        sql = (
+            "SELECT platform, platform_id, title, note_path, transcript_path, "
+            "publish_time, updated_at FROM items "
+            "WHERE (note_path != '' OR transcript_path != '')"
+        )
+        rows = conn.execute(sql).fetchall()
+        items = [dict(r) for r in rows]
+        if limit is not None:
+            items = items[:limit]
+        return reindex_items(items, store, read_text=_read_note_text)
+    finally:
+        conn.close()
+
+
 # --------------------------------------------------------------------------
 # FastAPI app
 # --------------------------------------------------------------------------
 app = FastAPI(
     title="PeakTome API",
     version="1.0.0",
-    description="PeakTome 本地知识库 HTTP 服务（视频摄入 + 关键词检索）。",
+    description="PeakTome 本地知识库 HTTP 服务（视频摄入 + 关键词/向量检索）。",
 )
 
 
@@ -282,11 +432,33 @@ async def ingest(req: IngestRequest) -> IngestResponse:
 async def search(req: SearchRequest) -> SearchResponse:
     start = time.perf_counter()
     try:
-        items = await run_in_threadpool(_search_items, req.query, req.top_k)
+        items = await run_in_threadpool(_search_dispatch, req.query, req.top_k, req.mode)
     except Exception as e:
         raise HTTPException(status_code=500, detail=redact_secrets(str(e)))
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     return SearchResponse(items=items, elapsed_ms=elapsed_ms)
+
+
+@app.post(
+    "/api/v1/rag/reindex",
+    response_model=ReindexResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+async def rag_reindex(req: ReindexRequest | None = None) -> ReindexResponse:
+    """读取 SQLite items 的笔记/转写，批量写入 Qdrant。"""
+    start = time.perf_counter()
+    body = req or ReindexRequest()
+    try:
+        stats = await run_in_threadpool(_reindex_from_db, body.limit)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=redact_secrets(str(e)))
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    return ReindexResponse(
+        indexed_docs=int(stats.get("indexed_docs", 0)),
+        indexed_chunks=int(stats.get("indexed_chunks", 0)),
+        skipped=int(stats.get("skipped", 0)),
+        elapsed_ms=elapsed_ms,
+    )
 
 
 if __name__ == "__main__":
