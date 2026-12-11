@@ -28,10 +28,11 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: python -m pip install -e ".[test]"
-      - name: Run pytest
-        # Windows 无符号链接权限环境下 test_h12 会按预期跳过（由 test_h12b 提供单元测试覆盖），-ra 如实呈现跳过原因
-        run: python -m pytest -ra
-      - name: Run selftest
-        run: python -m peaktome selftest
+      # 仓库尚未配置 Ruff（无 ruff 依赖 / ruff.toml / [tool.ruff]），故 CI 不跑 ruff check。
       - name: Run secret scan
         run: python scripts/secret_scan.py
+      - name: Run pytest
+        # Windows 无符号链接权限环境下部分路径测试会按预期跳过；-q 对齐本地护栏
+        run: python -m pytest -q
+      - name: Run selftest
+        run: python -m peaktome selftest
