@@ -154,9 +154,63 @@ Cookie、证书这类**结构性配置**改完必须重启 `peaktome watch` 才�
         ▼
 AI 分析：结构化笔记 / 核验时间戳深链接 / MOC 专题整合 / 复习自测
         │
-        ▼
+        ├──────────────────┐
+        ▼                  ▼
+   SQLite（元数据 /        Qdrant（笔记分块向量）
+   asr_status / note_status）
+        │                  │
+        └────────┬─────────┘
+                 ▼
+        关键词 + 向量 RRF 融合 → Rerank 精排 → 溯源问答（/api/v1/ask）
+                 ▼
 Obsidian 知识库（Vault 边界防覆盖写入，手工批注永不被覆盖）
 ```
+
+## RAG 评测摘要
+
+50 条标注查询（语义 / 精确术语 / 时间点 / 无答案）对比 `keyword`、`vector`、`hybrid+rerank`。完整表格与运行元数据见 [docs/eval_report.md](docs/eval_report.md)；本地复现：
+
+```bash
+# 离线：内存 Qdrant + mock 嵌入（CI / 无 daemon）
+python eval/benchmark_rag.py
+
+# 优先：本机 qdrant.exe:6333 真实检索（专用集合 peaktome_eval）
+python eval/benchmark_rag.py --live
+```
+
+| 模式 | Hit@3 | MRR | 含义 |
+|---|---:|---:|---|
+| `keyword` | 0.70 | 0.68 | SQLite 风格关键词打分 |
+| `vector` | 0.62 | 0.50 | Qdrant Top-K 向量召回 |
+| `hybrid+rerank` | **0.72** | 0.64 | RRF 融合后再精排（本报告 mock 嵌入 + Identity；`--embed fastembed` 可换真实交叉编码器） |
+
+> 上表摘自本机 `qdrant.exe:6333` 的 `live-qdrant` 跑数；详见报告头部的运行模式与耗时字段。
+
+## Docker Compose 一键启动
+
+编排 **peaktome-api + qdrant**（保留独立的 `docker-compose.qdrant.yml` 供仅启向量库）：
+
+```bash
+cp .env.example .env   # 填写 PEAKTOME_API_KEY / LLM_* 等；勿把真实 Key 写入镜像
+docker compose up -d --build
+curl http://127.0.0.1:8000/health
+# 检索冒烟（替换 Key）
+curl -s -X POST http://127.0.0.1:8000/api/v1/search \
+  -H "X-API-Key: $PEAKTOME_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"query\":\"RAG\",\"top_k\":3,\"mode\":\"hybrid\"}"
+```
+
+Linux 云服务器同样一条 `docker compose up -d --build`。本机无 Docker Desktop 时，Windows 可继续用官方 `qdrant.exe`（见 `docs/specs/001-qdrant-rag.md`），并用静态单测 / `docker compose config` 校验编排文件。
+
+## 生产级排障与容错设计
+
+| 场景 | 设计 |
+|---|---|
+| Qdrant 短暂不可用 | API 侧冷却后重试（默认约 30s），恢复后**无需重启**即可切回向量检索；冷却期内 keyword 降级保活 |
+| 重索引分块变少 | `reindex` 按 `platform + platform_id` **先删旧分块再写入**，杜绝残留高 `chunk_idx` |
+| 时间戳误判 | `video_timestamp` 优先方括号；跳过日期时间、「时长/duration」、无日期「更新时间 HH:MM:SS」等标签钟点 |
+| 密钥泄漏面 | 日志 / doctor / Checkpoint / SQLite error 字段走 `redact_secrets`；Compose 仅 `.env` 注入，镜像不硬编码 Key |
 
 ## 支持的平台
 
@@ -267,6 +321,7 @@ PeakTome/
 ├── src/peaktome/       # 核心 Python 包
 │   ├── adapters/       # 平台适配器（douyin / youtube / bilibili）
 │   ├── providers/      # AI Provider（openai_compat 等）
+│   ├── rag/            # Qdrant 向量库 + Rerank
 │   ├── transcription/  # 转写（官方字幕 → ASR）+ 内存 SRT Glossary
 │   ├── ai/             # 笔记生成 + 长视频分段汇总 + 时间戳 + MOC
 │   ├── knowledge/      # Obsidian 防覆盖写入 + 只读 Note Validator
@@ -274,9 +329,14 @@ PeakTome/
 │   ├── console.py      # 本地控制台（SSE + 配置白名单 + 维护接口）
 │   ├── doctor.py       # 只读环境诊断
 │   └── models/         # 统一数据模型
+├── api/                # 可选 FastAPI（ingest / search / ask / reindex）
+├── eval/               # 50 条 RAG 评测集 + benchmark_rag.py
+├── Dockerfile          # peaktome-api 镜像
+├── docker-compose.yml  # peaktome-api + qdrant 全栈
+├── docker-compose.qdrant.yml  # 仅 Qdrant（保留）
 ├── browser-extension/  # Chrome / Edge 插件（Manifest V3，未上架，需手动加载）
 ├── tests/              # pytest（Ubuntu + Windows × Python 3.11 / 3.12）
-├── docs/               # 使用指南 / 架构说明 / 发布合规清单
+├── docs/               # 使用指南 / 架构说明 / 评测报告 / 发布合规清单
 └── scripts/            # secret_scan.py 等
 ```
 
