@@ -29,8 +29,20 @@ DEFAULT_REPORT = ROOT / "docs" / "eval_report.md"
 EVAL_COLLECTION = "peaktome_eval"
 RRF_K = 60
 MOCK_DIM = 32
-# 低于该相似度视为未命中，避免无答案查询被噪声向量“硬召回”
-MIN_VECTOR_SCORE = 0.35
+# 与线上 PEAKTOME_MIN_VECTOR_SCORE 对齐（默认 0.55）
+def _default_min_vector_score() -> float:
+    import os
+
+    raw = os.environ.get("PEAKTOME_MIN_VECTOR_SCORE", "0.55")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.55
+
+
+MIN_VECTOR_SCORE = _default_min_vector_score()
+# 粗略 Token 单价（USD / 1K tokens），可用环境变量覆盖；仅用于报告估算
+DEFAULT_USD_PER_1K_TOKENS = 0.00014
 
 # 与语料主题对齐的 mock 嵌入词表（确定性，免下载模型）
 _MOCK_TOPICS = (
@@ -109,6 +121,8 @@ class ModeMetrics:
     retrieve_ms: float
     rerank_ms: float
     llm_ms: float = 0.0
+    ttft_ms: float = 0.0
+    token_cost: float = 0.0
 
 
 def hit_at_k(ranked_ids: list[str], relevant: set[str] | Iterable[str], k: int = 3) -> float:
@@ -139,6 +153,8 @@ def aggregate_mode_metrics(rows: list[ModeMetrics]) -> ModeMetrics:
         retrieve_ms=sum(r.retrieve_ms for r in rows) / n,
         rerank_ms=sum(r.rerank_ms for r in rows) / n,
         llm_ms=sum(r.llm_ms for r in rows) / n,
+        ttft_ms=sum(r.ttft_ms for r in rows) / n,
+        token_cost=sum(r.token_cost for r in rows) / n,
     )
 
 
@@ -358,12 +374,19 @@ def _ensure_corpus_indexed(store: Any, corpus: list[dict[str, Any]]) -> int:
     return total
 
 
-def _vector_search_items(store: Any, query: str, top_k: int) -> list[dict[str, Any]]:
+def _vector_search_items(
+    store: Any,
+    query: str,
+    top_k: int,
+    *,
+    min_score: Optional[float] = None,
+) -> list[dict[str, Any]]:
+    threshold = float(MIN_VECTOR_SCORE if min_score is None else min_score)
     hits = store.search(query, top_k=max(top_k * 3, top_k))
     best: dict[str, dict[str, Any]] = {}
     for h in hits:
         score = float(h.score)
-        if score < MIN_VECTOR_SCORE:
+        if score < threshold:
             continue
         vid = f"{h.platform}:{h.platform_id}"
         item = {
@@ -445,6 +468,9 @@ def render_markdown_report(
     qdrant_url: str,
     notes: str = "",
     indexed_chunks: int = 0,
+    corpus_source: str = "eval_queries synthetic",
+    min_vector_score: float = 0.55,
+    llm_sample: Optional[dict[str, Any]] = None,
 ) -> str:
     lines = [
         "# PeakTome RAG 量化评测报告",
@@ -452,11 +478,13 @@ def render_markdown_report(
         "## 运行元数据",
         "",
         f"- **测试集**：`{dataset_path}`（{query_count} 条查询）",
+        f"- **语料来源**：{corpus_source}",
         f"- **运行模式**：`{run_mode}`",
         f"- **嵌入后端**：`{embed_backend}`",
         f"- **Qdrant**：`{qdrant_url}`（集合 `{EVAL_COLLECTION}`）",
+        f"- **向量置信度阈值**：`PEAKTOME_MIN_VECTOR_SCORE={min_vector_score}`",
         f"- **索引分块数**：{indexed_chunks}",
-        f"- **检索/重排耗时**：下表为各模式在全部查询上的**平均毫秒**（与 LLM 生成耗时拆分；本评测默认不调用 LLM，`LLM ms` 为 0）",
+        "- **耗时拆分**：检索 / 重排 / LLM 生成分开统计；TTFT 为首字延迟（流式优先）",
     ]
     if notes:
         lines.append(f"- **备注**：{notes}")
@@ -465,15 +493,28 @@ def render_markdown_report(
             "",
             "## 模式对比",
             "",
-            "| 模式 | Hit@3 | MRR | 平均检索 ms | 平均重排 ms | 平均 LLM ms |",
-            "|---|---:|---:|---:|---:|---:|",
+            "| 模式 | Hit@3 | MRR | 平均检索 ms | 平均重排 ms | 平均 LLM ms | 平均 TTFT ms | 平均 Token 成本 (USD) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for mode in ("keyword", "vector", "hybrid+rerank"):
         m = comparison[mode]
         lines.append(
             f"| `{mode}` | {m.hit_at_3:.4f} | {m.mrr:.4f} | {m.retrieve_ms:.2f} | "
-            f"{m.rerank_ms:.2f} | {m.llm_ms:.2f} |"
+            f"{m.rerank_ms:.2f} | {m.llm_ms:.2f} | {m.ttft_ms:.2f} | {m.token_cost:.6f} |"
+        )
+    if llm_sample:
+        lines.extend(
+            [
+                "",
+                "## LLM 小样本（流式 TTFT）",
+                "",
+                f"- **样本数**：{llm_sample.get('n', 0)}",
+                f"- **语料标注**：{llm_sample.get('corpus_source', corpus_source)}",
+                f"- **平均 TTFT**：{float(llm_sample.get('avg_ttft_ms', 0.0)):.2f} ms",
+                f"- **平均总 Token**：{float(llm_sample.get('avg_total_tokens', 0.0)):.1f}",
+                f"- **平均单次 Token 成本**：${float(llm_sample.get('avg_token_cost', 0.0)):.6f}",
+            ]
         )
     lines.extend(
         [
@@ -483,11 +524,164 @@ def render_markdown_report(
             "- **Hit@3**：相关文档是否出现在 Top-3；`no_answer` 类在空召回时记命中。",
             "- **MRR**：第一个相关结果位次的倒数平均。",
             "- **hybrid+rerank**：关键词 + 向量 RRF 融合后再 Rerank；重排耗时单独统计。",
+            "- **TTFT / Token 成本**：仅在启用 `--llm-sample` 时填入 hybrid+rerank 行；keyword/vector 为 0。",
             "- 本报告由 `python eval/benchmark_rag.py` 生成，指标来自真实检索打分逻辑，非手写死表。",
             "",
         ]
     )
     return "\n".join(lines)
+
+
+def _usd_per_1k_tokens() -> float:
+    import os
+
+    raw = os.environ.get("PEAKTOME_USD_PER_1K_TOKENS", str(DEFAULT_USD_PER_1K_TOKENS))
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_USD_PER_1K_TOKENS
+
+
+def measure_llm_stream(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.2,
+) -> dict[str, Any]:
+    """流式测 TTFT + token；失败时回退非流式（ttft≈总耗时）。不打印密钥。"""
+    from openai import OpenAI
+
+    from peaktome.config import load_config
+
+    cfg = load_config(load_dotenv=True)
+    if not cfg.llm_api_key:
+        raise RuntimeError("LLM_API_KEY missing; cannot run --llm-sample")
+    client = OpenAI(
+        api_key=cfg.llm_api_key,
+        base_url=cfg.llm_base_url,
+        timeout=120.0,
+        max_retries=0,
+    )
+    model = cfg.llm_model
+    t0 = time.perf_counter()
+    ttft_ms: Optional[float] = None
+    parts: list[str] = []
+    prompt_tokens = 0
+    completion_tokens = 0
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        for event in stream:
+            usage = getattr(event, "usage", None)
+            if usage is not None:
+                prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+            choices = getattr(event, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            content = getattr(delta, "content", None) if delta is not None else None
+            if content:
+                if ttft_ms is None:
+                    ttft_ms = (time.perf_counter() - t0) * 1000.0
+                parts.append(content)
+    except Exception:
+        # 部分兼容网关不支持 stream_options / stream
+        resp = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+        )
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        ttft_ms = elapsed
+        msg = resp.choices[0].message.content if resp.choices else ""
+        parts = [msg or ""]
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if ttft_ms is None:
+        ttft_ms = elapsed_ms
+    total_tokens = prompt_tokens + completion_tokens
+    if total_tokens <= 0:
+        # 无 usage 时按字符粗估
+        blob = "".join(parts)
+        total_tokens = max(1, len(blob) // 2)
+        completion_tokens = total_tokens
+    token_cost = (total_tokens / 1000.0) * _usd_per_1k_tokens()
+    return {
+        "ttft_ms": float(ttft_ms),
+        "llm_ms": float(elapsed_ms),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "token_cost": float(token_cost),
+        "answer": "".join(parts).strip(),
+    }
+
+
+def run_llm_sample(
+    corpus: list[dict[str, Any]],
+    store: Any,
+    queries: list[dict[str, Any]],
+    reranker: Any,
+    *,
+    n: int = 3,
+    top_k: int = 3,
+) -> dict[str, Any]:
+    """抽取有答案查询做 hybrid+rerank 上下文 + 流式 LLM。"""
+    picked = [q for q in queries if q.get("relevant_ids")][: max(0, n)]
+    rows = []
+    for q in picked:
+        qtext = str(q["query"])
+        hy_items, ret_ms, rr_ms = hybrid_rerank_search(
+            corpus, store, qtext, top_k=top_k, reranker=reranker
+        )
+        ctx = "\n\n".join(
+            f"[{i + 1}] ({it['video_id']}) {it.get('snippet') or ''}"
+            for i, it in enumerate(hy_items)
+        ) or "（无检索片段）"
+        messages = [
+            {
+                "role": "system",
+                "content": "你是 PeakTome 知识库助手。仅依据引用片段简洁回答；证据不足请说明。",
+            },
+            {"role": "user", "content": f"问题：{qtext}\n\n引用片段：\n{ctx}"},
+        ]
+        stats = measure_llm_stream(messages)
+        rows.append(
+            {
+                "query_id": q.get("id"),
+                "retrieve_ms": ret_ms,
+                "rerank_ms": rr_ms,
+                **stats,
+            }
+        )
+    if not rows:
+        return {
+            "n": 0,
+            "avg_ttft_ms": 0.0,
+            "avg_token_cost": 0.0,
+            "avg_total_tokens": 0.0,
+            "avg_llm_ms": 0.0,
+            "rows": [],
+        }
+    n_rows = len(rows)
+    return {
+        "n": n_rows,
+        "avg_ttft_ms": sum(r["ttft_ms"] for r in rows) / n_rows,
+        "avg_token_cost": sum(r["token_cost"] for r in rows) / n_rows,
+        "avg_total_tokens": sum(r["total_tokens"] for r in rows) / n_rows,
+        "avg_llm_ms": sum(r["llm_ms"] for r in rows) / n_rows,
+        "corpus_source": "eval_queries synthetic (labeled)",
+        "rows": rows,
+    }
 
 
 def run_benchmark(
@@ -498,6 +692,7 @@ def run_benchmark(
     queries_path: Path | None = None,
     report_path: Path | None = None,
     top_k: int = 3,
+    llm_sample_n: int = 0,
 ) -> dict[str, Any]:
     data = load_eval_data(queries_path)
     corpus = list(data["corpus"])
@@ -506,8 +701,9 @@ def run_benchmark(
     client, resolved_url = _make_client(live, qdrant_url)
     store = _build_vector_store(client, embed_fn, dim)
     indexed_chunks = _ensure_corpus_indexed(store, corpus)
-    # mock 嵌入语料为中文短句时，英文 cross-encoder 易扰动 RRF 序；fastembed 路径才启用真实精排
+    # mock 嵌入语料为中文短句时，英文 cross-encoder 易扰动 RRF 序；fastembed 路径启用真实精排
     reranker = _get_reranker(prefer_identity=(embed_name == "mock"))
+    corpus_source = "eval_queries synthetic (labeled; collection peaktome_eval)"
 
     mode_rows: dict[str, list[ModeMetrics]] = {
         "keyword": [],
@@ -561,8 +757,32 @@ def run_benchmark(
             )
         )
 
+    llm_sample_meta: Optional[dict[str, Any]] = None
+    if llm_sample_n > 0:
+        llm_sample_meta = run_llm_sample(
+            corpus, store, queries, reranker, n=llm_sample_n, top_k=top_k
+        )
+        # 把小样本均值摊到 hybrid+rerank 聚合行的 TTFT / token / llm 字段
+        if mode_rows["hybrid+rerank"] and llm_sample_meta.get("n"):
+            # 仅覆盖聚合展示：在 aggregate 后再写回
+            pass
+
     comparison = {mode: aggregate_mode_metrics(rows) for mode, rows in mode_rows.items()}
+    if llm_sample_meta and llm_sample_meta.get("n"):
+        hy = comparison["hybrid+rerank"]
+        comparison["hybrid+rerank"] = ModeMetrics(
+            hit_at_3=hy.hit_at_3,
+            mrr=hy.mrr,
+            retrieve_ms=hy.retrieve_ms,
+            rerank_ms=hy.rerank_ms,
+            llm_ms=float(llm_sample_meta["avg_llm_ms"]),
+            ttft_ms=float(llm_sample_meta["avg_ttft_ms"]),
+            token_cost=float(llm_sample_meta["avg_token_cost"]),
+        )
+
     run_mode = "live-qdrant" if live else "offline-memory"
+    if embed_name == "fastembed":
+        run_mode = f"{run_mode}+fastembed"
     rel_dataset = "eval/eval_queries.json"
     md = render_markdown_report(
         comparison,
@@ -573,6 +793,9 @@ def run_benchmark(
         qdrant_url=resolved_url,
         notes="评测语料写入专用集合 peaktome_eval；不修改用户生产集合 peaktome_notes。",
         indexed_chunks=indexed_chunks,
+        corpus_source=corpus_source,
+        min_vector_score=MIN_VECTOR_SCORE,
+        llm_sample=llm_sample_meta,
     )
     out = Path(report_path or DEFAULT_REPORT)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -584,6 +807,9 @@ def run_benchmark(
         "embed_backend": embed_name,
         "qdrant_url": resolved_url,
         "indexed_chunks": indexed_chunks,
+        "corpus_source": corpus_source,
+        "min_vector_score": MIN_VECTOR_SCORE,
+        "llm_sample": llm_sample_meta,
         "report_path": str(out),
         "modes": {
             mode: asdict(metrics) for mode, metrics in comparison.items()
@@ -610,6 +836,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="嵌入后端：mock（默认离线）或 fastembed",
     )
     parser.add_argument(
+        "--llm-sample",
+        type=int,
+        default=0,
+        help="对前 N 条有答案查询跑流式 LLM，统计 TTFT 与 Token 成本",
+    )
+    parser.add_argument(
         "--report",
         default=str(DEFAULT_REPORT),
         help="Markdown 报告输出路径",
@@ -624,6 +856,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             qdrant_url=args.qdrant_url,
             report_path=Path(args.report),
             top_k=int(args.top_k),
+            llm_sample_n=int(args.llm_sample),
         )
     except Exception as e:
         print(f"[benchmark] failed: {e}", file=sys.stderr)

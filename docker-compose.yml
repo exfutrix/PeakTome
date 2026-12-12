@@ -11,13 +11,17 @@ services:
     volumes:
       - peaktome_qdrant_data:/qdrant/storage
     restart: unless-stopped
-    # 官方镜像未必含 curl；用进程存活作为健康信号，API 侧另有 /health
+    # 官方镜像通常含 bash；用 /dev/tcp 探测 6333（readyz 等价存活）
     healthcheck:
-      test: ["CMD-SHELL", "exit 0"]
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'",
+        ]
       interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
 
   peaktome-api:
     build:
@@ -32,6 +36,7 @@ services:
       QDRANT_URL: http://qdrant:6333
       PEAKTOME_API_KEY: ${PEAKTOME_API_KEY:-dev-peaktome-2026}
       PEAKTOME_API_PORT: ${PEAKTOME_API_PORT:-8000}
+      PEAKTOME_MIN_VECTOR_SCORE: ${PEAKTOME_MIN_VECTOR_SCORE:-0.55}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-zh-v1.5}
       # 数据目录挂载后，SQLite 落在卷内
       PEAKTOME_DATA_DIR: /data
