@@ -1,6 +1,10 @@
 import sys
 from pathlib import Path
 
-SRC = Path(__file__).resolve().parent.parent / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+# 根目录：供 `import api.server`；src：供 `import peaktome`
+for p in (ROOT, SRC):
+    s = str(p)
+    if s not in sys.path:
+        sys.path.insert(0, s)

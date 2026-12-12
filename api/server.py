@@ -56,7 +56,13 @@ _CFG = load_config(load_dotenv=False)
 DB_PATH: Path = Path(_SETTINGS.peaktome_db_path or _CFG.db_path).expanduser().resolve()
 
 _VECTOR_STORE: Any = None
+# 兼容旧测试清零；不再用作永久锁死
 _VECTOR_STORE_INIT_ERROR: Optional[str] = None
+_VECTOR_STORE_FAIL_UNTIL: float = 0.0
+_VECTOR_STORE_COOLDOWN_SEC: float = 30.0
+_RERANKER: Any = None
+_ASK_LLM: Any = None
+_RRF_K: int = 60
 
 
 # --------------------------------------------------------------------------
@@ -89,6 +95,8 @@ class SearchItem(BaseModel):
     snippet: str
     timestamp: str
     score: float
+    note_path: str = ""
+    video_timestamp: Optional[str] = None
 
 
 class SearchResponse(BaseModel):
@@ -104,6 +112,26 @@ class ReindexResponse(BaseModel):
     indexed_docs: int
     indexed_chunks: int
     skipped: int
+    elapsed_ms: int
+
+
+class AskRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=500)
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class Citation(BaseModel):
+    video_id: str
+    title: str
+    note_path: str
+    video_timestamp: Optional[str] = None
+    snippet: str
+    score: float
+
+
+class AskResponse(BaseModel):
+    answer: str
+    citations: List[Citation]
     elapsed_ms: int
 
 
@@ -221,6 +249,8 @@ def _search_items(query: str, top_k: int) -> List[SearchItem]:
                     snippet=_snippet(d, query),
                     timestamp=d["publish_time"] or d["updated_at"] or "",
                     score=round(s, 4),
+                    note_path=d.get("note_path") or "",
+                    video_timestamp=None,
                 )
             )
         return out
@@ -228,35 +258,68 @@ def _search_items(query: str, top_k: int) -> List[SearchItem]:
         conn.close()
 
 
+def _connect_vector_store() -> Any:
+    """创建并探测 VectorStore（可被测试替换）。"""
+    from peaktome.rag.vector_store import (
+        VectorStore,
+        connect_qdrant,
+        make_fastembed_fn,
+    )
+
+    client = connect_qdrant(_SETTINGS.qdrant_url, timeout=3.0)
+    client.get_collections()
+    embed_fn, dim = make_fastembed_fn(_SETTINGS.embedding_model)
+    return VectorStore(
+        client=client,
+        embed_fn=embed_fn,
+        vector_size=dim,
+    )
+
+
 def _get_vector_store() -> Any:
-    """懒加载 VectorStore；连接/模型失败抛出异常，由上层降级。"""
-    global _VECTOR_STORE, _VECTOR_STORE_INIT_ERROR
+    """懒加载 VectorStore；失败后带冷却重试，恢复后无需重启服务。"""
+    global _VECTOR_STORE, _VECTOR_STORE_INIT_ERROR, _VECTOR_STORE_FAIL_UNTIL
     if _VECTOR_STORE is not None:
         return _VECTOR_STORE
-    if _VECTOR_STORE_INIT_ERROR:
-        raise ConnectionError(_VECTOR_STORE_INIT_ERROR)
+    now = time.monotonic()
+    if now < (_VECTOR_STORE_FAIL_UNTIL or 0.0):
+        msg = _VECTOR_STORE_INIT_ERROR or "qdrant cooling down"
+        raise ConnectionError(msg)
     try:
-        from peaktome.rag.vector_store import (
-            VectorStore,
-            connect_qdrant,
-            make_fastembed_fn,
-        )
-
-        client = connect_qdrant(_SETTINGS.qdrant_url, timeout=3.0)
-        # 轻量连通性探测
-        client.get_collections()
-        embed_fn, dim = make_fastembed_fn(_SETTINGS.embedding_model)
-        _VECTOR_STORE = VectorStore(
-            client=client,
-            embed_fn=embed_fn,
-            vector_size=dim,
-        )
+        _VECTOR_STORE = _connect_vector_store()
+        _VECTOR_STORE_INIT_ERROR = None
+        _VECTOR_STORE_FAIL_UNTIL = 0.0
         return _VECTOR_STORE
     except Exception as e:
         msg = redact_secrets(str(e))
         _VECTOR_STORE_INIT_ERROR = msg
+        _VECTOR_STORE_FAIL_UNTIL = time.monotonic() + float(_VECTOR_STORE_COOLDOWN_SEC)
         log.warning("Qdrant/embedding unavailable, will degrade to SQLite: %s", msg)
         raise ConnectionError(msg) from e
+
+
+def _get_reranker() -> Any:
+    global _RERANKER
+    if _RERANKER is None:
+        from peaktome.rag.rerank import make_reranker
+
+        _RERANKER = make_reranker()
+    return _RERANKER
+
+
+def _get_ask_llm() -> Any:
+    global _ASK_LLM
+    if _ASK_LLM is None:
+        from peaktome.providers import get_provider
+
+        _ASK_LLM = get_provider(
+            _CFG.ai_provider,
+            base_url=_CFG.llm_base_url,
+            api_key=_CFG.llm_api_key,
+            model=_CFG.llm_model,
+            moc_model=_CFG.moc_llm_model,
+        )
+    return _ASK_LLM
 
 
 def _hits_to_search_items(hits: list) -> List[SearchItem]:
@@ -270,6 +333,8 @@ def _hits_to_search_items(hits: list) -> List[SearchItem]:
             snippet=(h.text or "")[:200],
             timestamp=h.publish_time or "",
             score=round(float(h.score), 4),
+            note_path=getattr(h, "note_path", "") or "",
+            video_timestamp=getattr(h, "video_timestamp", None),
         )
         prev = best.get(vid)
         if prev is None or item.score > prev.score:
@@ -283,26 +348,52 @@ def _search_vector(query: str, top_k: int) -> List[SearchItem]:
     return _hits_to_search_items(hits)[:top_k]
 
 
-def _merge_hybrid(keyword_items: List[SearchItem], vector_items: List[SearchItem], top_k: int) -> List[SearchItem]:
-    merged: dict[str, SearchItem] = {}
-    for it in keyword_items:
-        merged[it.video_id] = it
-    for it in vector_items:
-        prev = merged.get(it.video_id)
-        if prev is None:
-            merged[it.video_id] = it
-        else:
-            # 混合：取较高分，保留更长 snippet
-            score = max(prev.score, it.score)
-            snippet = prev.snippet if len(prev.snippet) >= len(it.snippet) else it.snippet
-            merged[it.video_id] = SearchItem(
-                video_id=it.video_id,
-                title=prev.title or it.title,
-                snippet=snippet,
-                timestamp=prev.timestamp or it.timestamp,
-                score=round(score, 4),
+def _merge_hybrid(
+    keyword_items: List[SearchItem],
+    vector_items: List[SearchItem],
+    top_k: int,
+    *,
+    rrf_k: int = _RRF_K,
+) -> List[SearchItem]:
+    """Reciprocal Rank Fusion：按排名融合，避免关键词 1.0 压制向量分。"""
+    scores: dict[str, float] = {}
+    meta: dict[str, SearchItem] = {}
+
+    def _accumulate(items: List[SearchItem]) -> None:
+        for rank, it in enumerate(items):
+            scores[it.video_id] = scores.get(it.video_id, 0.0) + 1.0 / (rrf_k + rank + 1)
+            prev = meta.get(it.video_id)
+            if prev is None:
+                meta[it.video_id] = it
+            else:
+                snippet = prev.snippet if len(prev.snippet) >= len(it.snippet) else it.snippet
+                meta[it.video_id] = SearchItem(
+                    video_id=it.video_id,
+                    title=prev.title or it.title,
+                    snippet=snippet,
+                    timestamp=prev.timestamp or it.timestamp,
+                    score=0.0,
+                    note_path=prev.note_path or it.note_path,
+                    video_timestamp=prev.video_timestamp or it.video_timestamp,
+                )
+
+    _accumulate(keyword_items)
+    _accumulate(vector_items)
+    merged = []
+    for vid, sc in scores.items():
+        base = meta[vid]
+        merged.append(
+            SearchItem(
+                video_id=base.video_id,
+                title=base.title,
+                snippet=base.snippet,
+                timestamp=base.timestamp,
+                score=round(sc, 6),
+                note_path=base.note_path,
+                video_timestamp=base.video_timestamp,
             )
-    return sorted(merged.values(), key=lambda x: x.score, reverse=True)[:top_k]
+        )
+    return sorted(merged, key=lambda x: x.score, reverse=True)[:top_k]
 
 
 def _search_dispatch(query: str, top_k: int, mode: str) -> List[SearchItem]:
@@ -355,6 +446,97 @@ def _reindex_from_db(limit: Optional[int] = None) -> dict[str, int]:
         return reindex_items(items, store, read_text=_read_note_text)
     finally:
         conn.close()
+
+
+def _retrieve_chunks_for_ask(query: str, top_k: int) -> list:
+    """hybrid 召回原始 chunk，再经 Rerank 精排。"""
+    store = None
+    vector_hits: list = []
+    try:
+        store = _get_vector_store()
+        vector_hits = list(store.search(query, top_k=max(top_k * 4, top_k)))
+    except Exception as e:
+        log.warning("ask vector recall degraded: %s", redact_secrets(str(e)))
+
+    # 无向量时用关键词结果拼伪 chunk
+    if not vector_hits:
+        kw_items = _search_items(query, top_k)
+        return [
+            type(
+                "Hit",
+                (),
+                {
+                    "platform": it.video_id.split(":", 1)[0] if ":" in it.video_id else "",
+                    "platform_id": it.video_id.split(":", 1)[1] if ":" in it.video_id else it.video_id,
+                    "text": it.snippet,
+                    "score": it.score,
+                    "title": it.title,
+                    "note_path": it.note_path,
+                    "video_timestamp": it.video_timestamp,
+                },
+            )()
+            for it in kw_items
+        ]
+
+    reranker = _get_reranker()
+    texts = [getattr(h, "text", "") or "" for h in vector_hits]
+    ranked = reranker.rerank(query, texts, top_k=top_k)
+    out = []
+    for idx, score in ranked:
+        if idx < 0 or idx >= len(vector_hits):
+            continue
+        h = vector_hits[idx]
+        # 用重排分覆盖召回分
+        try:
+            from dataclasses import replace
+
+            out.append(replace(h, score=float(score)))
+        except Exception:
+            h.score = float(score)  # type: ignore[attr-defined]
+            out.append(h)
+    return out
+
+
+def _ask_with_llm(query: str, chunks: list) -> tuple[str, List[Citation]]:
+    citations: List[Citation] = []
+    context_parts: list[str] = []
+    for i, h in enumerate(chunks):
+        vid = f"{getattr(h, 'platform', '')}:{getattr(h, 'platform_id', '')}"
+        snippet = (getattr(h, "text", "") or "")[:300]
+        note_path = getattr(h, "note_path", "") or ""
+        vts = getattr(h, "video_timestamp", None)
+        citations.append(
+            Citation(
+                video_id=vid,
+                title=getattr(h, "title", "") or "",
+                note_path=note_path,
+                video_timestamp=vts,
+                snippet=snippet,
+                score=round(float(getattr(h, "score", 0.0) or 0.0), 4),
+            )
+        )
+        ts_label = vts or "未知时间点"
+        context_parts.append(f"[{i + 1}] ({vid} @ {ts_label}) {snippet}")
+
+    context = "\n\n".join(context_parts) if context_parts else "（无检索片段）"
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是 PeakTome 知识库助手。仅依据给定引用片段回答用户问题；"
+                "若证据不足请明确说明。回答使用中文，简洁准确。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"问题：{query}\n\n引用片段：\n{context}",
+        },
+    ]
+    llm = _get_ask_llm()
+    answer = (llm.chat(messages, temperature=0.2) or "").strip()
+    if not answer:
+        answer = "未能根据现有笔记生成回答。"
+    return answer, citations
 
 
 # --------------------------------------------------------------------------
@@ -459,6 +641,27 @@ async def rag_reindex(req: ReindexRequest | None = None) -> ReindexResponse:
         skipped=int(stats.get("skipped", 0)),
         elapsed_ms=elapsed_ms,
     )
+
+
+def _run_ask(query: str, top_k: int) -> AskResponse:
+    start = time.perf_counter()
+    chunks = _retrieve_chunks_for_ask(query, top_k)
+    answer, citations = _ask_with_llm(query, chunks)
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    return AskResponse(answer=answer, citations=citations, elapsed_ms=elapsed_ms)
+
+
+@app.post(
+    "/api/v1/ask",
+    response_model=AskResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+async def ask(req: AskRequest) -> AskResponse:
+    """hybrid 召回 + Rerank 精排 + LLM 溯源问答。"""
+    try:
+        return await run_in_threadpool(_run_ask, req.query, req.top_k)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=redact_secrets(str(e)))
 
 
 if __name__ == "__main__":

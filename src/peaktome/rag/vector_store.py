@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
@@ -24,6 +25,11 @@ DEFAULT_OVERLAP = 50
 DEFAULT_BGE_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_BGE_DIM = 512
 
+# 视频内时间点：[02:15] / 02:15 / 00:02:15（取正文首次命中）
+_VIDEO_TS_RE = re.compile(
+    r"(?:\[(?P<br>(?:\d{1,2}:)?\d{1,2}:\d{2})\]|(?<!\d)(?P<raw>(?:\d{1,2}:)?\d{1,2}:\d{2})(?!\d))"
+)
+
 
 @dataclass(frozen=True)
 class ChunkHit:
@@ -35,6 +41,17 @@ class ChunkHit:
     title: str = ""
     note_path: str = ""
     publish_time: str = ""
+    video_timestamp: Optional[str] = None
+
+
+def extract_video_timestamp(text: str) -> Optional[str]:
+    """从笔记/字幕正文提取视频内时间点；无命中返回 None（勿用发布时间冒充）。"""
+    if not text:
+        return None
+    m = _VIDEO_TS_RE.search(text)
+    if not m:
+        return None
+    return m.group("br") or m.group("raw")
 
 
 def chunk_text(text: str, window: int = DEFAULT_WINDOW, overlap: int = DEFAULT_OVERLAP) -> list[str]:
@@ -121,6 +138,24 @@ class VectorStore:
         info = self._client.get_collection(self.collection_name)
         return int(getattr(info, "points_count", 0) or 0)
 
+    def delete_document(self, platform: str, platform_id: str) -> None:
+        """按 platform + platform_id 删除该文档全部旧分块。"""
+        from qdrant_client.http import models as qm
+
+        if not platform or not platform_id:
+            return
+        self._client.delete(
+            collection_name=self.collection_name,
+            points_selector=qm.FilterSelector(
+                filter=qm.Filter(
+                    must=[
+                        qm.FieldCondition(key="platform", match=qm.MatchValue(value=platform)),
+                        qm.FieldCondition(key="platform_id", match=qm.MatchValue(value=platform_id)),
+                    ]
+                )
+            ),
+        )
+
     def upsert_document(
         self,
         *,
@@ -129,11 +164,13 @@ class VectorStore:
         text: str,
         metadata: Optional[dict[str, Any]] = None,
     ) -> int:
-        """分块嵌入并幂等写入；返回 chunk 数。"""
+        """先清旧分块再写入；返回新 chunk 数。"""
         from qdrant_client.http import models as qm
 
         meta = dict(metadata or {})
         chunks = chunk_text(text, window=self.window, overlap=self.overlap)
+        # 分块变少时必须先删旧点，否则残留高 chunk_idx
+        self.delete_document(platform, platform_id)
         if not chunks:
             return 0
         vectors = self._embed(chunks)
@@ -149,6 +186,7 @@ class VectorStore:
                 "title": str(meta.get("title") or ""),
                 "note_path": str(meta.get("note_path") or ""),
                 "publish_time": str(meta.get("publish_time") or ""),
+                "video_timestamp": extract_video_timestamp(chunk),
             }
             points.append(
                 qm.PointStruct(
@@ -185,6 +223,11 @@ class VectorStore:
         for p in points:
             payload = getattr(p, "payload", None) or {}
             score = float(getattr(p, "score", 0.0) or 0.0)
+            raw_ts = payload.get("video_timestamp", None)
+            if raw_ts is None or raw_ts == "":
+                video_ts: Optional[str] = None
+            else:
+                video_ts = str(raw_ts)
             hits.append(
                 ChunkHit(
                     platform=str(payload.get("platform") or ""),
@@ -195,6 +238,7 @@ class VectorStore:
                     title=str(payload.get("title") or ""),
                     note_path=str(payload.get("note_path") or ""),
                     publish_time=str(payload.get("publish_time") or ""),
+                    video_timestamp=video_ts,
                 )
             )
         return hits
