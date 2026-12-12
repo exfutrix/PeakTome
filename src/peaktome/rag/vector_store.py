@@ -25,7 +25,7 @@ DEFAULT_OVERLAP = 50
 DEFAULT_BGE_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_BGE_DIM = 512
 
-# 优先方括号视频内时间点；裸时间点需避开日期时间与「时长/duration」描述
+# 优先方括号视频内时间点；裸时间点需避开日期时间、「时长/duration」与无日期钟点标签
 _BRACKET_TS_RE = re.compile(r"\[(?P<br>(?:\d{1,2}:)?\d{1,2}:\d{2})\]")
 _BARE_TS_RE = re.compile(r"(?<!\d)(?P<raw>(?:\d{1,2}:)?\d{1,2}:\d{2})(?!\d)")
 _DATETIME_RE = re.compile(
@@ -34,6 +34,11 @@ _DATETIME_RE = re.compile(
 _DURATION_RE = re.compile(
     r"(?:时长|duration)\s*[：:]?\s*(?:\d{1,2}:)?\d{1,2}:\d{2}",
     re.IGNORECASE,
+)
+# 「更新时间 10:00:00」等无日期钟点，不得当成视频内时间点
+_LABELED_CLOCK_RE = re.compile(
+    r"(?:更新时间|发布时间|修改时间|创建时间|更新于|发布于|修改于)"
+    r"\s*[：:]?\s*(?:\d{1,2}:)?\d{1,2}:\d{2}(?::\d{2})?"
 )
 
 
@@ -53,17 +58,19 @@ class ChunkHit:
 def extract_video_timestamp(text: str) -> Optional[str]:
     """从当前分块/命中片段提取视频内时间点。
 
-    优先方括号标记；跳过 YYYY-MM-DD HH:MM(:SS) / YYYY/MM/DD HH:MM 与
-    「时长/duration」描述；无有效视频时间点返回 None。
+    优先方括号标记（同一分块多个时取最后一个，适配重叠窗口）；
+    跳过日期时间、「时长/duration」、无日期的「更新时间 HH:MM:SS」等标签钟点；
+    无有效视频时间点返回 None。
     """
     if not text:
         return None
-    m = _BRACKET_TS_RE.search(text)
-    if m:
-        return m.group("br")
-    # 遮罩日期时间与时长描述后再找裸 MM:SS / HH:MM:SS
+    brackets = list(_BRACKET_TS_RE.finditer(text))
+    if brackets:
+        return brackets[-1].group("br")
+    # 遮罩伪时间后再找裸 MM:SS / HH:MM:SS
     masked = _DATETIME_RE.sub(" ", text)
     masked = _DURATION_RE.sub(" ", masked)
+    masked = _LABELED_CLOCK_RE.sub(" ", masked)
     m = _BARE_TS_RE.search(masked)
     if not m:
         return None

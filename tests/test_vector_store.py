@@ -78,6 +78,19 @@ def test_extract_video_timestamp_skips_slash_datetime():
     assert extract_video_timestamp(text) is None
 
 
+def test_extract_video_timestamp_skips_labeled_clock_without_date():
+    """无日期的「更新时间 10:00:00」不得当成视频内时间点。"""
+    assert extract_video_timestamp("更新时间 10:00:00") is None
+    assert extract_video_timestamp("发布时间：10:00:00，尚无正文时间戳") is None
+    assert extract_video_timestamp("修改时间 10:00 摘要") is None
+
+
+def test_extract_video_timestamp_prefers_last_bracket_in_chunk():
+    """同一分块多个方括号时取最后一个（重叠窗口常把上一段标记带在开头）。"""
+    text = "上一段收尾 [01:00]\n本段核心观点 [06:38] 需要个性化方案"
+    assert extract_video_timestamp(text) == "06:38"
+
+
 def test_upsert_idempotent_by_platform_id_and_chunk_idx(store: VectorStore):
     text = "RAG 检索增强生成。" * 20
     n1 = store.upsert_document(
