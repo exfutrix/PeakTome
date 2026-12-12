@@ -29,8 +29,18 @@ def test_aggregate_mode_metrics_averages():
     from eval.benchmark_rag import ModeMetrics, aggregate_mode_metrics
 
     rows = [
-        ModeMetrics(hit_at_3=1.0, mrr=1.0, retrieve_ms=10.0, rerank_ms=2.0, llm_ms=0.0),
-        ModeMetrics(hit_at_3=0.0, mrr=0.5, retrieve_ms=30.0, rerank_ms=4.0, llm_ms=100.0),
+        ModeMetrics(
+            hit_at_3=1.0, mrr=1.0, retrieve_ms=10.0, rerank_ms=2.0, llm_ms=0.0, ttft_ms=0.0, token_cost=0.0
+        ),
+        ModeMetrics(
+            hit_at_3=0.0,
+            mrr=0.5,
+            retrieve_ms=30.0,
+            rerank_ms=4.0,
+            llm_ms=100.0,
+            ttft_ms=40.0,
+            token_cost=0.002,
+        ),
     ]
     agg = aggregate_mode_metrics(rows)
     assert agg.hit_at_3 == pytest.approx(0.5)
@@ -38,6 +48,8 @@ def test_aggregate_mode_metrics_averages():
     assert agg.retrieve_ms == pytest.approx(20.0)
     assert agg.rerank_ms == pytest.approx(3.0)
     assert agg.llm_ms == pytest.approx(50.0)
+    assert agg.ttft_ms == pytest.approx(20.0)
+    assert agg.token_cost == pytest.approx(0.001)
 
 
 def test_render_markdown_report_contains_header_and_table():
@@ -47,7 +59,13 @@ def test_render_markdown_report_contains_header_and_table():
         "keyword": ModeMetrics(hit_at_3=0.4, mrr=0.35, retrieve_ms=1.2, rerank_ms=0.0, llm_ms=0.0),
         "vector": ModeMetrics(hit_at_3=0.6, mrr=0.55, retrieve_ms=5.0, rerank_ms=0.0, llm_ms=0.0),
         "hybrid+rerank": ModeMetrics(
-            hit_at_3=0.8, mrr=0.72, retrieve_ms=6.0, rerank_ms=3.5, llm_ms=0.0
+            hit_at_3=0.8,
+            mrr=0.72,
+            retrieve_ms=6.0,
+            rerank_ms=3.5,
+            llm_ms=120.0,
+            ttft_ms=45.0,
+            token_cost=0.0012,
         ),
     }
     md = render_markdown_report(
@@ -58,6 +76,13 @@ def test_render_markdown_report_contains_header_and_table():
         embed_backend="mock",
         qdrant_url=":memory:",
         notes="unit-test fixture",
+        llm_sample={
+            "n": 3,
+            "avg_ttft_ms": 45.0,
+            "avg_token_cost": 0.0012,
+            "avg_total_tokens": 320,
+            "corpus_source": "eval_queries synthetic",
+        },
     )
     assert "eval/eval_queries.json" in md
     assert "offline-memory" in md
@@ -66,6 +91,8 @@ def test_render_markdown_report_contains_header_and_table():
     assert "hybrid+rerank" in md
     assert "检索" in md or "retrieve" in md.lower()
     assert "重排" in md or "rerank" in md.lower()
+    assert "TTFT" in md
+    assert "Token" in md or "token" in md
     # 禁止看起来像写死假表却不标注来源
     assert "运行模式" in md or "run_mode" in md.lower() or "模式" in md
 
@@ -115,4 +142,11 @@ def test_docker_compose_and_dockerfile_static_guards():
     from eval.docker_guards import validate_deploy_files
 
     issues = validate_deploy_files(ROOT)
+    assert issues == [], issues
+
+
+def test_docker_compose_qdrant_healthcheck_not_fake_exit_zero():
+    from eval.docker_guards import qdrant_healthcheck_issues
+
+    issues = qdrant_healthcheck_issues(ROOT / "docker-compose.yml")
     assert issues == [], issues

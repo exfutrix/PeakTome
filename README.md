@@ -174,17 +174,17 @@ Obsidian 知识库（Vault 边界防覆盖写入，手工批注永不被覆盖�
 # 离线：内存 Qdrant + mock 嵌入（CI / 无 daemon）
 python eval/benchmark_rag.py
 
-# 优先：本机 qdrant.exe:6333 真实检索（专用集合 peaktome_eval）
-python eval/benchmark_rag.py --live
+# 真实：本机 qdrant.exe:6333 + fastembed 嵌入/重排 + 小样本流式 LLM（TTFT / Token）
+python eval/benchmark_rag.py --live --embed fastembed --llm-sample 3
 ```
 
-| 模式 | Hit@3 | MRR | 含义 |
-|---|---:|---:|---|
-| `keyword` | 0.70 | 0.68 | SQLite 风格关键词打分 |
-| `vector` | 0.62 | 0.50 | Qdrant Top-K 向量召回 |
-| `hybrid+rerank` | **0.72** | 0.64 | RRF 融合后再精排（本报告 mock 嵌入 + Identity；`--embed fastembed` 可换真实交叉编码器） |
+| 模式 | Hit@3 | MRR | 平均检索 ms | 平均重排 ms | 平均 TTFT ms | 平均 Token 成本 (USD) |
+|---|---:|---:|---:|---:|---:|---:|
+| `keyword` | 0.70 | 0.68 | 0.33 | 0.00 | 0 | 0 |
+| `vector` | 0.70 | 0.63 | 38.0 | 0.00 | 0 | 0 |
+| `hybrid+rerank` | **0.90** | **0.84** | 26.9 | 37.0 | **616** | **2.45e-05** |
 
-> 上表摘自本机 `qdrant.exe:6333` 的 `live-qdrant` 跑数；详见报告头部的运行模式与耗时字段。
+> 摘自本机 `qdrant.exe:6333` · `live-qdrant+fastembed` · 语料为标注集 `eval/eval_queries.json`（集合 `peaktome_eval`，非用户生产库）· `PEAKTOME_MIN_VECTOR_SCORE=0.55`；演示页见 `GET /ui`。
 
 ## Docker Compose 一键启动
 
@@ -194,6 +194,7 @@ python eval/benchmark_rag.py --live
 cp .env.example .env   # 填写 PEAKTOME_API_KEY / LLM_* 等；勿把真实 Key 写入镜像
 docker compose up -d --build
 curl http://127.0.0.1:8000/health
+# 浏览器打开演示页：http://127.0.0.1:8000/ui
 # 检索冒烟（替换 Key）
 curl -s -X POST http://127.0.0.1:8000/api/v1/search \
   -H "X-API-Key: $PEAKTOME_API_KEY" \

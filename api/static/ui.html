@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PeakTome · 溯源问答演示</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a222c;
+      --ink: #e7eef7;
+      --muted: #8b9bb0;
+      --accent: #3dd6c6;
+      --accent-dim: #2a9d8f;
+      --border: #2c3a4a;
+      --danger: #f07178;
+      --card: #121820;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(1200px 600px at 10% -10%, #1b3a3a 0%, transparent 55%),
+        radial-gradient(900px 500px at 100% 0%, #243049 0%, transparent 50%),
+        var(--bg);
+      color: var(--ink);
+      min-height: 100vh;
+    }
+    main {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 4rem;
+    }
+    h1 {
+      font-size: clamp(1.8rem, 4vw, 2.4rem);
+      letter-spacing: 0.02em;
+      margin: 0 0 0.35rem;
+    }
+    .tagline { color: var(--muted); margin: 0 0 1.75rem; }
+    .panel {
+      background: color-mix(in srgb, var(--panel) 92%, black);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.1rem 1.15rem;
+      box-shadow: 0 18px 40px rgba(0,0,0,0.28);
+    }
+    label {
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 0.35rem;
+    }
+    input, select, textarea {
+      width: 100%;
+      background: var(--card);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.7rem 0.8rem;
+      font: inherit;
+      margin-bottom: 0.9rem;
+    }
+    textarea { min-height: 96px; resize: vertical; }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.85rem;
+    }
+    @media (max-width: 640px) {
+      .row { grid-template-columns: 1fr; }
+    }
+    button {
+      appearance: none;
+      border: 0;
+      border-radius: 999px;
+      padding: 0.75rem 1.35rem;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      background: linear-gradient(135deg, var(--accent), var(--accent-dim));
+      color: #06201c;
+    }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    .error {
+      color: var(--danger);
+      margin-top: 0.75rem;
+      white-space: pre-wrap;
+    }
+    .answer {
+      margin-top: 1.5rem;
+      padding: 1rem 1.1rem;
+      border-left: 3px solid var(--accent);
+      background: rgba(61, 214, 198, 0.06);
+      border-radius: 0 12px 12px 0;
+      line-height: 1.65;
+      white-space: pre-wrap;
+    }
+    .meta { color: var(--muted); font-size: 0.85rem; margin-top: 0.5rem; }
+    .citations { margin-top: 1.4rem; display: grid; gap: 0.75rem; }
+    .cite {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.85rem 0.95rem;
+      background: var(--card);
+    }
+    .cite h3 {
+      margin: 0 0 0.35rem;
+      font-size: 1rem;
+    }
+    .cite .bits {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 0.45rem;
+    }
+    .chip {
+      font-size: 0.75rem;
+      color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+      border-radius: 999px;
+      padding: 0.15rem 0.55rem;
+    }
+    .snippet { color: var(--muted); font-size: 0.9rem; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>PeakTome</h1>
+    <p class="tagline">本地知识库溯源问答演示 · hybrid / keyword / vector</p>
+
+    <section class="panel">
+      <label for="query">自然语言问题</label>
+      <textarea id="query" placeholder="例如：RAG 怎样减少大模型幻觉？"></textarea>
+
+      <div class="row">
+        <div>
+          <label for="mode">检索模式</label>
+          <select id="mode">
+            <option value="ask" selected>ask（hybrid + rerank + LLM）</option>
+            <option value="hybrid">search · hybrid</option>
+            <option value="vector">search · vector</option>
+            <option value="keyword">search · keyword</option>
+          </select>
+        </div>
+        <div>
+          <label for="apiKey">API Key（X-API-Key）</label>
+          <input id="apiKey" type="password" placeholder="PEAKTOME_API_KEY" autocomplete="off" />
+        </div>
+      </div>
+
+      <button id="go" type="button">提问</button>
+      <div class="error" id="err" hidden></div>
+    </section>
+
+    <section id="out" hidden>
+      <div class="answer" id="answer"></div>
+      <div class="meta" id="meta"></div>
+      <div class="citations" id="citations"></div>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const storedKey = localStorage.getItem("peaktome_api_key") || "";
+    if (storedKey) $("apiKey").value = storedKey;
+
+    function showError(msg) {
+      const el = $("err");
+      el.hidden = !msg;
+      el.textContent = msg || "";
+    }
+
+    function renderCitations(items) {
+      const box = $("citations");
+      box.innerHTML = "";
+      (items || []).forEach((c, i) => {
+        const card = document.createElement("article");
+        card.className = "cite";
+        const title = c.title || c.video_id || ("引用 " + (i + 1));
+        const ts = c.video_timestamp || "无时间点";
+        const path = c.note_path || "";
+        const score = typeof c.score === "number" ? c.score.toFixed(4) : (c.score || "");
+        card.innerHTML =
+          "<h3>" + escapeHtml(title) + "</h3>" +
+          '<div class="bits">' +
+            '<span class="chip">' + escapeHtml(String(c.video_id || "")) + "</span>" +
+            '<span class="chip">⏱ ' + escapeHtml(String(ts)) + "</span>" +
+            (score !== "" ? '<span class="chip">score ' + escapeHtml(String(score)) + "</span>" : "") +
+            (path ? '<span class="chip">' + escapeHtml(basename(path)) + "</span>" : "") +
+          "</div>" +
+          '<div class="snippet">' + escapeHtml(c.snippet || "") + "</div>";
+        box.appendChild(card);
+      });
+    }
+
+    function basename(p) {
+      const parts = String(p).replace(/\\/g, "/").split("/");
+      return parts[parts.length - 1] || p;
+    }
+
+    function escapeHtml(s) {
+      return String(s)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    $("go").addEventListener("click", async () => {
+      showError("");
+      const query = $("query").value.trim();
+      const mode = $("mode").value;
+      const apiKey = $("apiKey").value.trim();
+      if (!query) return showError("请输入问题");
+      if (!apiKey) return showError("请填写 API Key");
+      localStorage.setItem("peaktome_api_key", apiKey);
+
+      $("go").disabled = true;
+      $("out").hidden = true;
+      try {
+        const headers = {
+          "Content-Type": "application/json",
+          "X-API-Key": apiKey,
+        };
+        let answerText = "";
+        let citations = [];
+        let elapsed = 0;
+
+        if (mode === "ask") {
+          const r = await fetch("/api/v1/ask", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ query, top_k: 5 }),
+          });
+          const body = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(body.detail || ("HTTP " + r.status));
+          answerText = body.answer || "";
+          citations = body.citations || [];
+          elapsed = body.elapsed_ms || 0;
+        } else {
+          const r = await fetch("/api/v1/search", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ query, top_k: 5, mode }),
+          });
+          const body = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(body.detail || ("HTTP " + r.status));
+          answerText = "检索模式 `" + mode + "` 返回 " + (body.items || []).length + " 条结果（未调用 LLM）。";
+          citations = (body.items || []).map((it) => ({
+            video_id: it.video_id,
+            title: it.title,
+            note_path: it.note_path,
+            video_timestamp: it.video_timestamp,
+            snippet: it.snippet,
+            score: it.score,
+          }));
+          elapsed = body.elapsed_ms || 0;
+        }
+
+        $("answer").textContent = answerText;
+        $("meta").textContent = "耗时 " + elapsed + " ms · 引用 " + citations.length + " 条";
+        renderCitations(citations);
+        $("out").hidden = false;
+      } catch (e) {
+        showError(String(e.message || e));
+      } finally {
+        $("go").disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

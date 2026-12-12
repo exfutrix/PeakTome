@@ -23,6 +23,7 @@ load_dotenv()  # python-dotenv：把 .env 载入 os.environ
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field, HttpUrl
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -44,12 +45,21 @@ class APISettings(BaseSettings):
     # 与 .env 字段名逐字对齐
     qdrant_url: str = "http://127.0.0.1:6333"
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
+    # 向量召回最低置信度；低于此分的 hit 在 search/ask 中丢弃（抑制无答案噪声）
+    peaktome_min_vector_score: float = 0.55
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 
 _SETTINGS = APISettings()
 API_KEY: str = _SETTINGS.peaktome_api_key or "dev-peaktome-2026"
+
+
+def _min_vector_score() -> float:
+    try:
+        return float(getattr(_SETTINGS, "peaktome_min_vector_score", 0.55) or 0.55)
+    except (TypeError, ValueError):
+        return 0.55
 
 # 复用 peaktome 自身配置加载（读取 PEAKTOME_DATA_DIR / PEAKTOME_DB_PATH / LLM_* / ASR_* 等）
 _CFG = load_config(load_dotenv=False)
@@ -322,6 +332,20 @@ def _get_ask_llm() -> Any:
     return _ASK_LLM
 
 
+def _filter_vector_hits(hits: list, *, min_score: Optional[float] = None) -> list:
+    """丢弃低于置信度阈值的向量命中。"""
+    threshold = float(_min_vector_score() if min_score is None else min_score)
+    out = []
+    for h in hits or []:
+        try:
+            score = float(getattr(h, "score", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if score >= threshold:
+            out.append(h)
+    return out
+
+
 def _hits_to_search_items(hits: list) -> List[SearchItem]:
     # 同一视频多 chunk 时保留最高分
     best: dict[str, SearchItem] = {}
@@ -344,7 +368,7 @@ def _hits_to_search_items(hits: list) -> List[SearchItem]:
 
 def _search_vector(query: str, top_k: int) -> List[SearchItem]:
     store = _get_vector_store()
-    hits = store.search(query, top_k=max(top_k * 3, top_k))
+    hits = _filter_vector_hits(store.search(query, top_k=max(top_k * 3, top_k)))
     return _hits_to_search_items(hits)[:top_k]
 
 
@@ -481,7 +505,9 @@ def _retrieve_chunks_for_ask(query: str, top_k: int) -> list:
     vector_hits: list = []
     try:
         store = _get_vector_store()
-        vector_hits = list(store.search(query, top_k=max(top_k * 4, top_k)))
+        vector_hits = _filter_vector_hits(
+            list(store.search(query, top_k=max(top_k * 4, top_k)))
+        )
     except Exception as e:
         log.warning("ask vector recall degraded: %s", redact_secrets(str(e)))
 
@@ -613,6 +639,17 @@ app = FastAPI(
 async def verify_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> None:
     if not x_api_key or x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+
+_UI_HTML = Path(__file__).resolve().parent / "static" / "ui.html"
+
+
+@app.get("/ui", response_class=HTMLResponse)
+def demo_ui() -> FileResponse:
+    """公网演示用极简前端（单文件，无 Node 构建）。"""
+    if not _UI_HTML.is_file():
+        raise HTTPException(status_code=404, detail="demo UI missing")
+    return FileResponse(_UI_HTML, media_type="text/html; charset=utf-8")
 
 
 @app.get("/health")
