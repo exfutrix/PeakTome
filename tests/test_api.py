@@ -58,6 +58,7 @@ def client(tmp_path, monkeypatch):
     # 默认不连真实 Qdrant；向量相关用例自行覆盖 _get_vector_store
     server._VECTOR_STORE = None
     server._VECTOR_STORE_INIT_ERROR = None
+    server._VECTOR_STORE_FAIL_UNTIL = 0.0
     monkeypatch.setattr(
         server,
         "_get_vector_store",

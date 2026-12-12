@@ -6,7 +6,7 @@ import pytest
 qdrant_client = pytest.importorskip("qdrant_client")
 from qdrant_client import QdrantClient
 
-from peaktome.rag.vector_store import VectorStore, chunk_text
+from peaktome.rag.vector_store import VectorStore, chunk_text, extract_video_timestamp
 
 
 VECTOR_SIZE = 8
@@ -38,6 +38,8 @@ def store() -> VectorStore:
         collection_name="peaktome_test",
         embed_fn=_mock_embed,
         vector_size=VECTOR_SIZE,
+        window=40,
+        overlap=5,
     )
 
 
@@ -52,6 +54,12 @@ def test_chunk_text_fixed_window():
 
 def test_chunk_text_short_returns_single():
     assert chunk_text("短文本", window=100, overlap=10) == ["短文本"]
+
+
+def test_extract_video_timestamp_bracket_and_hms():
+    assert extract_video_timestamp("讲解 [02:15] 核心概念") == "02:15"
+    assert extract_video_timestamp("从 00:02:15 开始说明") == "00:02:15"
+    assert extract_video_timestamp("没有任何时间点的正文") is None
 
 
 def test_upsert_idempotent_by_platform_id_and_chunk_idx(store: VectorStore):
@@ -72,6 +80,58 @@ def test_upsert_idempotent_by_platform_id_and_chunk_idx(store: VectorStore):
     assert n2 == n1
     # 幂等：点数不应翻倍
     assert store.count() == n1
+
+
+def test_reindex_fewer_chunks_deletes_stale_points(store: VectorStore):
+    """同一文档分块变少时，旧多余 chunk 必须被清理。"""
+    long_text = ("RAG 检索增强生成。" * 30)  # window=40 → 多块
+    n1 = store.upsert_document(
+        platform="youtube",
+        platform_id="vid_shrink",
+        text=long_text,
+        metadata={"title": "长文", "note_path": "/tmp/long.md"},
+    )
+    assert n1 >= 3
+    assert store.count() == n1
+
+    short_text = "RAG 短文。"
+    n2 = store.upsert_document(
+        platform="youtube",
+        platform_id="vid_shrink",
+        text=short_text,
+        metadata={"title": "短文", "note_path": "/tmp/short.md"},
+    )
+    assert n2 == 1
+    assert store.count() == 1
+    hits = store.search("RAG", top_k=5)
+    assert all(h.platform_id == "vid_shrink" for h in hits)
+    assert all(h.chunk_idx == 0 for h in hits)
+
+
+def test_upsert_stores_video_timestamp_from_body(store: VectorStore):
+    store.upsert_document(
+        platform="youtube",
+        platform_id="ts001",
+        text="开场后在 [02:15] 讲解检索增强生成 RAG。",
+        metadata={"title": "带时间戳", "note_path": "D:/vault/ts.md", "publish_time": "2026-12-01"},
+    )
+    hits = store.search("RAG 检索", top_k=1)
+    assert len(hits) == 1
+    assert hits[0].video_timestamp == "02:15"
+    # 不得用 publish_time 冒充视频内时间点
+    assert hits[0].video_timestamp != hits[0].publish_time
+
+
+def test_upsert_null_video_timestamp_when_absent(store: VectorStore):
+    store.upsert_document(
+        platform="youtube",
+        platform_id="nts001",
+        text="检索增强生成 RAG 没有视频内时间点。",
+        metadata={"title": "无时间戳", "note_path": "D:/vault/nts.md", "publish_time": "2026-12-01"},
+    )
+    hits = store.search("RAG", top_k=1)
+    assert len(hits) == 1
+    assert hits[0].video_timestamp is None
 
 
 def test_search_topk_and_metadata(store: VectorStore):

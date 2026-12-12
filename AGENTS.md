@@ -106,6 +106,7 @@ CLI/watch/extension → pipeline.run_* → adapters → transcription → ai →
 - `APISettings`（`api/server.py`）字段如 `peaktome_api_port` / `peaktome_api_key` 须与 env **逐字一致**；漏字母会静默落到默认值。
 - `tests/test_backup_hardening.py`：真实子进程 + WAL 时序，全量偶发红时 **单独复跑该文件** 再定性；勿一口咬定确定性回归。
 - `2026-12-11` · 当前 Windows 本机未安装 Docker Desktop，本地 Qdrant 冒烟依赖官方 `qdrant.exe`（`127.0.0.1:6333`，配合 `QDRANT__STORAGE__STORAGE_PATH`）；`docker-compose.qdrant.yml` 主要供后续 Linux 云服务器部署。勿提交 `.qdrant-bin/` / `.qdrant-storage/`。
+- `2026-12-12` · `tests/conftest.py` 须把**仓库根目录**与 `src/` 一并加入 `sys.path`，否则直接跑 `pytest.exe` 时 `import api.server` 会失败；优先 `python -m pytest`。
 
 ---
 
