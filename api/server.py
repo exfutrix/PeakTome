@@ -448,9 +448,36 @@ def _reindex_from_db(limit: Optional[int] = None) -> dict[str, int]:
         conn.close()
 
 
+def _hit_from_search_item(it: SearchItem) -> Any:
+    """将关键词 SearchItem 转为 ask 用的伪 chunk。"""
+    if ":" in it.video_id:
+        platform, platform_id = it.video_id.split(":", 1)
+    else:
+        platform, platform_id = "", it.video_id
+    return type(
+        "Hit",
+        (),
+        {
+            "platform": platform,
+            "platform_id": platform_id,
+            "chunk_idx": 0,
+            "text": it.snippet,
+            "score": it.score,
+            "title": it.title,
+            "note_path": it.note_path,
+            "publish_time": it.timestamp,
+            "video_timestamp": it.video_timestamp,
+        },
+    )()
+
+
 def _retrieve_chunks_for_ask(query: str, top_k: int) -> list:
-    """hybrid 召回原始 chunk，再经 Rerank 精排。"""
-    store = None
+    """真正 hybrid（关键词 + 向量 RRF）召回候选 chunk，再经 Rerank 精排。"""
+    from dataclasses import replace
+
+    from peaktome.rag.vector_store import extract_video_timestamp
+
+    keyword_items = _search_items(query, max(top_k * 2, top_k))
     vector_hits: list = []
     try:
         store = _get_vector_store()
@@ -458,38 +485,72 @@ def _retrieve_chunks_for_ask(query: str, top_k: int) -> list:
     except Exception as e:
         log.warning("ask vector recall degraded: %s", redact_secrets(str(e)))
 
-    # 无向量时用关键词结果拼伪 chunk
     if not vector_hits:
-        kw_items = _search_items(query, top_k)
-        return [
-            type(
-                "Hit",
-                (),
-                {
-                    "platform": it.video_id.split(":", 1)[0] if ":" in it.video_id else "",
-                    "platform_id": it.video_id.split(":", 1)[1] if ":" in it.video_id else it.video_id,
-                    "text": it.snippet,
-                    "score": it.score,
-                    "title": it.title,
-                    "note_path": it.note_path,
-                    "video_timestamp": it.video_timestamp,
-                },
-            )()
-            for it in kw_items
-        ]
+        candidates = [_hit_from_search_item(it) for it in keyword_items[: max(top_k * 2, top_k)]]
+    else:
+        # 向量 hits → 按视频首次出现顺序构造 SearchItem，与关键词做 RRF
+        vector_items: List[SearchItem] = []
+        seen_vid: set[str] = set()
+        for h in vector_hits:
+            vid = f"{h.platform}:{h.platform_id}"
+            if vid in seen_vid:
+                continue
+            seen_vid.add(vid)
+            vector_items.append(
+                SearchItem(
+                    video_id=vid,
+                    title=getattr(h, "title", "") or "",
+                    snippet=(getattr(h, "text", "") or "")[:200],
+                    timestamp=getattr(h, "publish_time", "") or "",
+                    score=round(float(getattr(h, "score", 0.0) or 0.0), 4),
+                    note_path=getattr(h, "note_path", "") or "",
+                    video_timestamp=getattr(h, "video_timestamp", None),
+                )
+            )
+        fused = _merge_hybrid(keyword_items, vector_items, top_k=max(top_k * 3, top_k))
+        rrf_by_vid = {it.video_id: float(it.score) for it in fused}
+
+        # 候选：向量 chunk（按所属视频 RRF 分）+ 仅关键词命中的伪 chunk
+        candidates = []
+        vec_vids = set()
+        for h in vector_hits:
+            vid = f"{h.platform}:{h.platform_id}"
+            vec_vids.add(vid)
+            rrf = rrf_by_vid.get(vid)
+            if rrf is None:
+                continue
+            try:
+                candidates.append(replace(h, score=rrf))
+            except Exception:
+                h.score = rrf  # type: ignore[attr-defined]
+                candidates.append(h)
+        for it in keyword_items:
+            if it.video_id in vec_vids:
+                continue
+            if it.video_id not in rrf_by_vid:
+                continue
+            pseudo = _hit_from_search_item(it)
+            pseudo.score = rrf_by_vid[it.video_id]  # type: ignore[attr-defined]
+            # 关键词 snippet 也可能带方括号时间点
+            if getattr(pseudo, "video_timestamp", None) is None:
+                pseudo.video_timestamp = extract_video_timestamp(pseudo.text or "")  # type: ignore[attr-defined]
+            candidates.append(pseudo)
+
+        candidates.sort(key=lambda c: float(getattr(c, "score", 0.0) or 0.0), reverse=True)
+        candidates = candidates[: max(top_k * 4, top_k)]
+
+    if not candidates:
+        return []
 
     reranker = _get_reranker()
-    texts = [getattr(h, "text", "") or "" for h in vector_hits]
+    texts = [getattr(h, "text", "") or "" for h in candidates]
     ranked = reranker.rerank(query, texts, top_k=top_k)
     out = []
     for idx, score in ranked:
-        if idx < 0 or idx >= len(vector_hits):
+        if idx < 0 or idx >= len(candidates):
             continue
-        h = vector_hits[idx]
-        # 用重排分覆盖召回分
+        h = candidates[idx]
         try:
-            from dataclasses import replace
-
             out.append(replace(h, score=float(score)))
         except Exception:
             h.score = float(score)  # type: ignore[attr-defined]

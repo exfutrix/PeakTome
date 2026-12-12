@@ -225,6 +225,47 @@ def test_ask_requires_api_key(client):
     assert r.status_code == 401
 
 
+def test_ask_uses_hybrid_before_rerank(client, monkeypatch):
+    """Qdrant 可用时 ask 须先 hybrid（关键词 + 向量 RRF）再 Rerank，而非纯向量。"""
+    import api.server as server
+
+    # 向量侧只召回「烹饪」文档；关键词侧「RAG」会命中种子 youtube:vid123
+    fake = _FakeVectorStore(
+        [
+            _FakeHit(
+                platform="bilibili",
+                platform_id="cook99",
+                text="红烧肉家常做法 [03:00]",
+                title="红烧肉",
+                note_path="D:/vault/cook.md",
+                video_timestamp="03:00",
+                score=0.99,
+            )
+        ]
+    )
+    monkeypatch.setattr(server, "_get_vector_store", lambda: fake)
+
+    seen_texts: list[str] = []
+
+    class _CaptureReranker:
+        def rerank(self, query: str, texts: list[str], top_k: int = 5):
+            seen_texts.extend(texts)
+            # 保持原序
+            return [(i, float(len(texts) - i)) for i in range(min(top_k, len(texts)))]
+
+    monkeypatch.setattr(server, "_get_reranker", lambda: _CaptureReranker())
+
+    chunks = server._retrieve_chunks_for_ask("RAG", top_k=5)
+    video_ids = {f"{getattr(c, 'platform', '')}:{getattr(c, 'platform_id', '')}" for c in chunks}
+    # hybrid 后候选应同时覆盖关键词命中与向量命中（再交给 rerank）
+    assert "youtube:vid123" in video_ids
+    assert "bilibili:cook99" in video_ids
+    # 进入 rerank 的文本也应包含两侧内容
+    blob = "\n".join(seen_texts)
+    assert "RAG" in blob or "检索" in blob or "核心" in blob
+    assert "红烧肉" in blob
+
+
 def test_qdrant_recovers_after_initial_failure(monkeypatch):
     """首次失败进入冷却后，恢复时应能再次连上（无永久锁死）。"""
     import api.server as server

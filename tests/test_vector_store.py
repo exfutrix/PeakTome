@@ -62,6 +62,22 @@ def test_extract_video_timestamp_bracket_and_hms():
     assert extract_video_timestamp("没有任何时间点的正文") is None
 
 
+def test_extract_video_timestamp_skips_datetime_prefers_bracket():
+    text = "发布时间：2026-12-01 10:00:00\n正文 [06:38] 核心观点"
+    assert extract_video_timestamp(text) == "06:38"
+
+
+def test_extract_video_timestamp_skips_duration_returns_none():
+    assert extract_video_timestamp("视频时长 12:30，无时间戳正文") is None
+    assert extract_video_timestamp("时长：12:30 概述") is None
+    assert extract_video_timestamp("duration 12:30 overview") is None
+
+
+def test_extract_video_timestamp_skips_slash_datetime():
+    text = "更新于 2026/12/01 10:00 后继续讲解，无方括号时间点"
+    assert extract_video_timestamp(text) is None
+
+
 def test_upsert_idempotent_by_platform_id_and_chunk_idx(store: VectorStore):
     text = "RAG 检索增强生成。" * 20
     n1 = store.upsert_document(

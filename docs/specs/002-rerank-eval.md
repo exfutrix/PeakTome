@@ -49,3 +49,24 @@
 | `douyin:7704620780851563810` | Vibe知识大赏 学习开挂的7个方法… | `…563810.md` | `00:06:31` | 7.7999 |
 
 回答摘要（截断）：能归纳「立即行动 / 个性化学习方案 / 反向提问明确目标 / 整理知识点与错题」等方法，且 citations 均含真实 `video_timestamp` 与笔记文件名。
+
+## 修复冒烟留痕（2026-12-12 · `fix/week2-timestamp-hybrid`）
+
+> 验证点：`video_timestamp` 优先方括号且跳过日期/时长；`ask` 走 **hybrid（关键词 + 向量 RRF）→ Rerank**；citations 附原文 snippet 便于核对时间点与正文。
+
+| 步骤 | 结果 |
+|---|---|
+| `POST /api/v1/rag/reindex` | **9 docs / 84 chunks**，`skipped=0`，`elapsed_ms=3437` |
+| 检索链路 | `ask`：SQLite 关键词 + Qdrant 向量 **RRF hybrid** → Rerank → LLM |
+| `POST /api/v1/ask` | query=`逆袭改变自己有哪些关键方法？`，`top_k=3`，命中 **3** 条，`elapsed_ms=2786` |
+
+脱敏 `citations`（含 snippet 摘录）：
+
+1. **`douyin:7707197365442071846`** · `video_timestamp=00:06:38` · `note_path=…071846.md` · score=8.3365  
+   snippet: `…需要个性化学习方案 [00:06:38]。  ## 值得进一步研究的问题…`（时间点出现在正文方括号中）
+
+2. **`douyin:7715037136235334975`** · `video_timestamp=00:06:06` · `note_path=…334975.md` · score=8.1189  
+   snippet: `…AI列出“什么是熵”“为什么房间变乱这个比喻有误导性”等关键问题。 - 进阶追问：“在这一块里，初学者最容易踩的坑…`
+
+3. **`douyin:7704620780851563810`** · `video_timestamp=00:06:31` · `note_path=…563810.md` · score=7.7999  
+   snippet: `…### 方法七：每天10分钟当日复盘 [00:06:31-00:07:11] - 误区：每天学到熄…`（时间点与章节标题一致）
