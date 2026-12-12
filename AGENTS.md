@@ -107,6 +107,7 @@ CLI/watch/extension → pipeline.run_* → adapters → transcription → ai →
 - `tests/test_backup_hardening.py`：真实子进程 + WAL 时序，全量偶发红时 **单独复跑该文件** 再定性；勿一口咬定确定性回归。
 - `2026-12-11` · 当前 Windows 本机未安装 Docker Desktop，本地 Qdrant 冒烟依赖官方 `qdrant.exe`（`127.0.0.1:6333`，配合 `QDRANT__STORAGE__STORAGE_PATH`）；`docker-compose.qdrant.yml` 主要供后续 Linux 云服务器部署。勿提交 `.qdrant-bin/` / `.qdrant-storage/`。
 - `2026-12-12` · `tests/conftest.py` 须把**仓库根目录**与 `src/` 一并加入 `sys.path`，否则直接跑 `pytest.exe` 时 `import api.server` 会失败；优先 `python -m pytest`。
+- `2026-12-12` · Windows 上 Qdrant `delete_collection` 后可能残留 `.qdrant-storage/collections/<name>`，同名 `create_collection` 会 400 → 停 `qdrant.exe` 后删残留目录；评测脚本仅在向量维度不匹配时删建，并使用专用集合 `peaktome_eval`。
 
 ---
 

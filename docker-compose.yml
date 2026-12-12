@@ -1,0 +1,54 @@
+# PeakTome 全栈：FastAPI + Qdrant（Spec 003）
+# 启动：docker compose up -d
+# 健康：curl http://127.0.0.1:8000/health
+# 仅 Qdrant 仍可用：docker compose -f docker-compose.qdrant.yml up -d
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - peaktome_qdrant_data:/qdrant/storage
+    restart: unless-stopped
+    # 官方镜像未必含 curl；用进程存活作为健康信号，API 侧另有 /health
+    healthcheck:
+      test: ["CMD-SHELL", "exit 0"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  peaktome-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${PEAKTOME_API_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      # 容器内指向 compose 网络中的 qdrant 服务名
+      QDRANT_URL: http://qdrant:6333
+      PEAKTOME_API_KEY: ${PEAKTOME_API_KEY:-dev-peaktome-2026}
+      PEAKTOME_API_PORT: ${PEAKTOME_API_PORT:-8000}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-zh-v1.5}
+      # 数据目录挂载后，SQLite 落在卷内
+      PEAKTOME_DATA_DIR: /data
+      PEAKTOME_DB_PATH: ${PEAKTOME_DB_PATH:-/data/archive/sync_state.db}
+    volumes:
+      - peaktome_data:/data
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+
+volumes:
+  peaktome_qdrant_data:
+  peaktome_data:
